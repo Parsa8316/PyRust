@@ -10,7 +10,9 @@ mod packages_view;
 mod project_tree;
 mod quick_open;
 mod search_view;
+mod settings_view;
 mod terminal_view;
+mod theme;
 mod tree_dialog;
 
 use app::PyRustApp;

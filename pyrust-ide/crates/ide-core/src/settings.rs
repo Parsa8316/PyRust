@@ -1,0 +1,427 @@
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+
+pub const MAX_RECENT_WORKSPACES: usize = 10;
+pub const MAX_WORKSPACE_SESSIONS: usize = 25;
+pub const MAX_SESSION_OPEN_FILES: usize = 20;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum ThemeId {
+    #[default]
+    JetBrainsDark,
+    OneDarkPro,
+    NordDark,
+    TokyoNight,
+    JetBrainsLight,
+}
+
+impl ThemeId {
+    pub const ALL: &[ThemeId] = &[
+        Self::JetBrainsDark,
+        Self::OneDarkPro,
+        Self::NordDark,
+        Self::TokyoNight,
+        Self::JetBrainsLight,
+    ];
+
+    pub fn display_name(self) -> &'static str {
+        match self {
+            Self::JetBrainsDark => "JetBrains Dark",
+            Self::OneDarkPro => "One Dark Pro",
+            Self::NordDark => "Nord Dark",
+            Self::TokyoNight => "Tokyo Night",
+            Self::JetBrainsLight => "JetBrains Light",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum AutoSaveMode {
+    #[default]
+    Off,
+    OnFocusLost,
+    AfterDelay {
+        delay_ms: u64,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct IdeSettings {
+    // Appearance
+    pub theme: ThemeId,
+    pub editor_font_family: String,
+    pub editor_font_size: f32,
+    pub terminal_font_size: f32,
+    pub line_height_multiplier: f32,
+
+    // Editor
+    pub tab_size: usize,
+    pub auto_close_pairs: bool,
+    pub show_indent_guides: bool,
+    pub show_occurrence_highlights: bool,
+    pub show_gutter_git_diff: bool,
+    pub caret_blink: bool,
+    pub auto_save: AutoSaveMode,
+    pub trim_trailing_whitespace_on_save: bool,
+    pub ensure_final_newline_on_save: bool,
+
+    // Python & Workflow
+    pub preferred_shell: String,
+    pub use_uv_when_available: bool,
+    pub debug_just_my_code: bool,
+    pub reopen_last_workspace: bool,
+    pub restore_open_tabs: bool,
+    pub default_projects_dir: Option<PathBuf>,
+}
+
+impl Default for IdeSettings {
+    fn default() -> Self {
+        Self {
+            theme: ThemeId::JetBrainsDark,
+            editor_font_family: "Auto".to_owned(),
+            editor_font_size: 14.5,
+            terminal_font_size: 13.5,
+            line_height_multiplier: 1.48,
+            tab_size: 4,
+            auto_close_pairs: true,
+            show_indent_guides: true,
+            show_occurrence_highlights: true,
+            show_gutter_git_diff: true,
+            caret_blink: true,
+            auto_save: AutoSaveMode::Off,
+            trim_trailing_whitespace_on_save: false,
+            ensure_final_newline_on_save: true,
+            preferred_shell: "Auto".to_owned(),
+            use_uv_when_available: true,
+            debug_just_my_code: true,
+            reopen_last_workspace: true,
+            restore_open_tabs: true,
+            default_projects_dir: None,
+        }
+    }
+}
+
+impl IdeSettings {
+    pub fn sanitized(mut self) -> Self {
+        self.editor_font_size = self.editor_font_size.clamp(10.0, 28.0);
+        self.terminal_font_size = self.terminal_font_size.clamp(10.0, 24.0);
+        self.line_height_multiplier = self.line_height_multiplier.clamp(1.2, 1.9);
+        self.tab_size = if self.tab_size == 2 { 2 } else { 4 };
+        if let AutoSaveMode::AfterDelay { delay_ms } = &mut self.auto_save {
+            *delay_ms = (*delay_ms).clamp(500, 30_000);
+        }
+        if self.editor_font_family.trim().is_empty() {
+            self.editor_font_family = "Auto".to_owned();
+        }
+        if self.preferred_shell.trim().is_empty() {
+            self.preferred_shell = "Auto".to_owned();
+        }
+        self
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WorkspaceSession {
+    pub open_files: Vec<PathBuf>,
+    pub active_file: Option<PathBuf>,
+    pub selected_interpreter: Option<PathBuf>,
+    pub selected_run_config_label: Option<String>,
+    pub breakpoints: HashMap<String, Vec<usize>>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct IdeSession {
+    pub last_workspace: Option<PathBuf>,
+    pub recent_workspaces: Vec<PathBuf>,
+    pub workspaces: HashMap<String, WorkspaceSession>,
+}
+
+impl IdeSession {
+    pub fn workspace_key(path: &Path) -> String {
+        let s = strip_verbatim(path).to_string_lossy().replace('\\', "/");
+        #[cfg(windows)]
+        {
+            s.to_ascii_lowercase()
+        }
+        #[cfg(not(windows))]
+        {
+            s
+        }
+    }
+
+    pub fn record_recent_workspace(&mut self, path: PathBuf) {
+        let clean = strip_verbatim(&path);
+        let key = Self::workspace_key(&clean);
+        self.recent_workspaces
+            .retain(|p| Self::workspace_key(p) != key);
+        self.recent_workspaces.insert(0, clean.clone());
+        self.recent_workspaces.truncate(MAX_RECENT_WORKSPACES);
+        self.last_workspace = Some(clean);
+    }
+
+    pub fn clear_recent_workspaces(&mut self) {
+        self.recent_workspaces.clear();
+        self.last_workspace = None;
+    }
+
+    pub fn workspace_session(&self, ws_path: &Path) -> Option<&WorkspaceSession> {
+        let key = Self::workspace_key(ws_path);
+        self.workspaces.get(&key)
+    }
+
+    pub fn set_workspace_session(&mut self, ws_path: &Path, mut ws: WorkspaceSession) {
+        ws.open_files.truncate(MAX_SESSION_OPEN_FILES);
+        let key = Self::workspace_key(ws_path);
+        self.workspaces.insert(key, ws);
+        if self.workspaces.len() > MAX_WORKSPACE_SESSIONS {
+            let keep: Vec<String> = self
+                .recent_workspaces
+                .iter()
+                .map(|p| Self::workspace_key(p))
+                .collect();
+            let mut drop_keys = Vec::new();
+            for k in self.workspaces.keys() {
+                if !keep.contains(k) {
+                    drop_keys.push(k.clone());
+                }
+            }
+            for k in drop_keys {
+                if self.workspaces.len() <= MAX_WORKSPACE_SESSIONS {
+                    break;
+                }
+                self.workspaces.remove(&k);
+            }
+            while self.workspaces.len() > MAX_WORKSPACE_SESSIONS {
+                if let Some(oldest_key) = self.workspaces.keys().next().cloned() {
+                    self.workspaces.remove(&oldest_key);
+                } else {
+                    break;
+                }
+            }
+        }
+    }
+}
+
+pub fn config_dir() -> PathBuf {
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(appdata) = std::env::var_os("APPDATA") {
+            return PathBuf::from(appdata).join("PyRustIDE");
+        }
+        if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+            return PathBuf::from(local).join("PyRustIDE");
+        }
+        std::env::temp_dir().join("PyRustIDE")
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(home) = std::env::var_os("HOME") {
+            return PathBuf::from(home)
+                .join("Library")
+                .join("Application Support")
+                .join("PyRustIDE");
+        }
+        std::env::temp_dir().join("PyRustIDE")
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME") {
+            return PathBuf::from(xdg).join("pyrust-ide");
+        }
+        if let Some(home) = std::env::var_os("HOME") {
+            return PathBuf::from(home).join(".config").join("pyrust-ide");
+        }
+        std::env::temp_dir().join("pyrust-ide")
+    }
+}
+
+pub fn settings_path() -> PathBuf {
+    config_dir().join("settings.json")
+}
+
+pub fn session_path() -> PathBuf {
+    config_dir().join("session.json")
+}
+
+pub fn load_settings() -> IdeSettings {
+    load_settings_from_path(&settings_path())
+}
+
+pub fn save_settings(settings: &IdeSettings) -> io::Result<()> {
+    save_settings_to_path(&settings_path(), settings)
+}
+
+pub fn load_settings_from_path(path: &Path) -> IdeSettings {
+    let Ok(raw) = fs::read_to_string(path) else {
+        return IdeSettings::default();
+    };
+    serde_json::from_str::<IdeSettings>(&raw)
+        .map(IdeSettings::sanitized)
+        .unwrap_or_default()
+}
+
+pub fn save_settings_to_path(path: &Path, settings: &IdeSettings) -> io::Result<()> {
+    let clean = settings.clone().sanitized();
+    let json = serde_json::to_string_pretty(&clean)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    write_atomic(path, &json)
+}
+
+pub fn load_session() -> IdeSession {
+    load_session_from_path(&session_path())
+}
+
+pub fn save_session(session: &IdeSession) -> io::Result<()> {
+    save_session_to_path(&session_path(), session)
+}
+
+pub fn load_session_from_path(path: &Path) -> IdeSession {
+    let Ok(raw) = fs::read_to_string(path) else {
+        return IdeSession::default();
+    };
+    serde_json::from_str::<IdeSession>(&raw).unwrap_or_default()
+}
+
+pub fn save_session_to_path(path: &Path, session: &IdeSession) -> io::Result<()> {
+    let json = serde_json::to_string_pretty(session)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    write_atomic(path, &json)
+}
+
+fn write_atomic(path: &Path, content: &str) -> io::Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("config.json");
+    let tmp_path = path
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join(format!(".{file_name}.{}.tmp", std::process::id()));
+    fs::write(&tmp_path, content.as_bytes())?;
+    if path.exists() {
+        let _ = fs::remove_file(path);
+    }
+    if let Err(err) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    Ok(())
+}
+
+fn strip_verbatim(path: &Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        let s = path.to_string_lossy();
+        if let Some(rest) = s.strip_prefix(r"\\?\") {
+            return PathBuf::from(rest);
+        }
+    }
+    path.to_path_buf()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn temp_config_dir(label: &str) -> PathBuf {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "pyrust_settings_{label}_{}_{nonce}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn settings_roundtrip_partial_json_and_corrupt_fallback() {
+        let dir = temp_config_dir("settings");
+        let path = dir.join("settings.json");
+
+        // Missing file -> defaults
+        assert_eq!(load_settings_from_path(&path), IdeSettings::default());
+
+        // Full save/load roundtrip with clamping
+        let custom = IdeSettings {
+            theme: ThemeId::TokyoNight,
+            editor_font_family: "Cascadia Mono".to_owned(),
+            editor_font_size: 42.0, // clamped to 28.0
+            tab_size: 2,
+            auto_save: AutoSaveMode::AfterDelay { delay_ms: 100 }, // clamped to 500
+            trim_trailing_whitespace_on_save: true,
+            ..Default::default()
+        };
+        save_settings_to_path(&path, &custom).unwrap();
+        let loaded = load_settings_from_path(&path);
+        assert_eq!(loaded.theme, ThemeId::TokyoNight);
+        assert_eq!(loaded.editor_font_size, 28.0);
+        assert_eq!(loaded.tab_size, 2);
+        assert_eq!(loaded.auto_save, AutoSaveMode::AfterDelay { delay_ms: 500 });
+        assert!(loaded.trim_trailing_whitespace_on_save);
+
+        // Partial JSON stays forward-compatible via #[serde(default)]
+        fs::write(&path, r#"{"theme": "NordDark"}"#).unwrap();
+        let partial = load_settings_from_path(&path);
+        assert_eq!(partial.theme, ThemeId::NordDark);
+        assert_eq!(partial.editor_font_size, 14.5);
+        assert_eq!(partial.tab_size, 4);
+
+        // Corrupt JSON falls back cleanly to defaults
+        fs::write(&path, "{not valid json").unwrap();
+        assert_eq!(load_settings_from_path(&path), IdeSettings::default());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn session_mru_deduplicates_and_caps_recent_and_workspaces() {
+        let dir = temp_config_dir("session");
+        let path = dir.join("session.json");
+
+        let mut session = IdeSession::default();
+        for i in 0..14 {
+            session.record_recent_workspace(PathBuf::from(format!("/ws/proj_{i}")));
+        }
+        assert_eq!(session.recent_workspaces.len(), MAX_RECENT_WORKSPACES);
+        assert_eq!(session.recent_workspaces[0], PathBuf::from("/ws/proj_13"));
+
+        // Re-recording moves existing entry to front without duplication
+        session.record_recent_workspace(PathBuf::from("/ws/proj_10"));
+        assert_eq!(session.recent_workspaces.len(), MAX_RECENT_WORKSPACES);
+        assert_eq!(session.recent_workspaces[0], PathBuf::from("/ws/proj_10"));
+
+        // Workspace sessions cap cleanly at MAX_WORKSPACE_SESSIONS
+        for i in 0..32 {
+            session.set_workspace_session(
+                Path::new(&format!("/ws/proj_{i}")),
+                WorkspaceSession {
+                    open_files: vec![PathBuf::from(format!("/ws/proj_{i}/main.py"))],
+                    ..Default::default()
+                },
+            );
+        }
+        assert_eq!(session.workspaces.len(), MAX_WORKSPACE_SESSIONS);
+
+        save_session_to_path(&path, &session).unwrap();
+        let loaded = load_session_from_path(&path);
+        assert_eq!(loaded.recent_workspaces.len(), MAX_RECENT_WORKSPACES);
+        assert_eq!(loaded.workspaces.len(), MAX_WORKSPACE_SESSIONS);
+        assert_eq!(loaded.last_workspace, Some(PathBuf::from("/ws/proj_10")));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

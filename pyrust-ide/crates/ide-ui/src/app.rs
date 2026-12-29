@@ -3,8 +3,8 @@ use crate::dock::{
     create_default_layout, insert_editor_tab, DockActions, IdeTab, IdeTabViewer, TerminalEntry,
 };
 use crate::editor_view::{
-    AutocompleteAction, AutocompletePopupState, FindBarState, DEFAULT_EDITOR_FONT_SIZE,
-    MAX_EDITOR_FONT_SIZE, MIN_EDITOR_FONT_SIZE,
+    AutocompleteAction, AutocompletePopupState, EditorViewConfig, FindBarState,
+    DEFAULT_EDITOR_FONT_SIZE, MAX_EDITOR_FONT_SIZE, MIN_EDITOR_FONT_SIZE,
 };
 use crate::git_publish::{show_git_publish_modal, GitPublishAction, GitPublishState, GitPublishTab};
 use crate::git_view::{GitPanelState, GitViewAction};
@@ -20,16 +20,21 @@ use crate::search_view::{
     show_replace_all_confirm_modal, ReplaceAllConfirmState, ReplaceConfirmAction,
     SearchPanelState, SearchViewAction,
 };
+use crate::settings_view::{show_settings_modal, SettingsModalAction, SettingsModalState};
 use crate::terminal_view::TerminalManager;
+use crate::theme::{
+    apply_editor_font, apply_theme_to_egui, discover_system_coding_fonts, DiscoveredFont, IdeTheme,
+};
 use crate::tree_dialog::{show_tree_dialog, TreeDialogAction, TreeDialogState};
 use crossbeam_channel::{Receiver, Sender};
 use egui::{Color32, RichText};
 use egui_dock::{DockArea, DockState, Style};
 use ide_core::{
-    copy_entry, create_file, create_folder, delete_entry, is_same_or_descendant, move_entry,
-    rename_entry, reveal_in_file_manager, BackendCommand, BackendEvent, DefinitionLocation,
-    Diagnostic, GitChangeKind, GitCommand, GitEvent, GitSnapshot, GutterDiffMark, InterpreterEnv,
-    QuickOpenMode,
+    config_dir, copy_entry, create_file, create_folder, delete_entry, is_same_or_descendant,
+    load_session, load_settings, move_entry, rename_entry, reveal_in_file_manager, save_session,
+    save_settings, AutoSaveMode, BackendCommand, BackendEvent, DefinitionLocation, Diagnostic,
+    GitChangeKind, GitCommand, GitEvent, GitSnapshot, GutterDiffMark, IdeSession, IdeSettings,
+    InterpreterEnv, QuickOpenMode, WorkspaceSession,
 };
 use ide_debug::{
     breakpoint_path_key, DebugCommand, DebugEvent, DebugSession, DebugState, OutputCategory,
@@ -90,8 +95,17 @@ pub struct PyRustApp {
     quick_open: Option<QuickOpenState>,
     new_project: Option<NewProjectState>,
     tree_dialog: Option<TreeDialogState>,
+    settings_modal: Option<SettingsModalState>,
+    settings: IdeSettings,
+    session: IdeSession,
+    theme: IdeTheme,
+    available_fonts: Vec<DiscoveredFont>,
+    applied_font_family: String,
+    pending_restore_interpreter: Option<PathBuf>,
+    pending_restore_run_config: Option<String>,
+    last_dirty_edit_at: Option<Instant>,
+    was_window_focused: bool,
     recent_files: Vec<PathBuf>,
-    editor_font_size: f32,
     next_request_id: u64,
     latest_completion_req: u64,
     latest_goto_req: u64,
@@ -132,7 +146,16 @@ pub struct PyRustApp {
 
 impl PyRustApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
-        configure_ide_theme_and_fonts(&cc.egui_ctx);
+        let settings = load_settings();
+        let mut session = load_session();
+        let available_fonts = discover_system_coding_fonts();
+        let theme = IdeTheme::from_id(settings.theme);
+
+        apply_theme_to_egui(&cc.egui_ctx, &theme);
+        // Reserve Ctrl+= / Ctrl++ / Ctrl+- / Ctrl+0 for editor font zoom instead of scaling all chrome.
+        cc.egui_ctx.options_mut(|o| o.zoom_with_keyboard = false);
+        apply_editor_font(&cc.egui_ctx, &settings.editor_font_family, &available_fonts);
+        let applied_font_family = settings.editor_font_family.clone();
 
         let (cmd_tx, cmd_rx) = crossbeam_channel::unbounded::<BackendCommand>();
         let (event_tx, event_rx) = crossbeam_channel::unbounded::<BackendEvent>();
@@ -142,7 +165,23 @@ impl PyRustApp {
         let repaint: RepaintFn = Arc::new(move || egui_ctx.request_repaint());
         spawn_backend_worker(cmd_rx, event_tx, cc.egui_ctx.clone());
 
-        let initial_dir = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        let initial_dir = if settings.reopen_last_workspace {
+            session
+                .last_workspace
+                .clone()
+                .filter(|p| p.is_dir())
+                .map(|p| normalize_path(&p))
+        } else {
+            None
+        }
+        .unwrap_or_else(|| {
+            let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+            normalize_path(&cwd)
+        });
+        let saved_ws = session.workspace_session(&initial_dir).cloned();
+        session.record_recent_workspace(initial_dir.clone());
+        let _ = save_session(&session);
+
         let initial_run_configs = detect_run_configs(&initial_dir);
         let uv_path = detect_uv_executable();
         let uv_available = uv_path.is_some();
@@ -152,17 +191,6 @@ impl PyRustApp {
             Arc::clone(&repaint),
         );
 
-        let mut documents = HashMap::new();
-        let welcome_code = "import sys\n\ndef greet(name: str) -> str:\n    return f\"Hello from PyRust, {name}!\"\n\nprint(greet(\"Python\"))\nprint(\"Executable:\", sys.executable)\n";
-        let welcome_doc = OpenDocument::from_text("scratch.py", welcome_code);
-        documents.insert(1, welcome_doc);
-
-        let _ = cmd_tx.send(BackendCommand::OpenDocument {
-            doc_id: 1,
-            path: None,
-            version: 0,
-            content: Arc::from(welcome_code),
-        });
         let _ = cmd_tx.send(BackendCommand::OpenWorkspace(initial_dir.clone()));
 
         let git_worker = GitWorker::spawn(Arc::clone(&repaint));
@@ -170,13 +198,16 @@ impl PyRustApp {
         let search_worker = SearchWorker::spawn(Arc::clone(&repaint));
         let debug_session = DebugSession::spawn(Arc::clone(&repaint));
 
-        Self {
-            dock_state: create_default_layout(Some(1)),
+        let mut terminal_manager = TerminalManager::default();
+        terminal_manager.apply_preferred_shell(&settings.preferred_shell);
+
+        let mut app = Self {
+            dock_state: create_default_layout(None),
             workspace_root: initial_dir.clone(),
             project_tree: ProjectTree::new(initial_dir),
-            documents,
-            next_doc_id: 2,
-            active_doc_id: Some(1),
+            documents: HashMap::new(),
+            next_doc_id: 1,
+            active_doc_id: None,
             diagnostics_by_doc: HashMap::new(),
             gutter_marks_by_doc: HashMap::new(),
             git_worker,
@@ -193,8 +224,21 @@ impl PyRustApp {
             quick_open: None,
             new_project: None,
             tree_dialog: None,
+            settings_modal: None,
+            pending_restore_interpreter: saved_ws
+                .as_ref()
+                .and_then(|ws| ws.selected_interpreter.clone()),
+            pending_restore_run_config: saved_ws
+                .as_ref()
+                .and_then(|ws| ws.selected_run_config_label.clone()),
+            last_dirty_edit_at: None,
+            was_window_focused: true,
             recent_files: Vec::new(),
-            editor_font_size: DEFAULT_EDITOR_FONT_SIZE,
+            applied_font_family,
+            available_fonts,
+            theme,
+            settings,
+            session,
             next_request_id: 1,
             latest_completion_req: 0,
             latest_goto_req: 0,
@@ -225,13 +269,303 @@ impl PyRustApp {
                 kind: TerminalLineKind::System,
                 text: "PyRust IDE ready. Press F5 to run the active file or cell.".to_owned(),
             }],
-            terminal_manager: TerminalManager::default(),
+            terminal_manager,
             cmd_tx,
             event_rx,
             runtime_tx,
             runtime_rx,
             repaint,
+        };
+        app.packages_state.use_uv = app.uv_available && app.settings.use_uv_when_available;
+        app.apply_pending_run_config();
+        app.restore_workspace_session(saved_ws.as_ref(), app.settings.restore_open_tabs, true);
+        app
+    }
+
+    fn editor_view_config(&self) -> EditorViewConfig {
+        EditorViewConfig {
+            editor_font_size: self.settings.editor_font_size,
+            line_height_multiplier: self.settings.line_height_multiplier,
+            tab_size: self.settings.tab_size,
+            auto_close_pairs: self.settings.auto_close_pairs,
+            show_indent_guides: self.settings.show_indent_guides,
+            show_occurrence_highlights: self.settings.show_occurrence_highlights,
+            show_gutter_git_diff: self.settings.show_gutter_git_diff,
+            caret_blink: self.settings.caret_blink,
         }
+    }
+
+    fn apply_live_settings(&mut self, ctx: &egui::Context) {
+        self.theme = IdeTheme::from_id(self.settings.theme);
+        apply_theme_to_egui(ctx, &self.theme);
+        if self.applied_font_family != self.settings.editor_font_family {
+            apply_editor_font(ctx, &self.settings.editor_font_family, &self.available_fonts);
+            self.applied_font_family = self.settings.editor_font_family.clone();
+        }
+        self.terminal_manager
+            .apply_preferred_shell(&self.settings.preferred_shell);
+        self.packages_state.use_uv = self.uv_available && self.settings.use_uv_when_available;
+    }
+
+    fn open_settings_modal(&mut self) {
+        self.close_quick_open(false);
+        self.dismiss_autocomplete(None);
+        self.settings_modal = Some(SettingsModalState::open(&self.settings));
+    }
+
+    fn apply_pending_run_config(&mut self) {
+        if let Some(ref label) = self.pending_restore_run_config {
+            if let Some(idx) = self.run_configs.iter().position(|c| &c.label() == label) {
+                self.selected_run_config = idx;
+            }
+            self.pending_restore_run_config = None;
+        }
+    }
+
+    fn restore_workspace_session(
+        &mut self,
+        ws_opt: Option<&WorkspaceSession>,
+        restore_tabs: bool,
+        fallback_scratch: bool,
+    ) {
+        self.breakpoints.clear();
+        self.unsaved_breakpoints.clear();
+        self.debug_temp_map.clear();
+
+        if let Some(ws) = ws_opt {
+            for (path_str, lines) in &ws.breakpoints {
+                let p = normalize_path(Path::new(path_str));
+                if !p.is_file() {
+                    continue;
+                }
+                let set: BTreeSet<usize> = lines.iter().copied().filter(|&l| l > 0).collect();
+                if !set.is_empty() {
+                    self.breakpoints.insert(p, set);
+                }
+            }
+        }
+
+        let mut restored_any = false;
+        if restore_tabs {
+            if let Some(ws) = ws_opt {
+                let mut active_restored = None;
+                let active_norm = ws.active_file.as_deref().map(normalize_path);
+                for file in &ws.open_files {
+                    let norm = normalize_path(file);
+                    if !norm.is_file() {
+                        continue;
+                    }
+                    if let Some(doc_id) = self.open_file(norm.clone()) {
+                        restored_any = true;
+                        if active_norm.as_deref() == Some(norm.as_path()) {
+                            active_restored = Some(doc_id);
+                        }
+                    }
+                }
+                if let Some(doc_id) = active_restored {
+                    if let Some(loc) = self.dock_state.find_tab(&IdeTab::Editor(doc_id)) {
+                        self.dock_state.set_active_tab(loc);
+                    }
+                    self.active_doc_id = Some(doc_id);
+                }
+            }
+        }
+
+        if !restored_any && fallback_scratch {
+            let doc_id = self.next_doc_id;
+            self.next_doc_id += 1;
+            let welcome_code = "import sys\n\ndef greet(name: str) -> str:\n    return f\"Hello from PyRust, {name}!\"\n\nprint(greet(\"Python\"))\nprint(\"Executable:\", sys.executable)\n";
+            let welcome_doc = OpenDocument::from_text("scratch.py", welcome_code);
+            self.documents.insert(doc_id, welcome_doc);
+            let _ = self.cmd_tx.send(BackendCommand::OpenDocument {
+                doc_id,
+                path: None,
+                version: 0,
+                content: Arc::from(welcome_code),
+            });
+            self.dock_state = create_default_layout(Some(doc_id));
+            self.active_doc_id = Some(doc_id);
+        }
+    }
+
+    fn snapshot_and_save_session(&mut self) {
+        let mut open_files = Vec::new();
+        for doc in self.documents.values() {
+            if let Some(p) = doc.path() {
+                open_files.push(normalize_path(p));
+            }
+        }
+        open_files.sort();
+        open_files.dedup();
+        let active_file = self
+            .active_doc_id
+            .and_then(|id| self.documents.get(&id))
+            .and_then(|d| d.path())
+            .map(normalize_path);
+        let selected_interpreter = self.current_interpreter().map(|i| normalize_path(&i.path));
+        let selected_run_config_label = self
+            .run_configs
+            .get(self.selected_run_config)
+            .map(RunConfig::label);
+        let mut bp_map = HashMap::new();
+        for (path, lines) in &self.breakpoints {
+            if !lines.is_empty() {
+                let sorted: Vec<usize> = lines.iter().copied().collect();
+                bp_map.insert(normalize_path(path).to_string_lossy().into_owned(), sorted);
+            }
+        }
+        let ws = WorkspaceSession {
+            open_files,
+            active_file,
+            selected_interpreter,
+            selected_run_config_label,
+            breakpoints: bp_map,
+        };
+        self.session.set_workspace_session(&self.workspace_root, ws);
+        let _ = save_session(&self.session);
+    }
+
+    fn save_all_dirty_saved_documents(&mut self) {
+        let dirty_ids: Vec<u64> = self
+            .documents
+            .iter()
+            .filter_map(|(&id, doc)| match doc {
+                OpenDocument::Text(t) if !t.read_only && t.path.is_some() && t.is_dirty() => {
+                    Some(id)
+                }
+                _ => None,
+            })
+            .collect();
+        if dirty_ids.is_empty() {
+            self.last_dirty_edit_at = None;
+            return;
+        }
+        let trim = self.settings.trim_trailing_whitespace_on_save;
+        let ensure_nl = self.settings.ensure_final_newline_on_save;
+        let mut any_saved = false;
+        for doc_id in dirty_ids {
+            let saved_info = if let Some(OpenDocument::Text(text_doc)) =
+                self.documents.get_mut(&doc_id)
+            {
+                text_doc.apply_save_formatting(trim, ensure_nl);
+                match text_doc.save() {
+                    Ok(saved_path) => Some((
+                        saved_path,
+                        text_doc.version,
+                        text_doc.is_python(),
+                        text_doc.to_string_content(),
+                    )),
+                    Err(err) => {
+                        self.status_text = format!("Auto-save failed: {err}");
+                        None
+                    }
+                }
+            } else {
+                None
+            };
+            if let Some((saved_path, version, is_python, content)) = saved_info {
+                any_saved = true;
+                if is_python {
+                    let _ = self.cmd_tx.send(BackendCommand::DocumentSaved {
+                        doc_id,
+                        path: saved_path.clone(),
+                        version,
+                        content: Arc::from(content.as_str()),
+                    });
+                }
+                self.git_worker.send(GitCommand::ComputeGutterDiff {
+                    doc_id,
+                    version,
+                    path: saved_path,
+                    content,
+                });
+            }
+        }
+        if any_saved {
+            self.last_dirty_edit_at = None;
+            self.git_worker.send(GitCommand::Refresh);
+        }
+    }
+
+    fn switch_workspace(&mut self, norm_folder: PathBuf, restore_tabs: bool) {
+        self.snapshot_and_save_session();
+
+        let saved_ws = self.session.workspace_session(&norm_folder).cloned();
+        self.session.record_recent_workspace(norm_folder.clone());
+        let _ = save_session(&self.session);
+
+        if restore_tabs {
+            self.script_runner.stop();
+            for (_, kernel) in self.kernels.drain() {
+                kernel.shutdown();
+            }
+            for old_id in self.documents.keys().copied().collect::<Vec<_>>() {
+                let _ = self
+                    .cmd_tx
+                    .send(BackendCommand::DocumentClosed { doc_id: old_id });
+            }
+            self.documents.clear();
+            self.diagnostics_by_doc.clear();
+            self.gutter_marks_by_doc.clear();
+            self.active_doc_id = None;
+            self.dock_state = create_default_layout(None);
+        }
+
+        self.workspace_root = norm_folder.clone();
+        self.project_tree.set_root(norm_folder.clone());
+        self.close_quick_open(true);
+        self.git_publish = None;
+        self.tree_dialog = None;
+        self.replace_confirm = None;
+        self.packages_confirm = None;
+        self.settings_modal = None;
+        self.debug_session.send(DebugCommand::Stop);
+        self.search_worker.send(SearchCommand::Cancel);
+        self.search_state.reset_for_workspace();
+        self.dismiss_autocomplete(None);
+        self.last_dirty_edit_at = None;
+
+        self.pending_restore_interpreter = saved_ws
+            .as_ref()
+            .and_then(|ws| ws.selected_interpreter.clone());
+        self.pending_restore_run_config = saved_ws
+            .as_ref()
+            .and_then(|ws| ws.selected_run_config_label.clone());
+
+        let open_paths: HashSet<PathBuf> = self
+            .documents
+            .values()
+            .filter_map(|doc| doc.path().map(normalize_path))
+            .collect();
+        self.recent_files
+            .retain(|p| p.starts_with(&norm_folder) || open_paths.contains(p));
+        let has_open_editor = self
+            .documents
+            .keys()
+            .any(|id| self.dock_state.find_tab(&IdeTab::Editor(*id)).is_some());
+        if !has_open_editor {
+            self.dock_state = create_default_layout(None);
+        }
+        self.refresh_run_configs(None);
+        self.apply_pending_run_config();
+        self.status_text = format!("Opened workspace: {}", norm_folder.display());
+        self.git_panel_state.reset_for_workspace();
+        self.git_worker
+            .send(GitCommand::SetWorkspace(norm_folder.clone()));
+        let _ = self
+            .cmd_tx
+            .send(BackendCommand::OpenWorkspace(norm_folder.clone()));
+        self.restore_workspace_session(
+            saved_ws.as_ref(),
+            restore_tabs && self.settings.restore_open_tabs,
+            false,
+        );
+        self.queue_gutter_diff_for_all_open();
+        discover_interpreters_async(
+            norm_folder,
+            self.runtime_tx.clone(),
+            Arc::clone(&self.repaint),
+        );
     }
 
     fn current_interpreter(&self) -> Option<&PythonInterpreter> {
@@ -451,11 +785,16 @@ impl PyRustApp {
         self.close_quick_open(false);
         self.dismiss_autocomplete(None);
         let default_parent = self
-            .workspace_root
-            .parent()
-            .map(PathBuf::from)
+            .settings
+            .default_projects_dir
+            .clone()
+            .filter(|p| p.is_dir())
+            .or_else(|| self.workspace_root.parent().map(PathBuf::from))
             .unwrap_or_else(|| self.workspace_root.clone());
-        self.new_project = Some(NewProjectState::new(default_parent, self.uv_available));
+        self.new_project = Some(NewProjectState::new(
+            default_parent,
+            self.uv_available && self.settings.use_uv_when_available,
+        ));
     }
 
     fn refresh_run_configs(&mut self, prefer_template: Option<ProjectTemplate>) {
@@ -483,44 +822,7 @@ impl PyRustApp {
     fn open_folder_dialog(&mut self) {
         if let Some(folder) = rfd::FileDialog::new().pick_folder() {
             let norm_folder = normalize_path(&folder);
-            self.workspace_root = norm_folder.clone();
-            self.project_tree.set_root(norm_folder.clone());
-            self.close_quick_open(true);
-            self.git_publish = None;
-            self.tree_dialog = None;
-            self.replace_confirm = None;
-            self.packages_confirm = None;
-            self.debug_session.send(DebugCommand::Stop);
-            self.search_worker.send(SearchCommand::Cancel);
-            self.search_state.reset_for_workspace();
-            self.dismiss_autocomplete(None);
-            let open_paths: HashSet<PathBuf> = self
-                .documents
-                .values()
-                .filter_map(|doc| doc.path().map(normalize_path))
-                .collect();
-            self.recent_files
-                .retain(|p| p.starts_with(&norm_folder) || open_paths.contains(p));
-            let has_open_editor = self
-                .documents
-                .keys()
-                .any(|id| self.dock_state.find_tab(&IdeTab::Editor(*id)).is_some());
-            if !has_open_editor {
-                self.dock_state = create_default_layout(None);
-            }
-            self.refresh_run_configs(None);
-            self.status_text = format!("Opened workspace: {}", norm_folder.display());
-            self.git_panel_state.reset_for_workspace();
-            self.git_worker.send(GitCommand::SetWorkspace(norm_folder.clone()));
-            self.queue_gutter_diff_for_all_open();
-            let _ = self
-                .cmd_tx
-                .send(BackendCommand::OpenWorkspace(norm_folder.clone()));
-            discover_interpreters_async(
-                norm_folder,
-                self.runtime_tx.clone(),
-                Arc::clone(&self.repaint),
-            );
+            self.switch_workspace(norm_folder, false);
         }
     }
 
@@ -568,7 +870,8 @@ impl PyRustApp {
         };
 
         self.creating_venv = true;
-        self.status_text = if self.uv_available {
+        let use_uv = self.uv_available && self.settings.use_uv_when_available;
+        self.status_text = if use_uv {
             "Creating .venv virtual environment (uv)...".to_owned()
         } else {
             "Creating .venv virtual environment...".to_owned()
@@ -577,7 +880,7 @@ impl PyRustApp {
         create_venv_async(
             base_python,
             self.workspace_root.clone(),
-            self.uv_available,
+            use_uv,
             self.runtime_tx.clone(),
             Arc::clone(&self.repaint),
         );
@@ -1081,11 +1384,23 @@ impl PyRustApp {
 
             let default_name = doc.title().to_owned();
             let result = if doc.path().is_some() {
+                if let OpenDocument::Text(text_doc) = doc {
+                    text_doc.apply_save_formatting(
+                        self.settings.trim_trailing_whitespace_on_save,
+                        self.settings.ensure_final_newline_on_save,
+                    );
+                }
                 doc.save()
             } else if let Some(target_path) = rfd::FileDialog::new()
                 .set_file_name(&default_name)
                 .save_file()
             {
+                if let OpenDocument::Text(text_doc) = doc {
+                    text_doc.apply_save_formatting(
+                        self.settings.trim_trailing_whitespace_on_save,
+                        self.settings.ensure_final_newline_on_save,
+                    );
+                }
                 doc.save_as(target_path)
             } else {
                 return;
@@ -1243,9 +1558,27 @@ impl PyRustApp {
             match event {
                 RuntimeEvent::InterpretersDiscovered(list) => {
                     let prev_path = self.current_interpreter().map(|i| i.path.clone());
+                    let restore_path = self.pending_restore_interpreter.take();
                     self.interpreters = list;
-                    // اولویت با .venv پروژه جدید؛ وگرنه حفظ انتخاب قبلی یا اولین مفسر
-                    if let Some(venv_idx) = self
+                    // Restore saved session interpreter first, then workspace .venv, then previous/first.
+                    if let Some(target) = restore_path.as_deref() {
+                        let target_norm = normalize_path(target);
+                        if let Some(idx) = self
+                            .interpreters
+                            .iter()
+                            .position(|i| normalize_path(&i.path) == target_norm)
+                        {
+                            self.selected_interpreter = Some(idx);
+                        } else if let Some(venv_idx) = self
+                            .interpreters
+                            .iter()
+                            .position(|i| i.kind == InterpreterKind::WorkspaceVenv)
+                        {
+                            self.selected_interpreter = Some(venv_idx);
+                        } else {
+                            self.selected_interpreter = (!self.interpreters.is_empty()).then_some(0);
+                        }
+                    } else if let Some(venv_idx) = self
                         .interpreters
                         .iter()
                         .position(|i| i.kind == InterpreterKind::WorkspaceVenv)
@@ -1327,7 +1660,10 @@ impl PyRustApp {
                         self.dock_state = create_default_layout(None);
 
                         let norm_root = normalize_path(&created.project_dir);
+                        self.snapshot_and_save_session();
                         self.workspace_root = norm_root.clone();
+                        self.session.record_recent_workspace(norm_root.clone());
+                        let _ = save_session(&self.session);
                         self.project_tree.set_root(norm_root.clone());
                         self.refresh_run_configs(Some(created.template));
                         self.git_worker.send(GitCommand::SetWorkspace(norm_root.clone()));
@@ -1669,12 +2005,32 @@ impl eframe::App for PyRustApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_events();
 
+        // Global Settings shortcut (`Ctrl+,`)
+        if self.new_project.is_none()
+            && self.git_publish.is_none()
+            && self.tree_dialog.is_none()
+            && self.replace_confirm.is_none()
+            && self.packages_confirm.is_none()
+            && self.quick_open.is_none()
+            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Comma))
+        {
+            if self.settings_modal.is_some() {
+                if let Some(modal) = self.settings_modal.take() {
+                    self.settings = modal.original;
+                    self.apply_live_settings(ctx);
+                }
+            } else {
+                self.open_settings_modal();
+            }
+        }
+
         // میانبر New Project (`Ctrl+Alt+N`)
         if self.new_project.is_none()
             && self.git_publish.is_none()
             && self.tree_dialog.is_none()
             && self.replace_confirm.is_none()
             && self.packages_confirm.is_none()
+            && self.settings_modal.is_none()
             && ctx.input_mut(|i| {
                 i.consume_key(
                     egui::Modifiers::COMMAND | egui::Modifiers::ALT,
@@ -1691,6 +2047,7 @@ impl eframe::App for PyRustApp {
             && self.tree_dialog.is_none()
             && self.replace_confirm.is_none()
             && self.packages_confirm.is_none()
+            && self.settings_modal.is_none()
         {
             if ctx.input_mut(|i| i.consume_key(egui::Modifiers::ALT, egui::Key::F12)) {
                 self.open_interactive_terminal();
@@ -1737,7 +2094,8 @@ impl eframe::App for PyRustApp {
             || self.git_publish.is_some()
             || self.tree_dialog.is_some()
             || self.replace_confirm.is_some()
-            || self.packages_confirm.is_some();
+            || self.packages_confirm.is_some()
+            || self.settings_modal.is_some();
 
         // میانبرهای سراسری
         if !modal_open {
@@ -1769,7 +2127,7 @@ impl eframe::App for PyRustApp {
                 self.run_active();
             }
             if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Num0)) {
-                self.editor_font_size = DEFAULT_EDITOR_FONT_SIZE;
+                self.settings.editor_font_size = DEFAULT_EDITOR_FONT_SIZE;
             } else if ctx.input_mut(|i| {
                 i.consume_key(egui::Modifiers::COMMAND, egui::Key::Equals)
                     || i.consume_key(
@@ -1782,10 +2140,10 @@ impl eframe::App for PyRustApp {
                         egui::Key::Plus,
                     )
             }) {
-                self.editor_font_size = (self.editor_font_size + 1.0_f32)
+                self.settings.editor_font_size = (self.settings.editor_font_size + 1.0_f32)
                     .clamp(MIN_EDITOR_FONT_SIZE, MAX_EDITOR_FONT_SIZE);
             } else if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Minus)) {
-                self.editor_font_size = (self.editor_font_size - 1.0_f32)
+                self.settings.editor_font_size = (self.settings.editor_font_size - 1.0_f32)
                     .clamp(MIN_EDITOR_FONT_SIZE, MAX_EDITOR_FONT_SIZE);
             }
         }
@@ -2097,9 +2455,66 @@ impl eframe::App for PyRustApp {
             }
         }
 
+        // Render Settings modal BEFORE DockArea with strict single-area z-order safety.
+        if let Some(mut sm_state) = self.settings_modal.take() {
+            let cfg_dir = config_dir();
+            let sm_action = show_settings_modal(
+                ctx,
+                &mut sm_state,
+                &self.theme,
+                &self.available_fonts,
+                &cfg_dir,
+            );
+            match sm_action {
+                SettingsModalAction::None => {
+                    self.settings_modal = Some(sm_state);
+                }
+                SettingsModalAction::LiveChanged => {
+                    self.settings = sm_state.draft.clone().sanitized();
+                    self.apply_live_settings(ctx);
+                    self.settings_modal = Some(sm_state);
+                }
+                SettingsModalAction::SaveAndClose => {
+                    self.settings = sm_state.draft.sanitized();
+                    self.apply_live_settings(ctx);
+                    if let Err(err) = save_settings(&self.settings) {
+                        self.status_text = format!("Failed to save settings: {err}");
+                    } else {
+                        self.status_text = "Settings saved".to_owned();
+                    }
+                    self.pending_focus_doc = self.active_doc_id;
+                    ctx.request_repaint();
+                }
+                SettingsModalAction::CancelRestore => {
+                    self.settings = sm_state.original;
+                    self.apply_live_settings(ctx);
+                    self.pending_focus_doc = self.active_doc_id;
+                    ctx.request_repaint();
+                }
+                SettingsModalAction::BrowseDefaultProjectsDir => {
+                    if let Some(folder) = rfd::FileDialog::new().pick_folder() {
+                        sm_state.draft.default_projects_dir = Some(normalize_path(&folder));
+                        self.settings = sm_state.draft.clone().sanitized();
+                        self.apply_live_settings(ctx);
+                    }
+                    self.settings_modal = Some(sm_state);
+                }
+                SettingsModalAction::OpenConfigFolder => {
+                    let _ = std::fs::create_dir_all(&cfg_dir);
+                    if let Err(err) = reveal_in_file_manager(&cfg_dir) {
+                        self.status_text = format!("Cannot open config folder: {err}");
+                    }
+                    self.settings_modal = Some(sm_state);
+                }
+            }
+        }
+
         let script_running = self.script_runner.is_running();
 
         // ۱. نوار منو و نوار ابزار اجرا (شبیه PyCharm)
+        let mut recent_to_open: Option<PathBuf> = None;
+        let mut clear_recent_clicked = false;
+        let mut open_settings_clicked = false;
         egui::TopBottomPanel::top("top_bar").show(ctx, |ui| {
             egui::menu::bar(ui, |ui| {
                 ui.menu_button("File", |ui| {
@@ -2111,9 +2526,36 @@ impl eframe::App for PyRustApp {
                         ui.close_menu();
                         self.open_folder_dialog();
                     }
+                    ui.menu_button("Recent Projects", |ui| {
+                        let recents = self.session.recent_workspaces.clone();
+                        if recents.is_empty() {
+                            ui.label(RichText::new("No recent projects").weak().small());
+                        } else {
+                            for path in recents {
+                                let label = path
+                                    .file_name()
+                                    .map(|n| format!("{}  ({})", n.to_string_lossy(), path.display()))
+                                    .unwrap_or_else(|| path.display().to_string());
+                                if ui.button(label).clicked() {
+                                    ui.close_menu();
+                                    recent_to_open = Some(path);
+                                }
+                            }
+                            ui.separator();
+                            if ui.button("Clear Recent").clicked() {
+                                ui.close_menu();
+                                clear_recent_clicked = true;
+                            }
+                        }
+                    });
                     if ui.button("Save (Ctrl+S)").clicked() {
                         ui.close_menu();
                         self.save_active_document();
+                    }
+                    ui.separator();
+                    if ui.button("Settings... (Ctrl+,)").clicked() {
+                        ui.close_menu();
+                        open_settings_clicked = true;
                     }
                     ui.separator();
                     if ui.button("Quit").clicked() {
@@ -2296,6 +2738,7 @@ impl eframe::App for PyRustApp {
 
                     if interp_changed {
                         self.trigger_probe_current_interpreter();
+                        self.snapshot_and_save_session();
                     }
 
                     if browse_clicked {
@@ -2311,6 +2754,22 @@ impl eframe::App for PyRustApp {
                 });
             });
         });
+
+        if open_settings_clicked {
+            self.open_settings_modal();
+        }
+        if clear_recent_clicked {
+            self.session.clear_recent_workspaces();
+            let _ = save_session(&self.session);
+            self.status_text = "Cleared recent projects list".to_owned();
+        }
+        if let Some(target_ws) = recent_to_open {
+            if target_ws.is_dir() {
+                self.switch_workspace(normalize_path(&target_ws), true);
+            } else {
+                self.status_text = format!("Workspace folder not found: {}", target_ws.display());
+            }
+        }
 
         // ۲. نوار وضعیت پایین
         egui::TopBottomPanel::bottom("status_bar").show(ctx, |ui| {
@@ -2416,6 +2875,7 @@ impl eframe::App for PyRustApp {
                     .iter()
                     .any(|i| i.kind == InterpreterKind::WorkspaceVenv);
                 let packages_running = self.package_manager.is_running();
+                let editor_config = self.editor_view_config();
                 let mut viewer = IdeTabViewer {
                     project_tree: &mut self.project_tree,
                     documents: &mut self.documents,
@@ -2444,7 +2904,9 @@ impl eframe::App for PyRustApp {
                     creating_venv: self.creating_venv,
                     autocomplete: self.autocomplete.as_ref(),
                     find_bar: &mut self.find_bar,
-                    editor_font_size: self.editor_font_size,
+                    editor_config,
+                    terminal_font_size: self.settings.terminal_font_size,
+                    theme: &self.theme,
                     modal_open,
                     pending_focus_scroll,
                     pending_focus_doc,
@@ -2503,13 +2965,23 @@ impl eframe::App for PyRustApp {
             self.dismiss_autocomplete(None);
         }
 
+        let mut any_saved_doc_edited = false;
         for update in actions.doc_updates {
+            if update.path.is_some() {
+                any_saved_doc_edited = true;
+            }
             let _ = self.cmd_tx.send(BackendCommand::DocumentChanged {
                 doc_id: update.doc_id,
                 path: update.path,
                 version: update.version,
                 content: update.content,
             });
+        }
+        if !actions.git_doc_updates.is_empty() {
+            any_saved_doc_edited = true;
+        }
+        if any_saved_doc_edited {
+            self.last_dirty_edit_at = Some(Instant::now());
         }
 
         if let Some(dismiss_doc_id) = actions.dismiss_completion {
@@ -2595,7 +3067,8 @@ impl eframe::App for PyRustApp {
             self.handle_notebook_action(doc_id, nb_act);
         }
         if let Some(new_size) = actions.new_editor_font_size {
-            self.editor_font_size = new_size.clamp(MIN_EDITOR_FONT_SIZE, MAX_EDITOR_FONT_SIZE);
+            self.settings.editor_font_size =
+                new_size.clamp(MIN_EDITOR_FONT_SIZE, MAX_EDITOR_FONT_SIZE);
         }
         for update in actions.git_doc_updates {
             if let Some(path) = update.path {
@@ -2692,9 +3165,43 @@ impl eframe::App for PyRustApp {
         if let Some(path) = actions.open_file {
             self.open_file(path);
         }
+
+        // Zero-idle-CPU Auto-Save: schedule repaint timers ONLY while a saved document is dirty.
+        let window_focused = ctx.input(|i| i.focused);
+        match self.settings.auto_save {
+            AutoSaveMode::Off => {
+                self.last_dirty_edit_at = None;
+            }
+            AutoSaveMode::OnFocusLost => {
+                if self.was_window_focused && !window_focused {
+                    self.save_all_dirty_saved_documents();
+                }
+            }
+            AutoSaveMode::AfterDelay { delay_ms } => {
+                let has_dirty_saved = self.documents.values().any(|doc| match doc {
+                    OpenDocument::Text(t) => !t.read_only && t.path.is_some() && t.is_dirty(),
+                    OpenDocument::Notebook(_) => false,
+                });
+                if !has_dirty_saved {
+                    self.last_dirty_edit_at = None;
+                } else {
+                    let delay = Duration::from_millis(delay_ms.clamp(500, 30_000));
+                    let started = *self.last_dirty_edit_at.get_or_insert_with(Instant::now);
+                    let elapsed = started.elapsed();
+                    if elapsed >= delay {
+                        self.save_all_dirty_saved_documents();
+                    } else {
+                        ctx.request_repaint_after(delay - elapsed);
+                    }
+                }
+            }
+        }
+        self.was_window_focused = window_focused;
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.snapshot_and_save_session();
+        let _ = save_settings(&self.settings);
         self.script_runner.stop();
         self.package_manager.stop();
         self.debug_session.shutdown();
@@ -3520,6 +4027,7 @@ impl PyRustApp {
             path: map_key,
             lines,
         });
+        self.snapshot_and_save_session();
     }
 
     fn toggle_breakpoint_at_cursor(&mut self) {
@@ -3733,7 +4241,7 @@ impl PyRustApp {
             args,
             cwd,
             breakpoints: bps,
-            just_my_code: true,
+            just_my_code: self.settings.debug_just_my_code,
         });
     }
 
@@ -3803,130 +4311,6 @@ impl PyRustApp {
             }
         }
     }
-}
-
-fn configure_ide_theme_and_fonts(ctx: &egui::Context) {
-    let mut visuals = egui::Visuals::dark();
-    visuals.panel_fill = Color32::from_rgb(43, 45, 48);
-    visuals.window_fill = Color32::from_rgb(43, 45, 48);
-    visuals.extreme_bg_color = Color32::from_rgb(30, 31, 34);
-    visuals.faint_bg_color = Color32::from_rgb(38, 40, 46);
-    visuals.selection.bg_fill = Color32::from_rgb(46, 67, 110);
-    visuals.selection.stroke = egui::Stroke::new(1.0_f32, Color32::from_rgb(86, 168, 245));
-    visuals.widgets.noninteractive.bg_stroke =
-        egui::Stroke::new(1.0_f32, Color32::from_rgb(57, 59, 64));
-    ctx.set_visuals(visuals);
-    // Reserve Ctrl+= / Ctrl++ / Ctrl+- / Ctrl+0 for editor font zoom instead of scaling all chrome.
-    ctx.options_mut(|o| o.zoom_with_keyboard = false);
-
-    if let Some((font_name, bytes)) = load_system_coding_font() {
-        let mut fonts = egui::FontDefinitions::default();
-        fonts
-            .font_data
-            .insert(font_name.clone(), egui::FontData::from_owned(bytes));
-        fonts
-            .families
-            .entry(egui::FontFamily::Monospace)
-            .or_default()
-            .insert(0, font_name);
-        ctx.set_fonts(fonts);
-    }
-}
-
-fn load_system_coding_font() -> Option<(String, Vec<u8>)> {
-    const FONT_CANDIDATES: &[&str] = &[
-        "JetBrainsMono-Regular.ttf",
-        "CascadiaMono.ttf",
-        "CascadiaCode.ttf",
-        "consola.ttf",
-        "FiraCode-Regular.ttf",
-        "DejaVuSansMono.ttf",
-    ];
-    const MAX_FONT_BYTES: u64 = 20 * 1024 * 1024;
-
-    let mut search_dirs: Vec<PathBuf> = Vec::new();
-    #[cfg(windows)]
-    {
-        search_dirs.push(PathBuf::from(r"C:\Windows\Fonts"));
-        if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA") {
-            search_dirs.push(
-                PathBuf::from(local_app_data)
-                    .join("Microsoft")
-                    .join("Windows")
-                    .join("Fonts"),
-            );
-        }
-    }
-    #[cfg(target_os = "macos")]
-    {
-        search_dirs.push(PathBuf::from("/System/Library/Fonts"));
-        search_dirs.push(PathBuf::from("/Library/Fonts"));
-        if let Some(home) = std::env::var_os("HOME") {
-            search_dirs.push(PathBuf::from(home).join("Library").join("Fonts"));
-        }
-    }
-    #[cfg(all(unix, not(target_os = "macos")))]
-    {
-        search_dirs.push(PathBuf::from("/usr/share/fonts"));
-        search_dirs.push(PathBuf::from("/usr/local/share/fonts"));
-        if let Some(home) = std::env::var_os("HOME") {
-            let home_path = PathBuf::from(home);
-            search_dirs.push(home_path.join(".local").join("share").join("fonts"));
-            search_dirs.push(home_path.join(".fonts"));
-        }
-    }
-
-    for candidate in FONT_CANDIDATES {
-        for dir in &search_dirs {
-            if let Some(path) = find_font_file(dir, candidate, 4) {
-                let Ok(meta) = std::fs::metadata(&path) else {
-                    continue;
-                };
-                if meta.len() == 0 || meta.len() > MAX_FONT_BYTES {
-                    continue;
-                }
-                if let Ok(bytes) = std::fs::read(&path) {
-                    return Some(("system_coding_mono".to_owned(), bytes));
-                }
-            }
-        }
-    }
-    None
-}
-
-fn find_font_file(dir: &Path, target_name: &str, max_depth: usize) -> Option<PathBuf> {
-    let direct = dir.join(target_name);
-    if direct.is_file() {
-        return Some(direct);
-    }
-    if max_depth == 0 {
-        return None;
-    }
-    let entries = std::fs::read_dir(dir).ok()?;
-    let mut subdirs = Vec::new();
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let Ok(file_type) = entry.file_type() else {
-            continue;
-        };
-        if file_type.is_file() {
-            if path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(|n| n.eq_ignore_ascii_case(target_name))
-            {
-                return Some(path);
-            }
-        } else if file_type.is_dir() {
-            subdirs.push(path);
-        }
-    }
-    for subdir in subdirs {
-        if let Some(found) = find_font_file(&subdir, target_name, max_depth - 1) {
-            return Some(found);
-        }
-    }
-    None
 }
 
 fn normalize_path(path: &Path) -> PathBuf {

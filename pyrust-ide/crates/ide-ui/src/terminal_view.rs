@@ -1,3 +1,4 @@
+use crate::theme::IdeTheme;
 use egui::text::{LayoutJob, TextFormat};
 use egui::{
     Color32, CursorIcon, Event, EventFilter, FontId, Key, PointerButton, Pos2, Rect, RichText,
@@ -11,31 +12,25 @@ use ide_terminal::{
 use std::sync::Arc;
 use std::time::Duration;
 
-const TERM_BG: Color32 = Color32::from_rgb(27, 28, 31);
-const TOOLBAR_BG: Color32 = Color32::from_rgb(36, 38, 42);
-const DIVIDER: Color32 = Color32::from_rgb(55, 58, 64);
-const TAB_ACTIVE_BG: Color32 = Color32::from_rgb(46, 67, 110);
-const TAB_IDLE_BG: Color32 = Color32::from_rgb(43, 45, 48);
-const DEFAULT_FG: Color32 = Color32::from_rgb(212, 216, 224);
-const CURSOR_FG: Color32 = Color32::from_rgb(27, 28, 31);
-const CURSOR_BG: Color32 = Color32::from_rgb(206, 210, 218);
 const ENV_BADGE_BG: Color32 = Color32::from_rgb(34, 62, 42);
 const ENV_BADGE_FG: Color32 = Color32::from_rgb(122, 198, 134);
 const ERROR_RED: Color32 = Color32::from_rgb(240, 118, 112);
-const FOCUS_BORDER: Color32 = Color32::from_rgb(53, 116, 240);
-const UNFOCUS_BORDER: Color32 = Color32::from_rgb(57, 59, 64);
 
-const TERM_FONT_SIZE: f32 = 13.5;
 const CARET_BLINK_SECS: f64 = 0.530;
 const CANVAS_PAD_X: f32 = 6.0;
 const CANVAS_PAD_Y: f32 = 4.0;
 
-fn selection_fill() -> Color32 {
-    Color32::from_rgba_unmultiplied(46, 92, 168, 140)
+fn selection_fill(theme: &IdeTheme) -> Color32 {
+    theme.selection_bg
 }
 
-fn cursor_unfocused_color() -> Color32 {
-    Color32::from_rgba_unmultiplied(206, 210, 218, 95)
+fn cursor_unfocused_color(theme: &IdeTheme) -> Color32 {
+    Color32::from_rgba_unmultiplied(
+        theme.term_cursor.r(),
+        theme.term_cursor.g(),
+        theme.term_cursor.b(),
+        95,
+    )
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -94,6 +89,20 @@ impl TerminalManager {
 
     pub fn request_focus(&mut self) {
         self.pending_focus = true;
+    }
+
+    pub fn apply_preferred_shell(&mut self, preferred: &str) {
+        if preferred == "Auto" || preferred.trim().is_empty() {
+            self.selected_shell_idx = 0;
+            return;
+        }
+        if let Some(idx) = self
+            .shells
+            .iter()
+            .position(|s| s.label.eq_ignore_ascii_case(preferred))
+        {
+            self.selected_shell_idx = idx;
+        }
     }
 
     pub fn spawn_session(
@@ -158,6 +167,9 @@ impl TerminalManager {
         &mut self,
         ui: &mut egui::Ui,
         modal_open: bool,
+        terminal_font_size: f32,
+        caret_blink: bool,
+        theme: &IdeTheme,
         env_factory: impl Fn() -> TerminalEnvConfig,
         active_venv: Option<&VenvTarget>,
         repaint: RepaintFn,
@@ -184,14 +196,18 @@ impl TerminalManager {
             .is_some_and(|s| s.session.is_alive());
 
         egui::Frame::none()
-            .fill(TOOLBAR_BG)
+            .fill(theme.panel_bg)
             .inner_margin(egui::Margin::symmetric(6.0_f32, 3.0_f32))
             .show(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = egui::vec2(4.0_f32, 3.0_f32);
                     for (idx, tab) in self.sessions.iter().enumerate() {
                         let is_active = idx == self.active_idx;
-                        let bg = if is_active { TAB_ACTIVE_BG } else { TAB_IDLE_BG };
+                        let bg = if is_active {
+                            theme.selected_bg
+                        } else {
+                            theme.card_bg
+                        };
                         let suffix = if tab.session.is_alive() { "" } else { " [exited]" };
                         egui::Frame::none()
                             .fill(bg)
@@ -205,7 +221,7 @@ impl TerminalManager {
                                             egui::Button::new(
                                                 RichText::new(format!("{}{}", tab.title, suffix))
                                                     .small()
-                                                    .color(Color32::from_rgb(225, 228, 234)),
+                                                    .color(theme.text_primary),
                                             )
                                             .frame(false),
                                         )
@@ -219,7 +235,7 @@ impl TerminalManager {
                                             egui::Button::new(
                                                 RichText::new("X")
                                                     .small()
-                                                    .color(Color32::from_rgb(160, 166, 178)),
+                                                    .color(theme.text_muted),
                                             )
                                             .frame(false),
                                         )
@@ -424,7 +440,8 @@ impl TerminalManager {
             egui::vec2(ui.available_width().max(1.0_f32), 1.0_f32),
             Sense::hover(),
         );
-        ui.painter().rect_filled(div_rect, Rounding::ZERO, DIVIDER);
+        ui.painter()
+            .rect_filled(div_rect, Rounding::ZERO, theme.divider);
 
         // Inline warning banner when toggling venv on a non-empty or busy command line.
         let warning_opt = self.sessions.get_mut(self.active_idx).and_then(|tab| {
@@ -485,7 +502,15 @@ impl TerminalManager {
             self.last_error = Some(write_err);
         }
 
-        render_terminal_canvas(ui, tab, modal_open, &mut self.pending_focus);
+        render_terminal_canvas(
+            ui,
+            tab,
+            modal_open,
+            terminal_font_size,
+            caret_blink,
+            theme,
+            &mut self.pending_focus,
+        );
     }
 }
 
@@ -493,6 +518,9 @@ fn render_terminal_canvas(
     ui: &mut egui::Ui,
     tab: &mut TerminalTabSession,
     modal_open: bool,
+    terminal_font_size: f32,
+    caret_blink: bool,
+    theme: &IdeTheme,
     pending_focus: &mut bool,
 ) {
     let available = ui.available_rect_before_wrap();
@@ -516,7 +544,7 @@ fn render_terminal_canvas(
         *pending_focus = false;
     }
 
-    let font_id = FontId::monospace(TERM_FONT_SIZE);
+    let font_id = FontId::monospace(terminal_font_size);
     let (char_w, row_h) = measure_cell_metrics(ui, &font_id);
 
     let usable_w = (canvas_w - CANVAS_PAD_X * 2.0_f32).max(char_w * 20.0_f32);
@@ -688,11 +716,11 @@ fn render_terminal_canvas(
 
     // ── Paint terminal grid (1 LayoutJob per row) ──────────────────────────────
     let painter = ui.painter_at(canvas_rect);
-    painter.rect_filled(canvas_rect, Rounding::ZERO, TERM_BG);
+    painter.rect_filled(canvas_rect, Rounding::ZERO, theme.term_bg);
     let border_color = if has_focus {
-        FOCUS_BORDER
+        theme.accent
     } else {
-        UNFOCUS_BORDER
+        theme.divider
     };
     painter.rect_stroke(
         canvas_rect.shrink(0.5_f32),
@@ -709,7 +737,7 @@ fn render_terminal_canvas(
         let mut col_cursor = 0usize;
         for span in spans {
             let char_count = span.text.chars().count();
-            let (_, bg) = resolve_style_colors(span.style);
+            let (_, bg) = resolve_style_colors(span.style, theme);
             if let Some(bg_color) = bg {
                 let bg_rect = Rect::from_min_size(
                     Pos2::new(origin.x + col_cursor as f32 * char_w, y),
@@ -734,7 +762,7 @@ fn render_terminal_canvas(
                         Pos2::new(origin.x + from_c as f32 * char_w, y),
                         egui::vec2((to_c - from_c) as f32 * char_w, row_h),
                     );
-                    painter.rect_filled(sel_rect, Rounding::ZERO, selection_fill());
+                    painter.rect_filled(sel_rect, Rounding::ZERO, selection_fill(theme));
                 }
             }
         }
@@ -743,7 +771,7 @@ fn render_terminal_canvas(
         let mut job = LayoutJob::default();
         job.wrap.max_width = f32::INFINITY;
         for span in spans {
-            let (fg, _) = resolve_style_colors(span.style);
+            let (fg, _) = resolve_style_colors(span.style, theme);
             let underline = if span.style.underline {
                 Stroke::new(1.0_f32, fg)
             } else {
@@ -761,7 +789,7 @@ fn render_terminal_canvas(
             );
         }
         let galley = ui.fonts(|f| f.layout_job(job));
-        painter.galley(Pos2::new(origin.x, y), galley, DEFAULT_FG);
+        painter.galley(Pos2::new(origin.x, y), galley, theme.term_fg);
     }
 
     // Focused-only cursor blinking (~530 ms; zero repaints when unfocused or OS unfocused).
@@ -792,16 +820,20 @@ fn render_terminal_canvas(
         );
 
         if has_focus && window_focused {
-            let elapsed = (now - last_activity).max(0.0);
-            let phase = (elapsed / CARET_BLINK_SECS) as u64;
-            let visible = phase % 2 == 0;
-            let wait_secs =
-                (CARET_BLINK_SECS - (elapsed % CARET_BLINK_SECS)).clamp(0.016, CARET_BLINK_SECS);
-            ui.ctx()
-                .request_repaint_after(Duration::from_secs_f64(wait_secs));
+            let visible = if caret_blink {
+                let elapsed = (now - last_activity).max(0.0);
+                let phase = (elapsed / CARET_BLINK_SECS) as u64;
+                let wait_secs =
+                    (CARET_BLINK_SECS - (elapsed % CARET_BLINK_SECS)).clamp(0.016, CARET_BLINK_SECS);
+                ui.ctx()
+                    .request_repaint_after(Duration::from_secs_f64(wait_secs));
+                phase % 2 == 0
+            } else {
+                true
+            };
 
             if visible {
-                painter.rect_filled(cursor_rect, Rounding::ZERO, CURSOR_BG);
+                painter.rect_filled(cursor_rect, Rounding::ZERO, theme.term_cursor);
                 if let Some(ch) = snap
                     .plain_lines
                     .get(cur_r as usize)
@@ -813,7 +845,7 @@ fn render_terminal_canvas(
                             egui::Align2::LEFT_TOP,
                             ch.to_string(),
                             font_id,
-                            CURSOR_FG,
+                            theme.term_bg,
                         );
                     }
                 }
@@ -823,7 +855,7 @@ fn render_terminal_canvas(
             painter.rect_stroke(
                 cursor_rect,
                 Rounding::ZERO,
-                Stroke::new(1.0_f32, cursor_unfocused_color()),
+                Stroke::new(1.0_f32, cursor_unfocused_color(theme)),
             );
         }
     }
@@ -907,26 +939,26 @@ fn key_to_ctrl_letter(key: Key) -> Option<u8> {
     }
 }
 
-fn resolve_style_colors(style: TerminalCellStyle) -> (Color32, Option<Color32>) {
-    let raw_fg = map_term_color(style.fg, style.bold, true);
+fn resolve_style_colors(style: TerminalCellStyle, theme: &IdeTheme) -> (Color32, Option<Color32>) {
+    let raw_fg = map_term_color(style.fg, style.bold, true, theme);
     let raw_bg = match style.bg {
         TermColor::Default => None,
-        other => Some(map_term_color(other, false, false)),
+        other => Some(map_term_color(other, false, false, theme)),
     };
     if style.inverse {
-        (raw_bg.unwrap_or(TERM_BG), Some(raw_fg))
+        (raw_bg.unwrap_or(theme.term_bg), Some(raw_fg))
     } else {
         (raw_fg, raw_bg)
     }
 }
 
-fn map_term_color(color: TermColor, bold: bool, is_fg: bool) -> Color32 {
+fn map_term_color(color: TermColor, bold: bool, is_fg: bool, theme: &IdeTheme) -> Color32 {
     match color {
         TermColor::Default => {
             if is_fg {
-                DEFAULT_FG
+                theme.term_fg
             } else {
-                TERM_BG
+                theme.term_bg
             }
         }
         TermColor::Rgb(r, g, b) => Color32::from_rgb(r, g, b),
@@ -936,34 +968,14 @@ fn map_term_color(color: TermColor, bold: bool, is_fg: bool) -> Color32 {
             } else {
                 idx
             };
-            ansi_256_color(effective)
+            ansi_256_color(effective, theme)
         }
     }
 }
 
-fn ansi_256_color(idx: u8) -> Color32 {
-    // JetBrains New UI Dark inspired 16-color ANSI palette
-    const ANSI_16: [(u8, u8, u8); 16] = [
-        (30, 31, 34),    // 0 black
-        (214, 96, 92),   // 1 red
-        (106, 171, 115), // 2 green
-        (206, 168, 86),  // 3 yellow
-        (86, 168, 245),  // 4 blue
-        (179, 146, 240), // 5 magenta
-        (95, 191, 204),  // 6 cyan
-        (194, 198, 206), // 7 white
-        (108, 114, 126), // 8 bright black
-        (240, 118, 112), // 9 bright red
-        (134, 204, 142), // 10 bright green
-        (232, 198, 112), // 11 bright yellow
-        (124, 192, 255), // 12 bright blue
-        (208, 178, 255), // 13 bright magenta
-        (128, 222, 232), // 14 bright cyan
-        (238, 241, 246), // 15 bright white
-    ];
+fn ansi_256_color(idx: u8, theme: &IdeTheme) -> Color32 {
     if idx < 16 {
-        let (r, g, b) = ANSI_16[idx as usize];
-        return Color32::from_rgb(r, g, b);
+        return theme.term_ansi[idx as usize];
     }
     if idx < 232 {
         let n = idx - 16;

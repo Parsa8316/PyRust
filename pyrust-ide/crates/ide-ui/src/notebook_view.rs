@@ -1,4 +1,5 @@
-use crate::editor_view::{show_inline_code_editor, EditorOutcome};
+use crate::editor_view::{show_inline_code_editor, EditorOutcome, EditorViewConfig};
+use crate::theme::IdeTheme;
 use egui::{Color32, RichText, Rounding, Stroke};
 use ide_editor::{CellKind, CellOutput, NotebookDocument};
 
@@ -26,7 +27,8 @@ pub fn show_notebook_editor(
     doc_id: u64,
     nb: &mut NotebookDocument,
     kernel_alive: bool,
-    editor_font_size: f32,
+    config: &EditorViewConfig,
+    theme: &IdeTheme,
     modal_open: bool,
 ) -> NotebookOutcome {
     let mut modified = false;
@@ -37,7 +39,7 @@ pub fn show_notebook_editor(
 
     // نوار ابزار بالای نوت‌بوک
     egui::Frame::none()
-        .fill(Color32::from_rgb(38, 40, 44))
+        .fill(theme.panel_bg)
         .inner_margin(egui::Margin::symmetric(10.0, 6.0))
         .show(ui, |ui| {
             ui.horizontal(|ui| {
@@ -90,7 +92,7 @@ pub fn show_notebook_editor(
     ui.separator();
 
     egui::Frame::none()
-        .fill(Color32::from_rgb(30, 31, 34))
+        .fill(theme.editor_bg)
         .inner_margin(egui::Margin::same(10.0))
         .show(ui, |ui| {
             egui::ScrollArea::vertical()
@@ -103,13 +105,13 @@ pub fn show_notebook_editor(
                     for idx in 0..cell_count {
                         let is_active = idx == nb.active_cell;
                         let border_color = if is_active {
-                            Color32::from_rgb(76, 134, 224)
+                            theme.accent
                         } else {
-                            Color32::from_rgb(56, 59, 66)
+                            theme.divider
                         };
 
                         egui::Frame::none()
-                            .fill(Color32::from_rgb(34, 36, 40))
+                            .fill(theme.card_bg)
                             .stroke(Stroke::new(1.0_f32, border_color))
                             .rounding(Rounding::same(4.0))
                             .inner_margin(egui::Margin::same(6.0))
@@ -199,7 +201,8 @@ pub fn show_notebook_editor(
                                     ui,
                                     cell_editor_id,
                                     &mut cell.doc,
-                                    editor_font_size,
+                                    config,
+                                    theme,
                                     modal_open,
                                 );
 
@@ -217,14 +220,14 @@ pub fn show_notebook_editor(
                                 if nb.show_outputs && !cell.outputs.is_empty() {
                                     ui.add_space(6.0);
                                     egui::Frame::none()
-                                        .fill(Color32::from_rgb(22, 23, 26))
-                                        .stroke(Stroke::new(1.0_f32, Color32::from_rgb(48, 50, 56)))
+                                        .fill(theme.cell_bg)
+                                        .stroke(Stroke::new(1.0_f32, theme.divider))
                                         .rounding(Rounding::same(3.0))
                                         .inner_margin(egui::Margin::same(8.0))
                                         .show(ui, |ui| {
                                             ui.set_min_width(ui.available_width());
                                             for output in &cell.outputs {
-                                                render_cell_output(ui, output);
+                                                render_cell_output(ui, output, theme);
                                             }
                                         });
                                 }
@@ -259,13 +262,13 @@ pub fn show_notebook_editor(
     }
 }
 
-fn render_cell_output(ui: &mut egui::Ui, output: &CellOutput) {
+fn render_cell_output(ui: &mut egui::Ui, output: &CellOutput, theme: &IdeTheme) {
     match output {
         CellOutput::Stream { is_stderr, text } => {
             let color = if *is_stderr {
-                Color32::from_rgb(235, 130, 125)
+                theme.git_deleted
             } else {
-                Color32::from_rgb(198, 202, 210)
+                theme.text_primary
             };
             ui.label(
                 RichText::new(text.trim_end_matches('\n'))

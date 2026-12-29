@@ -1,3 +1,4 @@
+use crate::theme::IdeTheme;
 use egui::text::CCursor;
 use egui::{
     Color32, CursorIcon, Event, EventFilter, FontId, Galley, Id, Key, Order, PointerButton, Pos2,
@@ -15,7 +16,6 @@ pub const MIN_EDITOR_FONT_SIZE: f32 = 10.0;
 pub const MAX_EDITOR_FONT_SIZE: f32 = 28.0;
 
 const TEXT_LEFT_PAD: f32 = 14.0;
-const LINE_HEIGHT_MULTIPLIER: f32 = 1.48;
 const CARET_BLINK_SECS: f64 = 0.530;
 const DRAG_SCROLL_EDGE_MARGIN: f32 = 28.0;
 const INDENT_ACTIVE_SCAN_LIMIT: usize = 500;
@@ -23,52 +23,34 @@ const INDENT_BLANK_SCAN_LIMIT: usize = 40;
 const POPUP_WIDTH: f32 = 380.0;
 const POPUP_MAX_HEIGHT: f32 = 240.0;
 
-// JetBrains New UI Dark palette
-const EDITOR_BG: Color32 = Color32::from_rgb(30, 31, 34);
-const CELL_BG: Color32 = Color32::from_rgb(26, 27, 30);
-const GUTTER_BG: Color32 = Color32::from_rgb(32, 33, 37);
-const GUTTER_DIVIDER: Color32 = Color32::from_rgb(46, 48, 54);
-const ACTIVE_LINE_BG: Color32 = Color32::from_rgb(38, 40, 46);
-const ACTIVE_LINE_NUM: Color32 = Color32::from_rgb(198, 202, 210);
-const INACTIVE_LINE_NUM: Color32 = Color32::from_rgb(92, 96, 106);
-const BRACKET_STROKE: Color32 = Color32::from_rgb(95, 108, 128);
-const CARET_COLOR: Color32 = Color32::from_rgb(206, 208, 214);
 const ERROR_COLOR: Color32 = Color32::from_rgb(235, 87, 87);
-const BREAKPOINT_COLOR: Color32 = Color32::from_rgb(229, 83, 75);
-const DEBUG_ARROW_COLOR: Color32 = Color32::from_rgb(245, 200, 66);
-const GIT_ADDED_BAR: Color32 = Color32::from_rgb(84, 145, 89);
-const GIT_MODIFIED_BAR: Color32 = Color32::from_rgb(55, 111, 168);
-const GIT_DELETED_BAR: Color32 = Color32::from_rgb(199, 84, 80);
 
-fn selection_bg() -> Color32 {
-    Color32::from_rgba_unmultiplied(33, 66, 131, 190)
-}
-fn debug_paused_bg() -> Color32 {
-    Color32::from_rgba_unmultiplied(46, 86, 138, 125)
-}
-fn occurrence_bg() -> Color32 {
-    Color32::from_rgba_unmultiplied(62, 85, 74, 95)
-}
-fn occurrence_stroke() -> Color32 {
-    Color32::from_rgba_unmultiplied(92, 130, 108, 120)
-}
-fn bracket_bg() -> Color32 {
-    Color32::from_rgba_unmultiplied(120, 130, 148, 45)
-}
-fn indent_guide_color() -> Color32 {
-    Color32::from_rgba_unmultiplied(255, 255, 255, 16)
-}
-fn indent_guide_active_color() -> Color32 {
-    Color32::from_rgba_unmultiplied(255, 255, 255, 42)
-}
-fn caret_unfocused_window_color() -> Color32 {
-    Color32::from_rgba_unmultiplied(206, 208, 214, 90)
+#[derive(Debug, Clone, Copy)]
+pub struct EditorViewConfig {
+    pub editor_font_size: f32,
+    pub line_height_multiplier: f32,
+    pub tab_size: usize,
+    pub auto_close_pairs: bool,
+    pub show_indent_guides: bool,
+    pub show_occurrence_highlights: bool,
+    pub show_gutter_git_diff: bool,
+    pub caret_blink: bool,
 }
 
-const POPUP_BG: Color32 = Color32::from_rgb(43, 45, 48);
-const POPUP_BORDER: Color32 = Color32::from_rgb(67, 69, 74);
-const POPUP_SELECTED_BG: Color32 = Color32::from_rgb(46, 67, 110);
-const POPUP_HOVER_BG: Color32 = Color32::from_rgb(53, 56, 62);
+impl Default for EditorViewConfig {
+    fn default() -> Self {
+        Self {
+            editor_font_size: DEFAULT_EDITOR_FONT_SIZE,
+            line_height_multiplier: 1.48,
+            tab_size: 4,
+            auto_close_pairs: true,
+            show_indent_guides: true,
+            show_occurrence_highlights: true,
+            show_gutter_git_diff: true,
+            caret_blink: true,
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AutocompleteAction {
@@ -185,6 +167,8 @@ fn update_caret_blink(
     editor_id: Id,
     has_focus: bool,
     window_focused: bool,
+    caret_blink: bool,
+    theme: &IdeTheme,
     doc: &Document,
     user_activity: bool,
 ) -> Option<Color32> {
@@ -223,16 +207,21 @@ fn update_caret_blink(
 
     if !window_focused {
         // OS window is unfocused: schedule zero repaints and draw a muted static caret.
-        return Some(caret_unfocused_window_color());
+        return Some(theme.caret_unfocused);
+    }
+
+    if !caret_blink {
+        // Caret blinking disabled: draw a solid caret with zero repaint timer.
+        return Some(theme.caret);
     }
 
     let (visible, wait_secs) = caret_blink_phase(now, last_activity);
     ctx.request_repaint_after(Duration::from_secs_f64(wait_secs));
-    visible.then_some(CARET_COLOR)
+    visible.then_some(theme.caret)
 }
 
-fn editor_row_height(font_size: f32) -> f32 {
-    (font_size * LINE_HEIGHT_MULTIPLIER * 2.0_f32).round() / 2.0_f32
+fn editor_row_height(font_size: f32, line_height_multiplier: f32) -> f32 {
+    (font_size * line_height_multiplier.clamp(1.2, 1.9) * 2.0_f32).round() / 2.0_f32
 }
 
 fn apply_wheel_zoom(
@@ -294,7 +283,8 @@ pub fn show_code_editor(
     request_focus_only: bool,
     modal_open: bool,
     find_bar: &mut Option<FindBarState>,
-    editor_font_size: f32,
+    config: &EditorViewConfig,
+    theme: &IdeTheme,
 ) -> EditorOutcome {
     let editor_id = Id::new(("pyrust_code_editor", doc_id));
     if !modal_open && (force_scroll_to_cursor || request_focus_only) {
@@ -310,7 +300,7 @@ pub fn show_code_editor(
     let mut outcome = if modal_open {
         InputOutcome::default()
     } else {
-        handle_editor_input(ui, editor_id, has_focus, popup_open, doc)
+        handle_editor_input(ui, editor_id, has_focus, popup_open, config, doc)
     };
     if !modal_open {
         if let Some(replace_open) = outcome.open_find.take() {
@@ -328,13 +318,13 @@ pub fn show_code_editor(
         *find_bar = None;
     }
 
-    let font_id = FontId::monospace(editor_font_size);
-    let row_height = editor_row_height(editor_font_size);
+    let font_id = FontId::monospace(config.editor_font_size);
+    let row_height = editor_row_height(config.editor_font_size, config.line_height_multiplier);
     let total_lines = doc.len_lines().max(1);
 
     let mut editor_rect = ui.available_rect_before_wrap();
     if !modal_open {
-        let find_outcome = show_find_bar(ui.ctx(), find_bar, doc, editor_id, editor_rect);
+        let find_outcome = show_find_bar(ui.ctx(), find_bar, doc, editor_id, editor_rect, theme);
         outcome.modified |= find_outcome.modified;
         outcome.cursor_moved |= find_outcome.cursor_moved;
     }
@@ -349,12 +339,12 @@ pub fn show_code_editor(
     let mut toggle_breakpoint_line = None;
 
     egui::Frame::none()
-        .fill(EDITOR_BG)
+        .fill(theme.editor_bg)
         .show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 0.0_f32;
             editor_rect = ui.available_rect_before_wrap();
             if !modal_open {
-                new_editor_font_size = apply_wheel_zoom(ui, editor_rect, editor_font_size);
+                new_editor_font_size = apply_wheel_zoom(ui, editor_rect, config.editor_font_size);
             }
             egui::ScrollArea::both()
                 .id_salt(("editor_scroll", doc_id))
@@ -379,7 +369,9 @@ pub fn show_code_editor(
                         scroll_to_cursor,
                         force_scroll_to_cursor,
                         outcome.modified || outcome.cursor_moved,
-                        EDITOR_BG,
+                        config,
+                        theme,
+                        theme.editor_bg,
                         true,
                     );
                     caret_anchor_pos = render_res.caret_anchor_pos;
@@ -404,9 +396,15 @@ pub fn show_code_editor(
                     editor_rect.top() + row_height,
                 );
                 let anchor = caret_anchor_pos.unwrap_or(fallback);
-                if let Some(clicked_idx) =
-                    show_autocomplete_popup(ui.ctx(), doc_id, anchor, editor_rect, row_height, ac)
-                {
+                if let Some(clicked_idx) = show_autocomplete_popup(
+                    ui.ctx(),
+                    doc_id,
+                    anchor,
+                    editor_rect,
+                    row_height,
+                    ac,
+                    theme,
+                ) {
                     outcome.accept_completion_index = Some(clicked_idx);
                     ui.memory_mut(|m| {
                         if !m.has_focus(editor_id) {
@@ -438,24 +436,25 @@ pub fn show_inline_code_editor(
     ui: &mut egui::Ui,
     editor_id: Id,
     doc: &mut Document,
-    editor_font_size: f32,
+    config: &EditorViewConfig,
+    theme: &IdeTheme,
     modal_open: bool,
 ) -> EditorOutcome {
     let has_focus = !modal_open && ui.memory(|m| m.has_focus(editor_id));
     let input_res = if modal_open {
         InputOutcome::default()
     } else {
-        handle_editor_input(ui, editor_id, has_focus, false, doc)
+        handle_editor_input(ui, editor_id, has_focus, false, config, doc)
     };
     let scroll_to_cursor = !modal_open && (input_res.modified || input_res.cursor_moved);
 
-    let font_id = FontId::monospace(editor_font_size);
-    let row_height = editor_row_height(editor_font_size);
+    let font_id = FontId::monospace(config.editor_font_size);
+    let row_height = editor_row_height(config.editor_font_size, config.line_height_multiplier);
     let total_lines = doc.len_lines().max(1);
     let mut new_editor_font_size = None;
 
     egui::Frame::none()
-        .fill(CELL_BG)
+        .fill(theme.cell_bg)
         .show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 0.0_f32;
             let cell_rect = ui.available_rect_before_wrap();
@@ -465,7 +464,7 @@ pub fn show_inline_code_editor(
                 egui::vec2(cell_rect.width(), est_cell_height.max(row_height)),
             );
             if !modal_open {
-                new_editor_font_size = apply_wheel_zoom(ui, zoom_rect, editor_font_size);
+                new_editor_font_size = apply_wheel_zoom(ui, zoom_rect, config.editor_font_size);
             }
             egui::ScrollArea::horizontal()
                 .id_salt(("cell_hscroll", editor_id))
@@ -490,7 +489,9 @@ pub fn show_inline_code_editor(
                         scroll_to_cursor,
                         false,
                         input_res.modified || input_res.cursor_moved,
-                        CELL_BG,
+                        config,
+                        theme,
+                        theme.cell_bg,
                         false,
                     );
                 });
@@ -523,8 +524,10 @@ fn handle_editor_input(
     editor_id: Id,
     has_focus: bool,
     popup_open: bool,
+    config: &EditorViewConfig,
     doc: &mut Document,
 ) -> InputOutcome {
+    let tab_size = if config.tab_size == 2 { 2 } else { 4 };
     let mut out = InputOutcome::default();
 
     if !has_focus {
@@ -571,13 +574,17 @@ fn handle_editor_input(
                     let old_version = doc.version;
                     let old_cursor = doc.cursor;
                     for ch in clean.chars() {
-                        match ch {
-                            '(' => doc.insert_opening_pair('(', ')'),
-                            '[' => doc.insert_opening_pair('[', ']'),
-                            '{' => doc.insert_opening_pair('{', '}'),
-                            '"' | '\'' => doc.type_quote(ch),
-                            ')' | ']' | '}' => doc.type_closing_pair(ch),
-                            _ => doc.insert_text(&ch.to_string()),
+                        if config.auto_close_pairs {
+                            match ch {
+                                '(' => doc.insert_opening_pair('(', ')'),
+                                '[' => doc.insert_opening_pair('[', ']'),
+                                '{' => doc.insert_opening_pair('{', '}'),
+                                '"' | '\'' => doc.type_quote(ch),
+                                ')' | ']' | '}' => doc.type_closing_pair(ch),
+                                _ => doc.insert_text(&ch.to_string()),
+                            }
+                        } else {
+                            doc.insert_text(&ch.to_string());
                         }
                     }
                     out.modified |= doc.version != old_version;
@@ -815,7 +822,9 @@ fn handle_editor_input(
                     }
                 }
                 Key::Backspace => {
-                    if doc.backspace_empty_pair() || doc.smart_backspace() {
+                    let removed = (config.auto_close_pairs && doc.backspace_empty_pair())
+                        || doc.smart_backspace_with_tab_size(tab_size);
+                    if removed {
                         out.modified = true;
                         out.cursor_moved = true;
                         if popup_open && doc.is_python() {
@@ -847,26 +856,29 @@ fn handle_editor_input(
                     }
                 }
                 Key::Enter => {
-                    if !doc.insert_newline_inside_pair() {
-                        doc.insert_newline_auto_indent();
+                    if !(config.auto_close_pairs
+                        && doc.insert_newline_inside_pair_with_tab_size(tab_size))
+                    {
+                        doc.insert_newline_auto_indent_with_tab_size(tab_size);
                     }
                     out.modified = true;
                     out.cursor_moved = true;
                 }
                 Key::Tab if modifiers.shift => {
-                    if doc.indent_lines(true) {
+                    if doc.indent_lines_with_tab_size(true, tab_size) {
                         out.modified = true;
                         out.cursor_moved = true;
                     }
                 }
                 Key::Tab => {
                     if doc.selection_spans_multiple_lines() {
-                        if doc.indent_lines(false) {
+                        if doc.indent_lines_with_tab_size(false, tab_size) {
                             out.modified = true;
                             out.cursor_moved = true;
                         }
                     } else {
-                        doc.insert_text("    ");
+                        let spaces = " ".repeat(tab_size);
+                        doc.insert_text(&spaces);
                         out.modified = true;
                         out.cursor_moved = true;
                     }
@@ -892,6 +904,7 @@ fn show_find_bar(
     doc: &mut Document,
     editor_id: Id,
     editor_rect: Rect,
+    theme: &IdeTheme,
 ) -> FindBarOutcome {
     let Some(state) = find_bar.as_mut() else {
         return FindBarOutcome::default();
@@ -911,8 +924,8 @@ fn show_find_bar(
         .fixed_pos(pos)
         .show(ctx, |ui| {
             egui::Frame::none()
-                .fill(POPUP_BG)
-                .stroke(Stroke::new(1.0_f32, POPUP_BORDER))
+                .fill(theme.card_bg)
+                .stroke(Stroke::new(1.0_f32, theme.border))
                 .rounding(Rounding::same(4.0_f32))
                 .inner_margin(egui::Margin::same(6.0_f32))
                 .show(ui, |ui| {
@@ -1101,9 +1114,12 @@ fn render_lines_block(
     scroll_to_cursor: bool,
     center_scroll: bool,
     input_activity: bool,
+    config: &EditorViewConfig,
+    theme: &IdeTheme,
     bg_color: Color32,
     extend_to_viewport: bool,
 ) -> RenderResult {
+    let tab_size = if config.tab_size == 2 { 2 } else { 4 };
     let total_lines = doc.len_lines().max(1);
     let space_width = measure_space_width(ui, font_id);
     let gutter_width = compute_gutter_width(ui, font_id, total_lines, space_width);
@@ -1141,7 +1157,7 @@ fn render_lines_block(
             let line_styles = visible_styles
                 .get(rel_start..rel_start + line_text.len())
                 .unwrap_or(&[]);
-            let job = build_highlighted_line(line_text, line_styles, font_id);
+            let job = build_highlighted_line(line_text, line_styles, font_id, theme);
             let g = ui.fonts(|f| f.layout_job(job));
             let w = g.pos_from_ccursor(CCursor::new(line_len_chars)).min.x.max(g.size().x);
             (Some(g), w)
@@ -1366,6 +1382,8 @@ fn render_lines_block(
         editor_id,
         effective_has_focus,
         window_focused,
+        config.caret_blink,
+        theme,
         doc,
         input_activity || pointer_activity,
     );
@@ -1393,7 +1411,7 @@ fn render_lines_block(
         .selection_range()
         .map(|r| (doc.char_to_line_col(r.start), doc.char_to_line_col(r.end)));
 
-    let identifier = if selection.is_none() {
+    let identifier = if config.show_occurrence_highlights && selection.is_none() {
         doc.identifier_at_cursor().map(|(name, _)| name)
     } else {
         None
@@ -1403,7 +1421,11 @@ fn render_lines_block(
     } else {
         None
     };
-    let active_indent_guide = compute_active_indent_guide(doc, cursor_line, total_lines);
+    let active_indent_guide = if config.show_indent_guides {
+        compute_active_indent_guide(doc, cursor_line, total_lines, tab_size)
+    } else {
+        None
+    };
 
     // Collect visible identifier occurrences upfront so we skip highlighting single occurrences.
     let mut visible_occurrences: Vec<(usize, usize, usize)> = Vec::new();
@@ -1466,7 +1488,7 @@ fn render_lines_block(
         Pos2::new(rect.left(), fill_top),
         Pos2::new(rect.left() + gutter_width, fill_bottom),
     );
-    painter.rect_filled(gutter_rect, Rounding::ZERO, GUTTER_BG);
+    painter.rect_filled(gutter_rect, Rounding::ZERO, theme.gutter_bg);
 
     // Paint full-width active line highlight across BOTH the gutter and the code area.
     if effective_has_focus && cursor_line >= row_range.start && cursor_line < row_range.end {
@@ -1475,7 +1497,7 @@ fn render_lines_block(
             Pos2::new(rect.left(), active_y),
             Pos2::new(line_bg_right, active_y + row_height),
         );
-        painter.rect_filled(active_rect, Rounding::ZERO, ACTIVE_LINE_BG);
+        painter.rect_filled(active_rect, Rounding::ZERO, theme.active_line_bg);
     }
 
     // Paint paused debugger execution line highlight across both gutter and code.
@@ -1487,14 +1509,14 @@ fn render_lines_block(
                 Pos2::new(rect.left(), py),
                 Pos2::new(line_bg_right, py + row_height),
             );
-            painter.rect_filled(paused_rect, Rounding::ZERO, debug_paused_bg());
+            painter.rect_filled(paused_rect, Rounding::ZERO, theme.debug_paused_bg);
         }
     }
 
     let divider_x = snap_to_pixel_center(rect.left() + gutter_width, ppp);
     painter.line_segment(
         [Pos2::new(divider_x, fill_top), Pos2::new(divider_x, fill_bottom)],
-        Stroke::new(1.0_f32, GUTTER_DIVIDER),
+        Stroke::new(1.0_f32, theme.gutter_divider),
     );
 
     let hover_pos = ui.input(|i| i.pointer.hover_pos());
@@ -1507,23 +1529,25 @@ fn render_lines_block(
         let text_y = y + (row_height - font_row_height) * 0.5_f32;
         let line_center_y = y + row_height * 0.5_f32;
 
-        // Subtle indent guides positioned under the first space of each 4-space indent level.
-        let guide_levels = layout.indent_columns / 4;
-        for level in 1..=guide_levels {
-            let col = (level - 1) * 4;
-            let raw_x = text_x + col as f32 * space_width;
-            let x = snap_to_pixel_center(raw_x, ppp);
-            let is_active = active_indent_guide
-                .is_some_and(|(lvl, start, end)| lvl == level && line_idx >= start && line_idx <= end);
-            let color = if is_active {
-                indent_guide_active_color()
-            } else {
-                indent_guide_color()
-            };
-            painter.line_segment(
-                [Pos2::new(x, y), Pos2::new(x, y + row_height)],
-                Stroke::new(1.0_f32, color),
-            );
+        // Subtle indent guides positioned under the first space of each indent level.
+        if config.show_indent_guides {
+            let guide_levels = layout.indent_columns / tab_size;
+            for level in 1..=guide_levels {
+                let col = (level - 1) * tab_size;
+                let raw_x = text_x + col as f32 * space_width;
+                let x = snap_to_pixel_center(raw_x, ppp);
+                let is_active = active_indent_guide
+                    .is_some_and(|(lvl, start, end)| lvl == level && line_idx >= start && line_idx <= end);
+                let color = if is_active {
+                    theme.indent_guide_active
+                } else {
+                    theme.indent_guide
+                };
+                painter.line_segment(
+                    [Pos2::new(x, y), Pos2::new(x, y + row_height)],
+                    Stroke::new(1.0_f32, color),
+                );
+            }
         }
 
         // Exact Galley-aligned selection background.
@@ -1544,7 +1568,7 @@ fn render_lines_block(
                     painter.rect_filled(
                         Rect::from_min_max(Pos2::new(x0, y), Pos2::new(x1, y + row_height)),
                         Rounding::ZERO,
-                        selection_bg(),
+                        theme.selection_bg,
                     );
                 }
             }
@@ -1595,11 +1619,11 @@ fn render_lines_block(
                     Pos2::new(x0, y + 2.0_f32),
                     Pos2::new(x1, y + row_height - 2.0_f32),
                 );
-                painter.rect_filled(occ_rect, Rounding::same(2.0_f32), occurrence_bg());
+                painter.rect_filled(occ_rect, Rounding::same(2.0_f32), theme.occurrence_bg);
                 painter.rect_stroke(
                     occ_rect,
                     Rounding::same(2.0_f32),
-                    Stroke::new(1.0_f32, occurrence_stroke()),
+                    Stroke::new(1.0_f32, theme.occurrence_stroke),
                 );
             }
         }
@@ -1615,11 +1639,11 @@ fn render_lines_block(
                         Pos2::new(x0, y + 2.0_f32),
                         Pos2::new(x1, y + row_height - 2.0_f32),
                     );
-                    painter.rect_filled(bracket_rect, Rounding::same(2.0_f32), bracket_bg());
+                    painter.rect_filled(bracket_rect, Rounding::same(2.0_f32), theme.bracket_bg);
                     painter.rect_stroke(
                         bracket_rect,
                         Rounding::same(2.0_f32),
-                        Stroke::new(1.0_f32, BRACKET_STROKE),
+                        Stroke::new(1.0_f32, theme.bracket_stroke),
                     );
                 }
             }
@@ -1627,9 +1651,9 @@ fn render_lines_block(
 
         // Vertically centered gutter line number.
         let num_color = if effective_has_focus && line_idx == cursor_line {
-            ACTIVE_LINE_NUM
+            theme.active_line_num
         } else {
-            INACTIVE_LINE_NUM
+            theme.inactive_line_num
         };
         painter.text(
             Pos2::new(rect.left() + gutter_width - 10.0_f32, line_center_y),
@@ -1644,7 +1668,7 @@ fn render_lines_block(
         let bp_center = Pos2::new(rect.left() + 12.0_f32, line_center_y);
         let has_bp = breakpoints.is_some_and(|set| set.contains(&line_no_1));
         if has_bp {
-            painter.circle_filled(bp_center, 4.5_f32, BREAKPOINT_COLOR);
+            painter.circle_filled(bp_center, 4.5_f32, theme.breakpoint_dot);
         } else if extend_to_viewport
             && !input_blocked
             && hover_pos.is_some_and(|hp| {
@@ -1657,7 +1681,12 @@ fn render_lines_block(
             painter.circle_filled(
                 bp_center,
                 4.0_f32,
-                Color32::from_rgba_unmultiplied(229, 83, 75, 95),
+                Color32::from_rgba_unmultiplied(
+                    theme.breakpoint_dot.r(),
+                    theme.breakpoint_dot.g(),
+                    theme.breakpoint_dot.b(),
+                    95,
+                ),
             );
         }
         if paused_line == Some(line_no_1) {
@@ -1666,13 +1695,13 @@ fn render_lines_block(
             let bot_l = Pos2::new(bp_center.x - 3.5_f32, bp_center.y + 4.0_f32);
             painter.add(egui::Shape::convex_polygon(
                 vec![top_l, tip, bot_l],
-                DEBUG_ARROW_COLOR,
+                theme.debug_arrow,
                 Stroke::new(0.8_f32, Color32::from_rgb(80, 60, 12)),
             ));
         }
 
         // Git gutter diff markers on the right edge of the gutter (virtualized to `row_range`).
-        if !gutter_marks.is_empty() {
+        if config.show_gutter_git_diff && !gutter_marks.is_empty() {
             let bar_left = divider_x - 4.0_f32;
             let bar_right = divider_x - 1.0_f32;
             for mark in gutter_marks {
@@ -1687,7 +1716,7 @@ fn render_lines_block(
                                 Pos2::new(bar_right, y + row_height),
                             ),
                             Rounding::ZERO,
-                            GIT_ADDED_BAR,
+                            theme.git_added,
                         );
                     }
                     GutterDiffMark::Modified {
@@ -1700,7 +1729,7 @@ fn render_lines_block(
                                 Pos2::new(bar_right, y + row_height),
                             ),
                             Rounding::ZERO,
-                            GIT_MODIFIED_BAR,
+                            theme.git_modified,
                         );
                     }
                     GutterDiffMark::DeletedAfter { line, before_first } if line == line_idx => {
@@ -1715,7 +1744,7 @@ fn render_lines_block(
                                 Pos2::new(bar_right, tick_y + 1.25_f32),
                             ),
                             Rounding::same(1.0_f32),
-                            GIT_DELETED_BAR,
+                            theme.git_deleted,
                         );
                     }
                     _ => {}
@@ -1873,7 +1902,9 @@ fn compute_active_indent_guide(
     doc: &Document,
     cursor_line: usize,
     total_lines: usize,
+    tab_size: usize,
 ) -> Option<(usize, usize, usize)> {
+    let step = tab_size.clamp(1, 8);
     if total_lines == 0 || cursor_line >= total_lines {
         return None;
     }
@@ -1886,23 +1917,23 @@ fn compute_active_indent_guide(
         let down_limit = (cursor_line + 1 + INDENT_BLANK_SCAN_LIMIT).min(total_lines);
         for l in (cursor_line + 1)..down_limit {
             if let Some((indent, _)) = line_indent_info(doc, l) {
-                child_exists = indent >= base_indent + 4;
+                child_exists = indent >= base_indent + step;
                 break;
             }
         }
         if child_exists {
-            (base_indent / 4) + 1
+            (base_indent / step) + 1
         } else {
-            base_indent / 4
+            base_indent / step
         }
     } else {
-        base_indent / 4
+        base_indent / step
     };
 
     if active_level == 0 {
         return None;
     }
-    let min_indent = active_level * 4;
+    let min_indent = active_level * step;
 
     let mut start = if opens_block && active_level == (base_indent / 4) + 1 {
         (cursor_line + 1).min(total_lines.saturating_sub(1))
@@ -1972,6 +2003,7 @@ fn show_autocomplete_popup(
     editor_rect: Rect,
     row_height: f32,
     ac: &AutocompletePopupState,
+    theme: &IdeTheme,
 ) -> Option<usize> {
     let screen = ctx.screen_rect();
     let max_x = (screen.right() - POPUP_WIDTH - 8.0_f32).max(screen.left() + 8.0_f32);
@@ -1992,8 +2024,8 @@ fn show_autocomplete_popup(
         .fixed_pos(Pos2::new(x, y))
         .show(ctx, |ui| {
             egui::Frame::none()
-                .fill(POPUP_BG)
-                .stroke(Stroke::new(1.0_f32, POPUP_BORDER))
+                .fill(theme.card_bg)
+                .stroke(Stroke::new(1.0_f32, theme.border))
                 .rounding(Rounding::same(4.0_f32))
                 .inner_margin(egui::Margin::same(4.0_f32))
                 .show(ui, |ui| {
@@ -2013,14 +2045,14 @@ fn show_autocomplete_popup(
                                     ui.painter().rect_filled(
                                         row_rect,
                                         Rounding::same(3.0_f32),
-                                        POPUP_SELECTED_BG,
+                                        theme.selected_bg,
                                     );
                                     resp.scroll_to_me(None);
                                 } else if resp.hovered() {
                                     ui.painter().rect_filled(
                                         row_rect,
                                         Rounding::same(3.0_f32),
-                                        POPUP_HOVER_BG,
+                                        theme.hover_bg,
                                     );
                                 }
 
@@ -2056,7 +2088,7 @@ fn show_autocomplete_popup(
                                     egui::Align2::LEFT_CENTER,
                                     &item.label,
                                     label_font,
-                                    Color32::from_rgb(226, 230, 236),
+                                    theme.text_primary,
                                 );
                                 if let Some(detail) = &item.detail {
                                     let max_chars = 24;
@@ -2073,7 +2105,7 @@ fn show_autocomplete_popup(
                                         egui::Align2::RIGHT_CENTER,
                                         trimmed,
                                         detail_font,
-                                        Color32::from_rgb(138, 144, 156),
+                                        theme.text_muted,
                                     );
                                 }
 
@@ -2110,11 +2142,16 @@ fn build_highlighted_line(
     text: &str,
     styles: &[HighlightKind],
     font_id: &FontId,
+    theme: &IdeTheme,
 ) -> egui::text::LayoutJob {
     let mut job = egui::text::LayoutJob::default();
     job.wrap.max_width = f32::INFINITY;
     if styles.len() < text.len() {
-        job.append(text, 0.0_f32, text_format(font_id, HighlightKind::Plain));
+        job.append(
+            text,
+            0.0_f32,
+            text_format(font_id, HighlightKind::Plain, theme),
+        );
         return job;
     }
 
@@ -2127,7 +2164,7 @@ fn build_highlighted_line(
             job.append(
                 &text[run_start..byte_idx],
                 0.0_f32,
-                text_format(font_id, current_kind),
+                text_format(font_id, current_kind, theme),
             );
             run_start = byte_idx;
             current_kind = kind;
@@ -2136,34 +2173,16 @@ fn build_highlighted_line(
     job.append(
         &text[run_start..],
         0.0_f32,
-        text_format(font_id, current_kind),
+        text_format(font_id, current_kind, theme),
     );
     job
 }
 
-fn text_format(font_id: &FontId, kind: HighlightKind) -> TextFormat {
+fn text_format(font_id: &FontId, kind: HighlightKind, theme: &IdeTheme) -> TextFormat {
     TextFormat {
         font_id: font_id.clone(),
-        color: highlight_color(kind),
+        color: theme.highlight_color(kind),
         ..Default::default()
-    }
-}
-
-fn highlight_color(kind: HighlightKind) -> Color32 {
-    match kind {
-        HighlightKind::Plain | HighlightKind::Variable | HighlightKind::Operator => {
-            Color32::from_rgb(188, 190, 196)
-        }
-        HighlightKind::Keyword | HighlightKind::Escape => Color32::from_rgb(207, 142, 109),
-        HighlightKind::String => Color32::from_rgb(106, 171, 115),
-        HighlightKind::Comment => Color32::from_rgb(122, 126, 133),
-        HighlightKind::Number => Color32::from_rgb(42, 172, 184),
-        HighlightKind::Function => Color32::from_rgb(86, 168, 245),
-        HighlightKind::Builtin => Color32::from_rgb(136, 136, 198),
-        HighlightKind::Type => Color32::from_rgb(78, 201, 176),
-        HighlightKind::Parameter => Color32::from_rgb(218, 178, 115),
-        HighlightKind::Constant | HighlightKind::Property => Color32::from_rgb(199, 125, 187),
-        HighlightKind::Decorator => Color32::from_rgb(179, 174, 96),
     }
 }
 
@@ -2208,17 +2227,17 @@ mod tests {
         assert_eq!(effective_blank_indent(&doc, 5, doc.len_lines()), 0);
         // Cursor on `x = 1` highlights level 2 across lines 2..=4.
         assert_eq!(
-            compute_active_indent_guide(&doc, 2, doc.len_lines()),
+            compute_active_indent_guide(&doc, 2, doc.len_lines(), 4),
             Some((2, 2, 4))
         );
         // Cursor on `if True:` highlights its child body (level 2, lines 2..=4).
         assert_eq!(
-            compute_active_indent_guide(&doc, 1, doc.len_lines()),
+            compute_active_indent_guide(&doc, 1, doc.len_lines(), 4),
             Some((2, 2, 4))
         );
         // Cursor on `def f():` highlights its body (level 1, lines 1..=4).
         assert_eq!(
-            compute_active_indent_guide(&doc, 0, doc.len_lines()),
+            compute_active_indent_guide(&doc, 0, doc.len_lines(), 4),
             Some((1, 1, 4))
         );
     }

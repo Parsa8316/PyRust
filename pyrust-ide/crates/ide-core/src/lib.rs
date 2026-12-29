@@ -1,11 +1,18 @@
 pub mod fs_ops;
 pub mod fuzzy;
 pub mod git;
+pub mod settings;
 pub use fs_ops::{
     copy_entry, create_file, create_folder, delete_entry, is_same_or_descendant, move_entry,
     rename_entry, reveal_in_file_manager, validate_entry_name,
 };
 pub use fuzzy::{fuzzy_match, FuzzyMatch};
+pub use settings::{
+    config_dir, load_session, load_session_from_path, load_settings, load_settings_from_path,
+    save_session, save_session_to_path, save_settings, save_settings_to_path, session_path,
+    settings_path, AutoSaveMode, IdeSession, IdeSettings, ThemeId, WorkspaceSession,
+    MAX_RECENT_WORKSPACES, MAX_SESSION_OPEN_FILES, MAX_WORKSPACE_SESSIONS,
+};
 pub use git::{
     DiffHunk, DiffLine, DiffLineKind, FileDiff, GhAuthStatus, GitChangeKind, GitCommand,
     GitCommitEntry, GitEvent, GitFileStatus, GitRepoSummary, GitSnapshot, GutterDiffMark,

@@ -1,6 +1,6 @@
 use crate::debug_view::{show_debug_view, DebugPanelState, DebugViewAction};
 use crate::editor_view::{
-    show_code_editor, AutocompleteAction, AutocompletePopupState, FindBarState,
+    show_code_editor, AutocompleteAction, AutocompletePopupState, EditorViewConfig, FindBarState,
 };
 use crate::git_view::{show_git_view, GitPanelState, GitViewAction};
 use crate::notebook_view::{show_notebook_editor, NotebookAction};
@@ -8,6 +8,7 @@ use crate::packages_view::{show_packages_view, PackagesPanelState, PackagesViewA
 use crate::project_tree::{GitTreeDecorations, ProjectTree, ProjectTreeAction};
 use crate::search_view::{show_search_view, SearchPanelState, SearchViewAction};
 use crate::terminal_view::TerminalManager;
+use crate::theme::IdeTheme;
 use egui::{Color32, RichText};
 use egui_dock::{DockState, NodeIndex, SurfaceIndex, TabViewer};
 use ide_core::{
@@ -226,7 +227,9 @@ pub struct IdeTabViewer<'a> {
     pub creating_venv: bool,
     pub autocomplete: Option<&'a AutocompletePopupState>,
     pub find_bar: &'a mut Option<FindBarState>,
-    pub editor_font_size: f32,
+    pub editor_config: EditorViewConfig,
+    pub terminal_font_size: f32,
+    pub theme: &'a IdeTheme,
     pub modal_open: bool,
     pub pending_focus_scroll: Option<u64>,
     pub pending_focus_doc: Option<u64>,
@@ -372,7 +375,8 @@ impl TabViewer for IdeTabViewer<'_> {
                             focus_only,
                             self.modal_open,
                             self.find_bar,
-                            self.editor_font_size,
+                            &self.editor_config,
+                            self.theme,
                         ),
                         OpenDocument::Notebook(nb_doc) => {
                             let kernel_alive = self.active_kernels.contains(doc_id);
@@ -381,7 +385,8 @@ impl TabViewer for IdeTabViewer<'_> {
                                 *doc_id,
                                 nb_doc,
                                 kernel_alive,
-                                self.editor_font_size,
+                                &self.editor_config,
+                                self.theme,
                                 self.modal_open,
                             );
                             if let Some(act) = nb_out.action {
@@ -487,6 +492,9 @@ impl TabViewer for IdeTabViewer<'_> {
                 self.terminal_manager.show(
                     ui,
                     self.modal_open,
+                    self.terminal_font_size,
+                    self.editor_config.caret_blink,
+                    self.theme,
                     move || env_cfg.clone(),
                     self.active_venv.as_ref(),
                     Arc::clone(&self.repaint),
@@ -605,7 +613,9 @@ mod tests {
     use crate::project_tree::{GitTreeDecorations, ProjectTree};
     use crate::search_view::SearchPanelState;
     use crate::terminal_view::TerminalManager;
+    use crate::theme::IdeTheme;
     use egui_dock::{Node, SurfaceIndex, TabViewer};
+    use ide_core::ThemeId;
     use ide_editor::{Document, OpenDocument};
     use ide_terminal::TerminalEnvConfig;
     use std::collections::{HashMap, HashSet};
@@ -630,6 +640,7 @@ mod tests {
         let debug_temp_map = HashMap::new();
         let ws_root = PathBuf::from(".");
         let mut find_bar = None;
+        let theme = IdeTheme::from_id(ThemeId::JetBrainsDark);
         let kernels = HashSet::new();
         let mut actions = super::DockActions::default();
         let repaint: ide_runtime::RepaintFn = Arc::new(|| {});
@@ -668,7 +679,9 @@ mod tests {
                 creating_venv: false,
                 autocomplete: None,
                 find_bar: &mut find_bar,
-                editor_font_size: 14.5,
+                editor_config: super::EditorViewConfig::default(),
+                terminal_font_size: 13.5,
+                theme: &theme,
                 modal_open: false,
                 pending_focus_scroll: None,
                 pending_focus_doc: None,
@@ -718,7 +731,9 @@ mod tests {
                 creating_venv: false,
                 autocomplete: None,
                 find_bar: &mut find_bar,
-                editor_font_size: 14.5,
+                editor_config: super::EditorViewConfig::default(),
+                terminal_font_size: 13.5,
+                theme: &theme,
                 modal_open: false,
                 pending_focus_scroll: None,
                 pending_focus_doc: None,

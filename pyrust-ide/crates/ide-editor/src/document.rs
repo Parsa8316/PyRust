@@ -531,9 +531,15 @@ impl Document {
     }
 
     pub fn indent_lines(&mut self, dedent: bool) -> bool {
+        self.indent_lines_with_tab_size(dedent, 4)
+    }
+
+    pub fn indent_lines_with_tab_size(&mut self, dedent: bool, tab_size: usize) -> bool {
         if self.read_only {
             return false;
         }
+        let step = tab_size.clamp(1, 8);
+        let pad = " ".repeat(step);
         let old_cursor = self.cursor;
         let (first_line, last_line) = self.selected_line_range();
         let start = self.rope.line_to_char(first_line);
@@ -544,12 +550,12 @@ impl Document {
         };
         let original = self.rope.slice(start..end).to_string();
         let lines: Vec<&str> = original.split_inclusive('\n').collect();
-        let mut replacement = String::with_capacity(original.len() + lines.len() * 4);
+        let mut replacement = String::with_capacity(original.len() + lines.len() * step);
         let mut edits = Vec::with_capacity(lines.len());
         for (offset, line) in lines.iter().enumerate() {
             let (body, ending) = split_line_ending(line);
             if dedent {
-                let remove_chars = body.chars().take(4).take_while(|ch| *ch == ' ').count();
+                let remove_chars = body.chars().take(step).take_while(|ch| *ch == ' ').count();
                 let remove_chars = if remove_chars == 0 && body.starts_with('\t') {
                     1
                 } else {
@@ -559,10 +565,10 @@ impl Document {
                 replacement.push_str(ending);
                 edits.push((first_line + offset, 0, remove_chars, 0));
             } else {
-                replacement.push_str("    ");
+                replacement.push_str(&pad);
                 replacement.push_str(body);
                 replacement.push_str(ending);
-                edits.push((first_line + offset, 0, 0, 4));
+                edits.push((first_line + offset, 0, 0, step));
             }
         }
         if replacement == original {
@@ -948,7 +954,53 @@ impl Document {
         true
     }
 
+    /// Applies optional save formatting (trimming trailing whitespace per line and ensuring
+    /// a single trailing newline for non-empty buffers) as a single undo-safe edit.
+    pub fn apply_save_formatting(
+        &mut self,
+        trim_trailing_whitespace: bool,
+        ensure_final_newline: bool,
+    ) -> bool {
+        if self.read_only || (!trim_trailing_whitespace && !ensure_final_newline) {
+            return false;
+        }
+        let current = self.rope.to_string();
+        if current.is_empty() {
+            return false;
+        }
+        let mut formatted = if trim_trailing_whitespace {
+            let mut out = String::with_capacity(current.len());
+            for segment in current.split_inclusive('\n') {
+                let (body, ending) = split_line_ending(segment);
+                out.push_str(body.trim_end_matches(|ch| ch == ' ' || ch == '\t'));
+                out.push_str(ending);
+            }
+            out
+        } else {
+            current.clone()
+        };
+        if ensure_final_newline && !formatted.is_empty() && !formatted.ends_with('\n') {
+            formatted.push('\n');
+        }
+        if formatted == current {
+            return false;
+        }
+        let old_head = self.cursor.head;
+        let old_anchor = self.cursor.anchor;
+        let changed = self.replace_full_text(&formatted);
+        if changed {
+            let max_chars = self.rope.len_chars();
+            self.cursor.head = old_head.min(max_chars);
+            self.cursor.anchor = old_anchor.map(|a| a.min(max_chars));
+        }
+        changed
+    }
+
     pub fn insert_newline_inside_pair(&mut self) -> bool {
+        self.insert_newline_inside_pair_with_tab_size(4)
+    }
+
+    pub fn insert_newline_inside_pair_with_tab_size(&mut self, tab_size: usize) -> bool {
         if self.read_only
             || self.selection_range().is_some()
             || self.cursor.head == 0
@@ -961,13 +1013,14 @@ impl Document {
         {
             return false;
         }
+        let step = tab_size.clamp(1, 8);
         let line = self.cursor_line_col().0;
         let line_text = self.line_cow(line);
         let base_indent: String = line_text
             .chars()
             .take_while(|ch| matches!(ch, ' ' | '\t'))
             .collect();
-        let inner_indent = format!("{base_indent}    ");
+        let inner_indent = format!("{base_indent}{}", " ".repeat(step));
         let inserted = format!("\n{inner_indent}\n{base_indent}");
         let start = self.cursor.head;
         self.record_and_apply_edit(start..start, inserted);
@@ -1152,9 +1205,14 @@ impl Document {
     }
 
     pub fn insert_newline_auto_indent(&mut self) {
+        self.insert_newline_auto_indent_with_tab_size(4);
+    }
+
+    pub fn insert_newline_auto_indent_with_tab_size(&mut self, tab_size: usize) {
         if self.read_only {
             return;
         }
+        let step = tab_size.clamp(1, 8);
         let (line, col) = self.cursor_line_col();
         let line_text = self.line_cow(line).into_owned();
         let before_cursor: String = line_text.chars().take(col).collect();
@@ -1164,11 +1222,13 @@ impl Document {
             .take_while(|c| *c == ' ' || *c == '\t')
             .collect();
 
-        let mut inserted = String::with_capacity(base_indent.len() + 5);
+        let mut inserted = String::with_capacity(base_indent.len() + step + 1);
         inserted.push('\n');
         inserted.push_str(&base_indent);
         if before_cursor.trim_end().ends_with(':') {
-            inserted.push_str("    ");
+            for _ in 0..step {
+                inserted.push(' ');
+            }
         }
 
         let range = self
@@ -1197,19 +1257,24 @@ impl Document {
     }
 
     pub fn smart_backspace(&mut self) -> bool {
+        self.smart_backspace_with_tab_size(4)
+    }
+
+    pub fn smart_backspace_with_tab_size(&mut self, tab_size: usize) -> bool {
         if self.read_only {
             return false;
         }
         if self.selection_range().is_some() {
             return self.backspace();
         }
+        let step = tab_size.clamp(1, 8);
         let (line, col) = self.cursor_line_col();
         if col == 0 {
             return self.backspace();
         }
         let line_text = self.line_cow(line);
         if line_text.chars().take(col).all(|ch| ch == ' ') {
-            let target_col = ((col - 1) / 4) * 4;
+            let target_col = ((col - 1) / step) * step;
             let start = self.line_col_to_char(line, target_col);
             self.record_and_apply_edit(start..self.cursor.head, String::new());
             return true;
@@ -1757,5 +1822,32 @@ mod tests {
         assert!(!doc.replace_full_text("baz = 1\nbar = baz + 2\n"));
         assert!(doc.undo());
         assert_eq!(doc.to_string_content(), "foo = 1\nbar = foo + 2\n");
+    }
+
+    #[test]
+    fn save_formatting_trims_and_ensures_single_final_newline_safely() {
+        let mut doc = Document::from_text("fmt.py", "a = 1   \nb = 2\t ");
+        doc.set_cursor_line_col(1, 7, false);
+        assert!(doc.apply_save_formatting(true, true));
+        assert_eq!(doc.to_string_content(), "a = 1\nb = 2\n");
+        assert!(doc.cursor.head <= doc.len_chars());
+        // Already clean -> no-op
+        assert!(!doc.apply_save_formatting(true, true));
+        assert!(doc.undo());
+        assert_eq!(doc.to_string_content(), "a = 1   \nb = 2\t ");
+    }
+
+    #[test]
+    fn configurable_tab_size_two_and_four_spaces() {
+        let mut doc = Document::from_text("tab.py", "if True:");
+        doc.set_cursor_line_col(0, 8, false);
+        doc.insert_newline_auto_indent_with_tab_size(2);
+        assert_eq!(doc.to_string_content(), "if True:\n  ");
+        assert!(doc.indent_lines_with_tab_size(false, 2));
+        assert_eq!(doc.to_string_content(), "if True:\n    ");
+        assert!(doc.indent_lines_with_tab_size(true, 2));
+        assert_eq!(doc.to_string_content(), "if True:\n  ");
+        assert!(doc.smart_backspace_with_tab_size(2));
+        assert_eq!(doc.to_string_content(), "if True:\n");
     }
 }
