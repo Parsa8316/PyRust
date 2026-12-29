@@ -1,0 +1,1303 @@
+use crate::dock::{create_default_layout, DockActions, IdeTab, IdeTabViewer, TerminalEntry};
+use crate::editor_view::{AutocompleteAction, AutocompletePopupState, FindBarState};
+use crate::notebook_view::NotebookAction;
+use crate::project_tree::ProjectTree;
+use crossbeam_channel::{Receiver, RecvTimeoutError, Sender};
+use egui::{Color32, RichText};
+use egui_dock::{DockArea, DockState, Style, SurfaceIndex};
+use ide_core::{BackendCommand, BackendEvent, DefinitionLocation, Diagnostic};
+use ide_editor::{CellKind, CellOutput, OpenDocument};
+use ide_python::AnalysisHost;
+use ide_runtime::{
+    create_venv_async, discover_interpreters_async, inspect_interpreter, InterpreterKind,
+    KernelOutput, NotebookKernel, PythonInterpreter, RepaintFn, RuntimeEvent, ScriptRunner,
+    ScriptTarget, TerminalLineKind,
+};
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::thread;
+use std::time::{Duration, Instant};
+
+const MAX_TERMINAL_LINES: usize = 5_000;
+const EDIT_DEBOUNCE_MS: u64 = 180;
+
+pub struct PyRustApp {
+    dock_state: DockState<IdeTab>,
+    workspace_root: PathBuf,
+    project_tree: ProjectTree,
+    documents: HashMap<u64, OpenDocument>,
+    next_doc_id: u64,
+    active_doc_id: Option<u64>,
+
+    // Diagnostics, autocomplete & go-to-definition state
+    diagnostics_by_doc: HashMap<u64, Vec<Diagnostic>>,
+    autocomplete: Option<AutocompletePopupState>,
+    find_bar: Option<FindBarState>,
+    next_request_id: u64,
+    latest_completion_req: u64,
+    latest_goto_req: u64,
+    pending_focus_scroll: Option<u64>,
+
+    // وضعیت مفسر، اجرای اسکریپت و کرنل نوت‌بوک‌ها
+    interpreters: Vec<PythonInterpreter>,
+    selected_interpreter: Option<usize>,
+    creating_venv: bool,
+    script_runner: ScriptRunner,
+    kernels: HashMap<u64, NotebookKernel>,
+
+    status_text: String,
+    terminal_lines: Vec<TerminalEntry>,
+    cmd_tx: Sender<BackendCommand>,
+    event_rx: Receiver<BackendEvent>,
+    runtime_tx: Sender<RuntimeEvent>,
+    runtime_rx: Receiver<RuntimeEvent>,
+    repaint: RepaintFn,
+}
+
+impl PyRustApp {
+    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        cc.egui_ctx.set_visuals(egui::Visuals::dark());
+
+        let (cmd_tx, cmd_rx) = crossbeam_channel::unbounded::<BackendCommand>();
+        let (event_tx, event_rx) = crossbeam_channel::unbounded::<BackendEvent>();
+        let (runtime_tx, runtime_rx) = crossbeam_channel::unbounded::<RuntimeEvent>();
+
+        let egui_ctx = cc.egui_ctx.clone();
+        let repaint: RepaintFn = Arc::new(move || egui_ctx.request_repaint());
+        spawn_backend_worker(cmd_rx, event_tx, cc.egui_ctx.clone());
+
+        let initial_dir = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        discover_interpreters_async(
+            initial_dir.clone(),
+            runtime_tx.clone(),
+            Arc::clone(&repaint),
+        );
+
+        let mut documents = HashMap::new();
+        let welcome_code = "import sys\n\ndef greet(name: str) -> str:\n    return f\"Hello from PyRust, {name}!\"\n\nprint(greet(\"Python\"))\nprint(\"Executable:\", sys.executable)\n";
+        let welcome_doc = OpenDocument::from_text("scratch.py", welcome_code);
+        documents.insert(1, welcome_doc);
+
+        let _ = cmd_tx.send(BackendCommand::OpenDocument {
+            doc_id: 1,
+            path: None,
+            version: 0,
+            content: Arc::from(welcome_code),
+        });
+        let _ = cmd_tx.send(BackendCommand::OpenWorkspace(initial_dir.clone()));
+
+        Self {
+            dock_state: create_default_layout(Some(1)),
+            workspace_root: initial_dir.clone(),
+            project_tree: ProjectTree::new(initial_dir),
+            documents,
+            next_doc_id: 2,
+            active_doc_id: Some(1),
+            diagnostics_by_doc: HashMap::new(),
+            autocomplete: None,
+            find_bar: None,
+            next_request_id: 1,
+            latest_completion_req: 0,
+            latest_goto_req: 0,
+            pending_focus_scroll: None,
+            interpreters: Vec::new(),
+            selected_interpreter: None,
+            creating_venv: false,
+            script_runner: ScriptRunner::new(),
+            kernels: HashMap::new(),
+            status_text: "Scanning Python interpreters...".to_owned(),
+            terminal_lines: vec![TerminalEntry {
+                kind: TerminalLineKind::System,
+                text: "PyRust IDE ready. Press F5 to run the active file or cell.".to_owned(),
+            }],
+            cmd_tx,
+            event_rx,
+            runtime_tx,
+            runtime_rx,
+            repaint,
+        }
+    }
+
+    fn current_interpreter(&self) -> Option<&PythonInterpreter> {
+        self.selected_interpreter
+            .and_then(|idx| self.interpreters.get(idx))
+    }
+
+    fn push_terminal(&mut self, kind: TerminalLineKind, text: impl Into<String>) {
+        if self.terminal_lines.len() >= MAX_TERMINAL_LINES {
+            self.terminal_lines.drain(0..500);
+        }
+        self.terminal_lines.push(TerminalEntry {
+            kind,
+            text: text.into(),
+        });
+    }
+
+    fn focus_terminal_tab(&mut self) {
+        if let Some(loc) = self.dock_state.find_tab(&IdeTab::Terminal) {
+            self.dock_state.set_active_tab(loc);
+        }
+    }
+
+    fn open_folder_dialog(&mut self) {
+        if let Some(folder) = rfd::FileDialog::new().pick_folder() {
+            self.workspace_root = folder.clone();
+            self.project_tree.set_root(folder.clone());
+            self.status_text = format!("Opened workspace: {}", folder.display());
+            let _ = self
+                .cmd_tx
+                .send(BackendCommand::OpenWorkspace(folder.clone()));
+            discover_interpreters_async(folder, self.runtime_tx.clone(), Arc::clone(&self.repaint));
+        }
+    }
+
+    fn browse_custom_interpreter(&mut self) {
+        let mut dialog = rfd::FileDialog::new().set_title("Select Python Interpreter");
+        #[cfg(windows)]
+        {
+            dialog = dialog.add_filter("Python Executable", &["exe"]);
+        }
+
+        if let Some(path) = dialog.pick_file() {
+            if let Some(info) = inspect_interpreter(path.clone(), InterpreterKind::Custom) {
+                if let Some(existing) = self.interpreters.iter().position(|i| i.path == info.path) {
+                    self.selected_interpreter = Some(existing);
+                } else {
+                    self.interpreters.push(info.clone());
+                    self.selected_interpreter = Some(self.interpreters.len() - 1);
+                }
+                self.status_text = format!("Selected interpreter: {}", info.short_label());
+            } else {
+                let msg = format!("Not a valid Python interpreter: {}", path.display());
+                self.status_text = msg.clone();
+                self.push_terminal(TerminalLineKind::Stderr, msg);
+            }
+        }
+    }
+
+    fn trigger_create_venv(&mut self) {
+        if self.creating_venv {
+            return;
+        }
+        // انتخاب مفسر پایه (ترجیحاً مفسر سیستم، یا مفسر فعلی)
+        let base = self
+            .interpreters
+            .iter()
+            .find(|i| i.kind == InterpreterKind::System)
+            .or_else(|| self.current_interpreter())
+            .map(|i| i.path.clone());
+
+        let Some(base_python) = base else {
+            let msg =
+                "No base Python interpreter found to create .venv. Use 'Browse Python...' first.";
+            self.status_text = msg.to_owned();
+            self.push_terminal(TerminalLineKind::Stderr, msg);
+            return;
+        };
+
+        self.creating_venv = true;
+        self.status_text = "Creating .venv virtual environment...".to_owned();
+        self.focus_terminal_tab();
+        create_venv_async(
+            base_python,
+            self.workspace_root.clone(),
+            self.runtime_tx.clone(),
+            Arc::clone(&self.repaint),
+        );
+    }
+
+    fn run_active(&mut self) {
+        let Some(doc_id) = self.active_doc_id else {
+            return;
+        };
+        let is_notebook = matches!(self.documents.get(&doc_id), Some(OpenDocument::Notebook(_)));
+        if is_notebook {
+            if let Some(OpenDocument::Notebook(nb)) = self.documents.get(&doc_id) {
+                let active_cell = nb.active_cell;
+                self.handle_notebook_action(doc_id, NotebookAction::RunCell(active_cell));
+            }
+            return;
+        }
+
+        let Some(python) = self.current_interpreter().map(|i| i.path.clone()) else {
+            self.status_text = "No Python interpreter selected!".to_owned();
+            self.push_terminal(
+                TerminalLineKind::Stderr,
+                "Please select or browse a Python interpreter first.",
+            );
+            self.focus_terminal_tab();
+            return;
+        };
+
+        // ذخیره خودکار فایل در صورت تغییر پیش از اجرا
+        // ذخیره خودکار فایل در صورت تغییر پیش از اجرا
+        let (target, cwd, save_err) = {
+            let Some(OpenDocument::Text(doc)) = self.documents.get_mut(&doc_id) else {
+                return;
+            };
+            let save_err = if doc.path.is_some() && doc.is_dirty() {
+                doc.save().err()
+            } else {
+                None
+            };
+            let (target, cwd) = if let Some(path) = doc.path.clone() {
+                let dir = path
+                    .parent()
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| self.workspace_root.clone());
+                (ScriptTarget::File(path), dir)
+            } else {
+                (
+                    ScriptTarget::InlineCode {
+                        label: doc.title.clone(),
+                        code: doc.to_string_content(),
+                    },
+                    self.workspace_root.clone(),
+                )
+            };
+            (target, cwd, save_err)
+        };
+
+        if let Some(err) = save_err {
+            self.push_terminal(
+                TerminalLineKind::Stderr,
+                format!("Auto-save failed before run: {err}"),
+            );
+        }
+
+        self.status_text = "Running Python script...".to_owned();
+        self.focus_terminal_tab();
+        self.script_runner.run(
+            python,
+            target,
+            cwd,
+            self.runtime_tx.clone(),
+            Arc::clone(&self.repaint),
+        );
+    }
+
+    fn handle_notebook_action(&mut self, doc_id: u64, action: NotebookAction) {
+        match action {
+            NotebookAction::StopKernel => {
+                if let Some(k) = self.kernels.remove(&doc_id) {
+                    k.shutdown();
+                }
+                if let Some(OpenDocument::Notebook(nb)) = self.documents.get_mut(&doc_id) {
+                    nb.clear_running_flags();
+                }
+                self.status_text = "Notebook kernel stopped".to_owned();
+            }
+            NotebookAction::RestartKernel => {
+                if let Some(k) = self.kernels.remove(&doc_id) {
+                    k.shutdown();
+                }
+                if let Some(OpenDocument::Notebook(nb)) = self.documents.get_mut(&doc_id) {
+                    nb.clear_running_flags();
+                }
+                if self.ensure_kernel(doc_id) {
+                    self.status_text = "Notebook kernel restarted".to_owned();
+                }
+            }
+            NotebookAction::RunCell(cell_idx) => {
+                if !self.ensure_kernel(doc_id) {
+                    return;
+                }
+                let code_opt = {
+                    let Some(OpenDocument::Notebook(nb)) = self.documents.get_mut(&doc_id) else {
+                        return;
+                    };
+                    let Some(cell) = nb.cells.get(cell_idx) else {
+                        return;
+                    };
+                    if cell.kind != CellKind::Code {
+                        return;
+                    }
+                    let code = cell.doc.to_string_content();
+                    nb.mark_cell_running(cell_idx);
+                    Some(code)
+                };
+
+                if let (Some(code), Some(kernel)) = (code_opt, self.kernels.get(&doc_id)) {
+                    kernel.execute_cell(cell_idx, code);
+                    self.status_text = format!("Executing cell {}...", cell_idx + 1);
+                }
+            }
+            NotebookAction::RunAll => {
+                if !self.ensure_kernel(doc_id) {
+                    return;
+                }
+                let mut tasks = Vec::new();
+                if let Some(OpenDocument::Notebook(nb)) = self.documents.get_mut(&doc_id) {
+                    for idx in 0..nb.cells.len() {
+                        if nb.cells[idx].kind == CellKind::Code {
+                            let code = nb.cells[idx].doc.to_string_content();
+                            nb.cells[idx].running = true;
+                            tasks.push((idx, code));
+                        }
+                    }
+                }
+                if let Some(kernel) = self.kernels.get(&doc_id) {
+                    for (idx, code) in tasks {
+                        kernel.execute_cell(idx, code);
+                    }
+                    self.status_text = "Executing all notebook cells...".to_owned();
+                }
+            }
+        }
+    }
+
+    fn ensure_kernel(&mut self, doc_id: u64) -> bool {
+        let Some(python_path) = self.current_interpreter().map(|i| i.path.clone()) else {
+            self.status_text = "No Python interpreter selected!".to_owned();
+            self.push_terminal(
+                TerminalLineKind::Stderr,
+                "Select a Python interpreter before running notebook cells.",
+            );
+            return false;
+        };
+
+        // اگر مفسر تغییر کرده باشد، کرنل قبلی را ری‌استارت می‌کنیم
+        if let Some(existing) = self.kernels.get(&doc_id) {
+            if existing.python_path() == python_path {
+                return true;
+            }
+            if let Some(old) = self.kernels.remove(&doc_id) {
+                old.shutdown();
+            }
+        }
+
+        let cwd = self
+            .documents
+            .get(&doc_id)
+            .and_then(|d| d.path())
+            .and_then(|p| p.parent())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| self.workspace_root.clone());
+
+        match NotebookKernel::spawn(
+            doc_id,
+            python_path.clone(),
+            cwd,
+            self.runtime_tx.clone(),
+            Arc::clone(&self.repaint),
+        ) {
+            Ok(kernel) => {
+                self.push_terminal(
+                    TerminalLineKind::System,
+                    format!("Started notebook kernel ({})", python_path.display()),
+                );
+                self.kernels.insert(doc_id, kernel);
+                true
+            }
+            Err(err) => {
+                self.status_text = err.clone();
+                self.push_terminal(TerminalLineKind::Stderr, err);
+                false
+            }
+        }
+    }
+
+    fn open_file(&mut self, path: PathBuf) -> Option<u64> {
+        let path = normalize_path(&path);
+        if let Some((&existing_id, _)) = self.documents.iter().find(|(_, doc)| {
+            doc.path()
+                .is_some_and(|open_path| normalize_path(open_path) == path)
+        }) {
+            if let Some(location) = self.dock_state.find_tab(&IdeTab::Editor(existing_id)) {
+                self.dock_state.set_active_tab(location);
+            } else {
+                self.push_editor_tab(existing_id);
+            }
+            self.active_doc_id = Some(existing_id);
+            return Some(existing_id);
+        }
+
+        match OpenDocument::from_file(path.clone()) {
+            Ok(doc) => {
+                let doc_id = self.next_doc_id;
+                self.next_doc_id += 1;
+                self.status_text = format!("Opened {}", doc.title());
+                if let OpenDocument::Text(ref text_doc) = doc {
+                    if text_doc.is_python() {
+                        let _ = self.cmd_tx.send(BackendCommand::OpenDocument {
+                            doc_id,
+                            path: text_doc.path.clone(),
+                            version: text_doc.version,
+                            content: Arc::from(text_doc.to_string_content()),
+                        });
+                    }
+                }
+                self.documents.insert(doc_id, doc);
+                self.push_editor_tab(doc_id);
+                self.active_doc_id = Some(doc_id);
+                Some(doc_id)
+            }
+            Err(err) => {
+                let msg = format!("Cannot open {}: {err}", path.display());
+                self.status_text = msg.clone();
+                self.push_terminal(TerminalLineKind::Stderr, msg);
+                None
+            }
+        }
+    }
+
+    fn jump_to_location(&mut self, loc: DefinitionLocation) {
+        let target_doc_id =
+            if let Some(id) = loc.doc_id.filter(|id| self.documents.contains_key(id)) {
+                if let Some(tab_loc) = self.dock_state.find_tab(&IdeTab::Editor(id)) {
+                    self.dock_state.set_active_tab(tab_loc);
+                }
+                self.active_doc_id = Some(id);
+                Some(id)
+            } else if let Some(path) = loc.path {
+                self.open_file(path)
+            } else {
+                None
+            };
+
+        if let Some(doc_id) = target_doc_id {
+            if let Some(OpenDocument::Text(text_doc)) = self.documents.get_mut(&doc_id) {
+                text_doc.set_cursor_line_col(loc.line as usize, loc.col as usize, false);
+                self.pending_focus_scroll = Some(doc_id);
+                self.autocomplete = None;
+            }
+        }
+    }
+
+    fn dismiss_autocomplete(&mut self, doc_id: Option<u64>) {
+        let should_clear = match (doc_id, self.autocomplete.as_ref()) {
+            (Some(target), Some(ac)) => ac.doc_id == target,
+            (None, _) => true,
+            (Some(_), None) => false,
+        };
+        if should_clear {
+            self.autocomplete = None;
+            self.latest_completion_req += 1;
+        }
+    }
+
+    fn accept_autocomplete(&mut self, doc_id: u64, item_index: usize) {
+        let Some(ac) = self.autocomplete.take() else {
+            return;
+        };
+        self.latest_completion_req += 1;
+        if ac.doc_id != doc_id {
+            return;
+        }
+        let Some(item) = ac.items.get(item_index) else {
+            return;
+        };
+
+        let update = if let Some(OpenDocument::Text(text_doc)) = self.documents.get_mut(&doc_id) {
+            if text_doc.version != ac.version {
+                return;
+            }
+            text_doc.replace_byte_range(ac.replace_start_byte, ac.replace_end_byte, &item.label);
+            Some((
+                text_doc.path.clone(),
+                text_doc.version,
+                Arc::from(text_doc.to_string_content()),
+            ))
+        } else {
+            None
+        };
+
+        if let Some((path, version, content)) = update {
+            let _ = self.cmd_tx.send(BackendCommand::DocumentChanged {
+                doc_id,
+                path,
+                version,
+                content,
+            });
+        }
+    }
+
+    fn push_editor_tab(&mut self, doc_id: u64) {
+        let existing_editor_leaf = self
+            .documents
+            .keys()
+            .filter(|&&id| id != doc_id)
+            .find_map(|&id| self.dock_state.find_tab(&IdeTab::Editor(id)))
+            .map(|(surface, node, _)| (surface, node));
+
+        if let Some((surface, node)) = existing_editor_leaf {
+            self.dock_state
+                .set_focused_node_and_surface((surface, node));
+            self.dock_state.push_to_focused_leaf(IdeTab::Editor(doc_id));
+        } else if let Some((surface, tree_node, _)) = self.dock_state.find_tab(&IdeTab::ProjectTree)
+        {
+            if surface == SurfaceIndex::main() {
+                self.dock_state.main_surface_mut().split_right(
+                    tree_node,
+                    0.22,
+                    vec![IdeTab::Editor(doc_id)],
+                );
+            } else {
+                self.dock_state.push_to_focused_leaf(IdeTab::Editor(doc_id));
+            }
+        } else {
+            self.dock_state.push_to_focused_leaf(IdeTab::Editor(doc_id));
+        }
+    }
+
+    fn save_active_document(&mut self) {
+        let Some(doc_id) = self.active_doc_id else {
+            return;
+        };
+        let (result, saved_sync) = {
+            let Some(doc) = self.documents.get_mut(&doc_id) else {
+                return;
+            };
+
+            let default_name = doc.title().to_owned();
+            let result = if doc.path().is_some() {
+                doc.save()
+            } else if let Some(target_path) = rfd::FileDialog::new()
+                .set_file_name(&default_name)
+                .save_file()
+            {
+                doc.save_as(target_path)
+            } else {
+                return;
+            };
+
+            let sync = match doc {
+                OpenDocument::Text(text_doc) if text_doc.is_python() => {
+                    Some((text_doc.version, Arc::from(text_doc.to_string_content())))
+                }
+                _ => None,
+            };
+            (result, sync)
+        };
+
+        match result {
+            Ok(saved_path) => {
+                let msg = format!("Saved {}", saved_path.display());
+                self.status_text = msg.clone();
+                self.push_terminal(TerminalLineKind::System, msg);
+                self.project_tree.refresh();
+                if let Some((version, content)) = saved_sync {
+                    let _ = self.cmd_tx.send(BackendCommand::DocumentSaved {
+                        doc_id,
+                        path: saved_path,
+                        version,
+                        content,
+                    });
+                }
+            }
+            Err(err) => {
+                let msg = format!("Save failed: {err}");
+                self.status_text = msg.clone();
+                self.push_terminal(TerminalLineKind::Stderr, msg);
+            }
+        }
+    }
+
+    fn poll_events(&mut self) {
+        while let Ok(event) = self.event_rx.try_recv() {
+            match event {
+                BackendEvent::StatusMessage(msg) => {
+                    self.status_text = msg;
+                }
+                BackendEvent::IndexingProgress { done, total } => {
+                    self.status_text = format!("Indexing workspace: {done}/{total}");
+                }
+                BackendEvent::DiagnosticsUpdated {
+                    doc_id,
+                    version,
+                    diagnostics,
+                } => {
+                    let is_current = self
+                        .documents
+                        .get(&doc_id)
+                        .is_some_and(|d| d.version() == version);
+                    if is_current {
+                        if diagnostics.is_empty() {
+                            self.diagnostics_by_doc.remove(&doc_id);
+                        } else {
+                            self.diagnostics_by_doc.insert(doc_id, diagnostics);
+                        }
+                    }
+                }
+                BackendEvent::CompletionsReady(list) => {
+                    if list.request_id != self.latest_completion_req {
+                        continue;
+                    }
+                    let matches_doc = self.active_doc_id == Some(list.doc_id)
+                        && self
+                            .documents
+                            .get(&list.doc_id)
+                            .is_some_and(|d| d.version() == list.version);
+                    if !matches_doc {
+                        continue;
+                    }
+                    if list.items.is_empty() {
+                        self.autocomplete = None;
+                    } else {
+                        self.autocomplete = Some(AutocompletePopupState {
+                            doc_id: list.doc_id,
+                            version: list.version,
+                            replace_start_byte: list.replace_start_byte,
+                            replace_end_byte: list.replace_end_byte,
+                            items: list.items,
+                            selected: 0,
+                        });
+                    }
+                }
+                BackendEvent::GotoDefinitionResult {
+                    request_id,
+                    location,
+                } => {
+                    if request_id != self.latest_goto_req {
+                        continue;
+                    }
+                    if let Some(loc) = location {
+                        self.jump_to_location(loc);
+                    } else {
+                        self.status_text = "Definition not found".to_owned();
+                    }
+                }
+            }
+        }
+
+        while let Ok(event) = self.runtime_rx.try_recv() {
+            match event {
+                RuntimeEvent::InterpretersDiscovered(list) => {
+                    let prev_path = self.current_interpreter().map(|i| i.path.clone());
+                    self.interpreters = list;
+                    // اولویت با .venv پروژه جدید؛ وگرنه حفظ انتخاب قبلی یا اولین مفسر
+                    if let Some(venv_idx) = self
+                        .interpreters
+                        .iter()
+                        .position(|i| i.kind == InterpreterKind::WorkspaceVenv)
+                    {
+                        self.selected_interpreter = Some(venv_idx);
+                    } else if let Some(prev) = prev_path {
+                        self.selected_interpreter = self
+                            .interpreters
+                            .iter()
+                            .position(|i| i.path == prev)
+                            .or_else(|| (!self.interpreters.is_empty()).then_some(0));
+                    } else {
+                        self.selected_interpreter = (!self.interpreters.is_empty()).then_some(0);
+                    }
+
+                    self.status_text = match self.current_interpreter() {
+                        Some(py) => format!("Interpreter: {}", py.short_label()),
+                        None => "No Python interpreter found".to_owned(),
+                    };
+                }
+                RuntimeEvent::VenvCreated(res) => {
+                    self.creating_venv = false;
+                    match res {
+                        Ok(info) => {
+                            self.interpreters.retain(|i| i.path != info.path);
+                            self.interpreters.insert(0, info.clone());
+                            self.selected_interpreter = Some(0);
+                            self.project_tree.refresh();
+                            self.status_text = format!("Active: {}", info.short_label());
+                        }
+                        Err(err) => {
+                            self.status_text = format!("venv error: {err}");
+                        }
+                    }
+                }
+                RuntimeEvent::TerminalLine { kind, text } => {
+                    self.push_terminal(kind, text);
+                }
+                RuntimeEvent::ScriptFinished { exit_code } => {
+                    self.status_text = match exit_code {
+                        Some(0) => "Finished (exit code 0)".to_owned(),
+                        Some(c) => format!("Finished with exit code {c}"),
+                        None => "Script stopped".to_owned(),
+                    };
+                }
+                RuntimeEvent::CellFinished {
+                    doc_id,
+                    cell_idx,
+                    execution_count,
+                    outputs,
+                } => {
+                    if let Some(OpenDocument::Notebook(nb)) = self.documents.get_mut(&doc_id) {
+                        let converted = outputs.into_iter().map(convert_kernel_output).collect();
+                        nb.apply_cell_result(cell_idx, execution_count, converted);
+                    }
+                    self.status_text =
+                        format!("Cell {} completed [{}]", cell_idx + 1, execution_count);
+                }
+                RuntimeEvent::KernelStopped { doc_id } => {
+                    self.kernels.remove(&doc_id);
+                    if let Some(OpenDocument::Notebook(nb)) = self.documents.get_mut(&doc_id) {
+                        nb.clear_running_flags();
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl eframe::App for PyRustApp {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.poll_events();
+
+        // میانبرهای سراسری
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::S)) {
+            self.save_active_document();
+        }
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::F5)) {
+            self.run_active();
+        }
+
+        let script_running = self.script_runner.is_running();
+
+        // ۱. نوار منو و نوار ابزار اجرا (شبیه PyCharm)
+        egui::TopBottomPanel::top("top_bar").show(ctx, |ui| {
+            egui::menu::bar(ui, |ui| {
+                ui.menu_button("File", |ui| {
+                    if ui.button("Open Folder...").clicked() {
+                        ui.close_menu();
+                        self.open_folder_dialog();
+                    }
+                    if ui.button("Save (Ctrl+S)").clicked() {
+                        ui.close_menu();
+                        self.save_active_document();
+                    }
+                    ui.separator();
+                    if ui.button("Quit").clicked() {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    }
+                });
+
+                ui.menu_button("Run", |ui| {
+                    if ui.button("Run Active File / Cell (F5)").clicked() {
+                        ui.close_menu();
+                        self.run_active();
+                    }
+                    if ui
+                        .add_enabled(script_running, egui::Button::new("Stop Script"))
+                        .clicked()
+                    {
+                        ui.close_menu();
+                        self.script_runner.stop();
+                    }
+                    ui.separator();
+                    if ui
+                        .add_enabled(
+                            !self.creating_venv,
+                            egui::Button::new("Create .venv in Workspace"),
+                        )
+                        .clicked()
+                    {
+                        ui.close_menu();
+                        self.trigger_create_venv();
+                    }
+                    if ui.button("Browse Python Interpreter...").clicked() {
+                        ui.close_menu();
+                        self.browse_custom_interpreter();
+                    }
+                    if ui.button("Rescan Interpreters").clicked() {
+                        ui.close_menu();
+                        discover_interpreters_async(
+                            self.workspace_root.clone(),
+                            self.runtime_tx.clone(),
+                            Arc::clone(&self.repaint),
+                        );
+                    }
+                });
+
+                // سمت راست نوار بالا: انتخاب سریع مفسر + ساخت .venv + دکمه Run/Stop
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if script_running {
+                        if ui
+                            .button(RichText::new("■ Stop").color(Color32::from_rgb(240, 110, 105)))
+                            .clicked()
+                        {
+                            self.script_runner.stop();
+                        }
+                    } else if ui
+                        .button(RichText::new("▶ Run").color(Color32::from_rgb(106, 200, 120)))
+                        .on_hover_text("Run active file or cell (F5)")
+                        .clicked()
+                    {
+                        self.run_active();
+                    }
+
+                    ui.separator();
+
+                    let has_workspace_venv = self
+                        .interpreters
+                        .iter()
+                        .any(|i| i.kind == InterpreterKind::WorkspaceVenv);
+
+                    if !has_workspace_venv {
+                        let btn_text = if self.creating_venv {
+                            "Creating .venv..."
+                        } else {
+                            "+ .venv"
+                        };
+                        if ui
+                            .add_enabled(!self.creating_venv, egui::Button::new(btn_text).small())
+                            .on_hover_text("Create .venv virtual environment in current workspace")
+                            .clicked()
+                        {
+                            self.trigger_create_venv();
+                        }
+                    }
+
+                    let selected_label = self
+                        .current_interpreter()
+                        .map(|i| i.short_label())
+                        .unwrap_or_else(|| "No Python".to_owned());
+
+                    let mut browse_clicked = false;
+                    let mut rescan_clicked = false;
+
+                    egui::ComboBox::from_id_salt("interpreter_selector")
+                        .selected_text(selected_label)
+                        .width(190.0)
+                        .show_ui(ui, |ui| {
+                            for (idx, interp) in self.interpreters.iter().enumerate() {
+                                let is_sel = self.selected_interpreter == Some(idx);
+                                if ui.selectable_label(is_sel, interp.full_label()).clicked() {
+                                    self.selected_interpreter = Some(idx);
+                                    self.status_text =
+                                        format!("Interpreter: {}", interp.short_label());
+                                }
+                            }
+                            if !self.interpreters.is_empty() {
+                                ui.separator();
+                            }
+                            if ui.button("Browse Python executable...").clicked() {
+                                browse_clicked = true;
+                            }
+                            if ui.button("Rescan environments").clicked() {
+                                rescan_clicked = true;
+                            }
+                        });
+
+                    if browse_clicked {
+                        self.browse_custom_interpreter();
+                    }
+                    if rescan_clicked {
+                        discover_interpreters_async(
+                            self.workspace_root.clone(),
+                            self.runtime_tx.clone(),
+                            Arc::clone(&self.repaint),
+                        );
+                    }
+                });
+            });
+        });
+
+        // ۲. نوار وضعیت پایین
+        egui::TopBottomPanel::bottom("status_bar").show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(&self.status_text);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let interp_text = self
+                        .current_interpreter()
+                        .map(|i| i.short_label())
+                        .unwrap_or_else(|| "No Python".to_owned());
+
+                    if let Some(doc) = self.active_doc_id.and_then(|id| self.documents.get(&id)) {
+                        let cursor_info = doc.status_cursor_info();
+                        let lang = doc.language_label();
+                        let dirty = if doc.is_dirty() { " [Modified]" } else { "" };
+                        ui.label(format!(
+                            "{cursor_info} | {lang}{dirty} | {interp_text} | UTF-8"
+                        ));
+                    } else {
+                        ui.label(format!("No active file | {interp_text} | UTF-8"));
+                    }
+                });
+            });
+        });
+
+        // ۳. ناحیه مرکزی با پنل‌های داک‌شده
+        let mut actions = DockActions::default();
+        let active_file_path = self
+            .active_doc_id
+            .and_then(|id| self.documents.get(&id))
+            .and_then(|d| d.path().map(PathBuf::from));
+        let active_kernels: HashSet<u64> = self.kernels.keys().copied().collect();
+        let pending_focus_scroll = self.pending_focus_scroll.take();
+
+        egui::CentralPanel::default()
+            .frame(egui::Frame::none())
+            .show(ctx, |ui| {
+                let mut viewer = IdeTabViewer {
+                    project_tree: &mut self.project_tree,
+                    documents: &mut self.documents,
+                    active_file_path: active_file_path.as_deref(),
+                    terminal_lines: &self.terminal_lines,
+                    diagnostics_by_doc: &self.diagnostics_by_doc,
+                    autocomplete: self.autocomplete.as_ref(),
+                    find_bar: &mut self.find_bar,
+                    pending_focus_scroll,
+                    script_running,
+                    active_kernels: &active_kernels,
+                    actions: &mut actions,
+                };
+                DockArea::new(&mut self.dock_state)
+                    .style(Style::from_egui(ctx.style().as_ref()))
+                    .show_inside(ui, &mut viewer);
+            });
+
+        // آزادسازی فوری اسناد و بستن کرنلِ نوت‌بوک‌هایی که تبشان بسته شده است
+        let open_ids: HashSet<u64> = self
+            .documents
+            .keys()
+            .copied()
+            .filter(|id| self.dock_state.find_tab(&IdeTab::Editor(*id)).is_some())
+            .collect();
+        let closed_ids: Vec<u64> = self
+            .documents
+            .keys()
+            .copied()
+            .filter(|id| !open_ids.contains(id))
+            .collect();
+        self.documents.retain(|id, _| open_ids.contains(id));
+        self.kernels.retain(|id, _| open_ids.contains(id));
+        for closed_id in closed_ids {
+            self.diagnostics_by_doc.remove(&closed_id);
+            self.dismiss_autocomplete(Some(closed_id));
+            let _ = self
+                .cmd_tx
+                .send(BackendCommand::DocumentClosed { doc_id: closed_id });
+        }
+
+        if let Some(doc_id) = actions.active_doc {
+            if self.documents.contains_key(&doc_id) {
+                if self.active_doc_id != Some(doc_id)
+                    && self
+                        .autocomplete
+                        .as_ref()
+                        .is_some_and(|ac| ac.doc_id != doc_id)
+                {
+                    self.dismiss_autocomplete(None);
+                }
+                self.active_doc_id = Some(doc_id);
+            }
+        } else if self
+            .active_doc_id
+            .is_some_and(|id| !self.documents.contains_key(&id))
+        {
+            self.active_doc_id = self.documents.keys().next().copied();
+            self.dismiss_autocomplete(None);
+        }
+
+        for update in actions.doc_updates {
+            let _ = self.cmd_tx.send(BackendCommand::DocumentChanged {
+                doc_id: update.doc_id,
+                path: update.path,
+                version: update.version,
+                content: update.content,
+            });
+        }
+
+        if let Some(dismiss_doc_id) = actions.dismiss_completion {
+            self.dismiss_autocomplete(Some(dismiss_doc_id));
+        }
+
+        if let Some((doc_id, ac_act)) = actions.autocomplete_action {
+            match ac_act {
+                AutocompleteAction::Dismiss => {
+                    self.dismiss_autocomplete(Some(doc_id));
+                }
+                AutocompleteAction::MoveUp => {
+                    if let Some(ac) = self.autocomplete.as_mut() {
+                        if ac.doc_id == doc_id && !ac.items.is_empty() {
+                            ac.selected = if ac.selected == 0 {
+                                ac.items.len() - 1
+                            } else {
+                                ac.selected - 1
+                            };
+                        }
+                    }
+                }
+                AutocompleteAction::MoveDown => {
+                    if let Some(ac) = self.autocomplete.as_mut() {
+                        if ac.doc_id == doc_id && !ac.items.is_empty() {
+                            ac.selected = (ac.selected + 1) % ac.items.len();
+                        }
+                    }
+                }
+                AutocompleteAction::Accept => {
+                    let selected_idx = self
+                        .autocomplete
+                        .as_ref()
+                        .filter(|ac| ac.doc_id == doc_id)
+                        .map(|ac| ac.selected);
+                    if let Some(idx) = selected_idx {
+                        self.accept_autocomplete(doc_id, idx);
+                    }
+                }
+            }
+        }
+
+        if let Some((doc_id, idx)) = actions.accept_completion_index {
+            self.accept_autocomplete(doc_id, idx);
+        }
+
+        if let Some((doc_id, version, cursor_byte, manual)) = actions.trigger_completion {
+            let req_id = self.next_request_id;
+            self.next_request_id += 1;
+            self.latest_completion_req = req_id;
+            let _ = self.cmd_tx.send(BackendCommand::RequestCompletions {
+                doc_id,
+                version,
+                request_id: req_id,
+                cursor_byte,
+                manual,
+            });
+        }
+
+        if let Some((doc_id, version, cursor_byte)) = actions.goto_definition {
+            let req_id = self.next_request_id;
+            self.next_request_id += 1;
+            self.latest_goto_req = req_id;
+            let _ = self.cmd_tx.send(BackendCommand::RequestGotoDefinition {
+                doc_id,
+                version,
+                request_id: req_id,
+                cursor_byte,
+            });
+        }
+
+        if let Some(loc) = actions.jump_to_location {
+            self.jump_to_location(loc);
+        }
+
+        if actions.clear_terminal {
+            self.terminal_lines.clear();
+        }
+        if actions.stop_script {
+            self.script_runner.stop();
+        }
+        if let Some((doc_id, nb_act)) = actions.notebook_action {
+            self.handle_notebook_action(doc_id, nb_act);
+        }
+        if let Some(path) = actions.open_file {
+            self.open_file(path);
+        }
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.script_runner.stop();
+        for (_, kernel) in self.kernels.drain() {
+            kernel.shutdown();
+        }
+        let _ = self.cmd_tx.send(BackendCommand::Shutdown);
+    }
+}
+
+fn normalize_path(path: &Path) -> PathBuf {
+    let path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let path_text = path.to_string_lossy();
+    let normalized = if let Some(rest) = path_text.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{rest}")
+    } else if let Some(rest) = path_text.strip_prefix(r"\\?\") {
+        rest.to_owned()
+    } else {
+        path_text.into_owned()
+    };
+    PathBuf::from(normalized)
+}
+
+fn convert_kernel_output(out: KernelOutput) -> CellOutput {
+    match out {
+        KernelOutput::Stream { is_stderr, text } => CellOutput::Stream { is_stderr, text },
+        KernelOutput::PlainText(text) => CellOutput::PlainText(text),
+        KernelOutput::Error {
+            ename,
+            evalue,
+            traceback,
+        } => CellOutput::Error {
+            ename,
+            evalue,
+            traceback,
+        },
+    }
+}
+
+struct PendingEdit {
+    path: Option<PathBuf>,
+    version: u64,
+    content: Arc<str>,
+    deadline: Instant,
+}
+
+fn spawn_backend_worker(
+    cmd_rx: Receiver<BackendCommand>,
+    event_tx: Sender<BackendEvent>,
+    egui_ctx: egui::Context,
+) {
+    thread::Builder::new()
+        .name("ide-backend".into())
+        .spawn(move || {
+            let mut host = AnalysisHost::new();
+            let mut pending_edits: HashMap<u64, PendingEdit> = HashMap::new();
+            let debounce = Duration::from_millis(EDIT_DEBOUNCE_MS);
+
+            let flush_doc =
+                |doc_id: u64, pending: &mut HashMap<u64, PendingEdit>, host: &mut AnalysisHost| {
+                    if let Some(edit) = pending.remove(&doc_id) {
+                        let diagnostics =
+                            host.update_document(doc_id, edit.path, edit.version, edit.content);
+                        let _ = event_tx.send(BackendEvent::DiagnosticsUpdated {
+                            doc_id,
+                            version: edit.version,
+                            diagnostics,
+                        });
+                        egui_ctx.request_repaint();
+                    }
+                };
+
+            loop {
+                // When no debounced edits are queued, sleep on `recv()` with zero CPU usage.
+                let next_cmd =
+                    if let Some(earliest) = pending_edits.values().map(|e| e.deadline).min() {
+                        let wait = earliest.saturating_duration_since(Instant::now());
+                        match cmd_rx.recv_timeout(wait) {
+                            Ok(cmd) => Some(cmd),
+                            Err(RecvTimeoutError::Timeout) => {
+                                let now = Instant::now();
+                                let due: Vec<u64> = pending_edits
+                                    .iter()
+                                    .filter(|(_, e)| e.deadline <= now)
+                                    .map(|(&id, _)| id)
+                                    .collect();
+                                for doc_id in due {
+                                    flush_doc(doc_id, &mut pending_edits, &mut host);
+                                }
+                                continue;
+                            }
+                            Err(RecvTimeoutError::Disconnected) => break,
+                        }
+                    } else {
+                        match cmd_rx.recv() {
+                            Ok(cmd) => Some(cmd),
+                            Err(_) => break,
+                        }
+                    };
+
+                let Some(cmd) = next_cmd else {
+                    continue;
+                };
+
+                match cmd {
+                    BackendCommand::OpenWorkspace(path) => {
+                        let tx_prog = event_tx.clone();
+                        let ctx_prog = egui_ctx.clone();
+                        let res = host.open_workspace(path.clone(), move |done, total| {
+                            if total > 0 {
+                                let _ =
+                                    tx_prog.send(BackendEvent::IndexingProgress { done, total });
+                                ctx_prog.request_repaint();
+                            }
+                        });
+                        match res {
+                            Ok((files, syms, from_cache)) => {
+                                let mode = if from_cache { "cached" } else { "indexed" };
+                                let _ = event_tx.send(BackendEvent::StatusMessage(format!(
+                                    "Workspace {mode}: {files} Python files, {syms} symbols"
+                                )));
+                            }
+                            Err(err) => {
+                                let _ = event_tx.send(BackendEvent::StatusMessage(format!(
+                                    "Indexing error ({}): {err}",
+                                    path.display()
+                                )));
+                            }
+                        }
+                        egui_ctx.request_repaint();
+                    }
+                    BackendCommand::OpenDocument {
+                        doc_id,
+                        path,
+                        version,
+                        content,
+                    } => {
+                        pending_edits.remove(&doc_id);
+                        let diagnostics = host.update_document(doc_id, path, version, content);
+                        let _ = event_tx.send(BackendEvent::DiagnosticsUpdated {
+                            doc_id,
+                            version,
+                            diagnostics,
+                        });
+                        egui_ctx.request_repaint();
+                    }
+                    BackendCommand::DocumentChanged {
+                        doc_id,
+                        path,
+                        version,
+                        content,
+                    } => {
+                        pending_edits.insert(
+                            doc_id,
+                            PendingEdit {
+                                path,
+                                version,
+                                content,
+                                deadline: Instant::now() + debounce,
+                            },
+                        );
+                    }
+                    BackendCommand::DocumentSaved {
+                        doc_id,
+                        path,
+                        version,
+                        content,
+                    } => {
+                        pending_edits.remove(&doc_id);
+                        let diagnostics =
+                            host.save_document(doc_id, path.clone(), version, content);
+                        let _ = event_tx.send(BackendEvent::DiagnosticsUpdated {
+                            doc_id,
+                            version,
+                            diagnostics,
+                        });
+                        let _ = event_tx.send(BackendEvent::StatusMessage(format!(
+                            "Synced on disk: {}",
+                            path.display()
+                        )));
+                        egui_ctx.request_repaint();
+                    }
+                    BackendCommand::DocumentClosed { doc_id } => {
+                        pending_edits.remove(&doc_id);
+                        host.close_document(doc_id);
+                    }
+                    BackendCommand::RequestCompletions {
+                        doc_id,
+                        version,
+                        request_id,
+                        cursor_byte,
+                        manual,
+                    } => {
+                        flush_doc(doc_id, &mut pending_edits, &mut host);
+                        let list =
+                            host.completions(doc_id, version, request_id, cursor_byte, manual);
+                        let _ = event_tx.send(BackendEvent::CompletionsReady(list));
+                        egui_ctx.request_repaint();
+                    }
+                    BackendCommand::RequestGotoDefinition {
+                        doc_id,
+                        version: _,
+                        request_id,
+                        cursor_byte,
+                    } => {
+                        flush_doc(doc_id, &mut pending_edits, &mut host);
+                        let location = host.goto_definition(doc_id, cursor_byte);
+                        let _ = event_tx.send(BackendEvent::GotoDefinitionResult {
+                            request_id,
+                            location,
+                        });
+                        egui_ctx.request_repaint();
+                    }
+                    BackendCommand::Shutdown => break,
+                }
+            }
+        })
+        .expect("failed to spawn backend worker thread");
+}

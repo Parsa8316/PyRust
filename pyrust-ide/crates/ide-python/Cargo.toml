@@ -1,0 +1,10 @@
+[package]
+name = "ide-python"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+ide-core.workspace = true
+ide-index.workspace = true
+tree-sitter.workspace = true
+tree-sitter-python.workspace = true

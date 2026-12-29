@@ -1,0 +1,127 @@
+use std::path::PathBuf;
+use std::sync::Arc;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum DiagnosticSeverity {
+    Error,
+    Warning,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Diagnostic {
+    pub doc_id: Option<u64>,
+    pub path: Option<PathBuf>,
+    /// 0-based start line
+    pub line: u32,
+    /// 0-based start char column
+    pub col: u32,
+    /// 0-based end line
+    pub end_line: u32,
+    /// 0-based end char column
+    pub end_col: u32,
+    pub start_byte: u32,
+    pub end_byte: u32,
+    pub severity: DiagnosticSeverity,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CompletionKind {
+    Module,
+    Class,
+    Function,
+    Method,
+    Variable,
+    Parameter,
+    ImportAlias,
+    Keyword,
+    Builtin,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompletionItem {
+    pub label: String,
+    pub kind: CompletionKind,
+    pub detail: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompletionList {
+    pub doc_id: u64,
+    pub version: u64,
+    pub request_id: u64,
+    pub replace_start_byte: usize,
+    pub replace_end_byte: usize,
+    pub items: Vec<CompletionItem>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DefinitionLocation {
+    pub doc_id: Option<u64>,
+    pub path: Option<PathBuf>,
+    /// 0-based line
+    pub line: u32,
+    /// 0-based char column
+    pub col: u32,
+}
+
+/// Commands sent from UI thread to the background `AnalysisHost` worker.
+#[derive(Debug)]
+pub enum BackendCommand {
+    OpenWorkspace(PathBuf),
+    OpenDocument {
+        doc_id: u64,
+        path: Option<PathBuf>,
+        version: u64,
+        content: Arc<str>,
+    },
+    DocumentChanged {
+        doc_id: u64,
+        path: Option<PathBuf>,
+        version: u64,
+        content: Arc<str>,
+    },
+    DocumentSaved {
+        doc_id: u64,
+        path: PathBuf,
+        version: u64,
+        content: Arc<str>,
+    },
+    DocumentClosed {
+        doc_id: u64,
+    },
+    RequestCompletions {
+        doc_id: u64,
+        version: u64,
+        request_id: u64,
+        cursor_byte: usize,
+        manual: bool,
+    },
+    RequestGotoDefinition {
+        doc_id: u64,
+        version: u64,
+        request_id: u64,
+        cursor_byte: usize,
+    },
+    Shutdown,
+}
+
+/// Events sent from the background `AnalysisHost` worker back to UI.
+#[derive(Debug)]
+pub enum BackendEvent {
+    StatusMessage(String),
+    IndexingProgress {
+        done: usize,
+        total: usize,
+    },
+    DiagnosticsUpdated {
+        doc_id: u64,
+        version: u64,
+        diagnostics: Vec<Diagnostic>,
+    },
+    CompletionsReady(CompletionList),
+    GotoDefinitionResult {
+        request_id: u64,
+        location: Option<DefinitionLocation>,
+    },
+}

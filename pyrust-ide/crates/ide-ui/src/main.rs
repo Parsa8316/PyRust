@@ -1,0 +1,24 @@
+mod app;
+mod dock;
+mod editor_view;
+mod notebook_view;
+mod project_tree;
+
+use app::PyRustApp;
+
+fn main() -> eframe::Result<()> {
+    let native_options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_inner_size([1280.0, 800.0])
+            .with_min_inner_size([800.0, 500.0])
+            .with_title("PyRust IDE"),
+        vsync: true,
+        ..Default::default()
+    };
+
+    eframe::run_native(
+        "PyRust IDE",
+        native_options,
+        Box::new(|cc| Ok(Box::new(PyRustApp::new(cc)))),
+    )
+}

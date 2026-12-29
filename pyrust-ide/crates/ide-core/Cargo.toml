@@ -1,0 +1,4 @@
+[package]
+name = "ide-core"
+version.workspace = true
+edition.workspace = true

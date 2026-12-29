@@ -1,0 +1,11 @@
+[package]
+name = "ide-editor"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+ropey.workspace = true
+tree-sitter.workspace = true
+tree-sitter-python.workspace = true
+streaming-iterator.workspace = true
+serde_json.workspace = true

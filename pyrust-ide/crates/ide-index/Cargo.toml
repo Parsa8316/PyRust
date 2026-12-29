@@ -1,0 +1,10 @@
+[package]
+name = "ide-index"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+rkyv.workspace = true
+memmap2.workspace = true
+crc32fast.workspace = true
+rayon.workspace = true
