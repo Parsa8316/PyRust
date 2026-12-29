@@ -4,13 +4,15 @@ use crate::editor_view::{
 use crate::git_view::{show_git_view, GitPanelState, GitViewAction};
 use crate::notebook_view::{show_notebook_editor, NotebookAction};
 use crate::project_tree::{GitTreeDecorations, ProjectTree};
+use crate::terminal_view::TerminalManager;
 use egui::{Color32, RichText};
 use egui_dock::{DockState, NodeIndex, SurfaceIndex, TabViewer};
 use ide_core::{
     DefinitionLocation, Diagnostic, DiagnosticSeverity, GitSnapshot, GutterDiffMark,
 };
 use ide_editor::OpenDocument;
-use ide_runtime::TerminalLineKind;
+use ide_runtime::{RepaintFn, TerminalLineKind};
+use ide_terminal::TerminalEnvConfig;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -19,6 +21,7 @@ use std::sync::Arc;
 pub enum IdeTab {
     ProjectTree,
     Editor(u64),
+    Run,
     Terminal,
     Problems,
     Git,
@@ -68,14 +71,18 @@ pub fn create_default_layout(initial_doc_id: Option<u64>) -> DockState<IdeTab> {
             let [_center, _bottom] = surface.split_below(
                 center,
                 0.75_f32,
-                vec![IdeTab::Terminal, IdeTab::Problems, IdeTab::Git],
+                vec![IdeTab::Run, IdeTab::Terminal, IdeTab::Problems, IdeTab::Git],
             );
 
             dock_state
         }
         None => {
-            let mut dock_state =
-                DockState::new(vec![IdeTab::Terminal, IdeTab::Problems, IdeTab::Git]);
+            let mut dock_state = DockState::new(vec![
+                IdeTab::Run,
+                IdeTab::Terminal,
+                IdeTab::Problems,
+                IdeTab::Git,
+            ]);
             let surface = dock_state.main_surface_mut();
 
             let [_right, _left] =
@@ -109,8 +116,13 @@ pub fn insert_editor_tab(
     // (`parent.left()`), and `split_above` places the new node at `parent.left()` without
     // inverting `fraction` (even though its doc comment says it is the old node's share).
     let bottom_node_main = dock_state
-        .find_tab(&IdeTab::Terminal)
+        .find_tab(&IdeTab::Run)
         .filter(|(surface, _, _)| *surface == SurfaceIndex::main())
+        .or_else(|| {
+            dock_state
+                .find_tab(&IdeTab::Terminal)
+                .filter(|(surface, _, _)| *surface == SurfaceIndex::main())
+        })
         .or_else(|| {
             dock_state
                 .find_tab(&IdeTab::Problems)
@@ -153,6 +165,9 @@ pub struct IdeTabViewer<'a> {
     pub documents: &'a mut HashMap<u64, OpenDocument>,
     pub active_file_path: Option<&'a Path>,
     pub terminal_lines: &'a [TerminalEntry],
+    pub terminal_manager: &'a mut TerminalManager,
+    pub terminal_env: TerminalEnvConfig,
+    pub repaint: RepaintFn,
     pub diagnostics_by_doc: &'a HashMap<u64, Vec<Diagnostic>>,
     pub gutter_marks_by_doc: &'a HashMap<u64, Vec<GutterDiffMark>>,
     pub git_state: &'a mut GitPanelState,
@@ -181,7 +196,8 @@ impl TabViewer for IdeTabViewer<'_> {
                 .map(|d| d.tab_title())
                 .unwrap_or_else(|| "Untitled".to_owned())
                 .into(),
-            IdeTab::Terminal => "Run / Terminal".into(),
+            IdeTab::Run => "Run".into(),
+            IdeTab::Terminal => "Terminal".into(),
             IdeTab::Problems => {
                 let count: usize = self.diagnostics_by_doc.values().map(Vec::len).sum();
                 if count > 0 {
@@ -309,7 +325,7 @@ impl TabViewer for IdeTabViewer<'_> {
                     }
                 }
             }
-            IdeTab::Terminal => {
+            IdeTab::Run => {
                 ui.horizontal(|ui| {
                     if self.script_running {
                         ui.label(
@@ -330,7 +346,7 @@ impl TabViewer for IdeTabViewer<'_> {
                 ui.separator();
 
                 egui::ScrollArea::both()
-                    .id_salt("terminal_output_scroll")
+                    .id_salt("run_output_scroll")
                     .auto_shrink([false, false])
                     .stick_to_bottom(true)
                     .show(ui, |ui| {
@@ -343,6 +359,15 @@ impl TabViewer for IdeTabViewer<'_> {
                             ui.label(RichText::new(&entry.text).monospace().color(color));
                         }
                     });
+            }
+            IdeTab::Terminal => {
+                let env_cfg = self.terminal_env.clone();
+                self.terminal_manager.show(
+                    ui,
+                    self.modal_open,
+                    move || env_cfg.clone(),
+                    Arc::clone(&self.repaint),
+                );
             }
             IdeTab::Problems => {
                 let mut entries: Vec<(u64, String, &Diagnostic)> = Vec::new();

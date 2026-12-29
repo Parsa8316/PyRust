@@ -11,6 +11,7 @@ use crate::new_project::{show_new_project_modal, EnvMode, NewProjectAction, NewP
 use crate::notebook_view::NotebookAction;
 use crate::project_tree::{GitTreeDecorations, ProjectTree};
 use crate::quick_open::{show_quick_open, PaletteMode, QuickOpenAction, QuickOpenState};
+use crate::terminal_view::TerminalManager;
 use crossbeam_channel::{Receiver, Sender};
 use egui::{Color32, RichText};
 use egui_dock::{DockArea, DockState, Style};
@@ -32,6 +33,7 @@ use ide_runtime::{
     PythonInterpreter, RepaintFn, RunConfig, RuntimeEvent, ScriptRunner, ScriptTarget,
     TerminalLineKind,
 };
+use ide_terminal::TerminalEnvConfig;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -87,6 +89,7 @@ pub struct PyRustApp {
 
     status_text: String,
     terminal_lines: Vec<TerminalEntry>,
+    terminal_manager: TerminalManager,
     cmd_tx: Sender<BackendCommand>,
     event_rx: Receiver<BackendEvent>,
     runtime_tx: Sender<RuntimeEvent>,
@@ -172,6 +175,7 @@ impl PyRustApp {
                 kind: TerminalLineKind::System,
                 text: "PyRust IDE ready. Press F5 to run the active file or cell.".to_owned(),
             }],
+            terminal_manager: TerminalManager::default(),
             cmd_tx,
             event_rx,
             runtime_tx,
@@ -196,9 +200,46 @@ impl PyRustApp {
     }
 
     fn focus_terminal_tab(&mut self) {
+        if let Some(loc) = self.dock_state.find_tab(&IdeTab::Run) {
+            self.dock_state.set_active_tab(loc);
+        }
+    }
+
+    fn current_terminal_env(&self) -> TerminalEnvConfig {
+        let (python_env_root, is_conda, env_label) = match self.current_interpreter() {
+            Some(interp) if interp.is_virtual_env() => {
+                let is_conda = interp.kind == InterpreterKind::CondaEnv;
+                let root = if is_conda {
+                    interp.path.parent().and_then(|p| {
+                        if cfg!(windows) {
+                            Some(p.to_path_buf())
+                        } else {
+                            p.parent().map(PathBuf::from)
+                        }
+                    })
+                } else {
+                    interp.path.parent().and_then(|p| p.parent()).map(PathBuf::from)
+                };
+                (root, is_conda, interp.env_name.clone())
+            }
+            _ => (None, false, None),
+        };
+        TerminalEnvConfig {
+            cwd: self.workspace_root.clone(),
+            python_env_root,
+            is_conda,
+            env_label,
+        }
+    }
+
+    fn open_interactive_terminal(&mut self) {
         if let Some(loc) = self.dock_state.find_tab(&IdeTab::Terminal) {
             self.dock_state.set_active_tab(loc);
         }
+        let env = self.current_terminal_env();
+        self.terminal_manager
+            .ensure_initial_session(env, Arc::clone(&self.repaint));
+        self.terminal_manager.request_focus();
     }
 
     fn open_git_publish_modal(&mut self, tab: GitPublishTab) {
@@ -1405,7 +1446,9 @@ impl eframe::App for PyRustApp {
 
         // میانبرهای سراسری Quick Open & Navigation (only when New Project / Git Publish modal is closed)
         if self.new_project.is_none() && self.git_publish.is_none() {
-            if ctx.input_mut(|i| {
+            if ctx.input_mut(|i| i.consume_key(egui::Modifiers::ALT, egui::Key::F12)) {
+                self.open_interactive_terminal();
+            } else if ctx.input_mut(|i| {
                 i.consume_key(egui::Modifiers::COMMAND, egui::Key::P)
                     || i.consume_key(
                         egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
@@ -1679,6 +1722,10 @@ impl eframe::App for PyRustApp {
                         ui.close_menu();
                         self.browse_custom_interpreter();
                     }
+                    if ui.button("Open Terminal (Alt+F12)").clicked() {
+                        ui.close_menu();
+                        self.open_interactive_terminal();
+                    }
                     if ui.button("Rescan Interpreters").clicked() {
                         ui.close_menu();
                         discover_interpreters_async(
@@ -1915,11 +1962,15 @@ impl eframe::App for PyRustApp {
         egui::CentralPanel::default()
             .frame(egui::Frame::none())
             .show(ctx, |ui| {
+                let terminal_env = self.current_terminal_env();
                 let mut viewer = IdeTabViewer {
                     project_tree: &mut self.project_tree,
                     documents: &mut self.documents,
                     active_file_path: active_file_path.as_deref(),
                     terminal_lines: &self.terminal_lines,
+                    terminal_manager: &mut self.terminal_manager,
+                    terminal_env,
+                    repaint: Arc::clone(&self.repaint),
                     diagnostics_by_doc: &self.diagnostics_by_doc,
                     gutter_marks_by_doc: &self.gutter_marks_by_doc,
                     git_state: &mut self.git_panel_state,
@@ -2165,6 +2216,7 @@ impl eframe::App for PyRustApp {
         for (_, kernel) in self.kernels.drain() {
             kernel.shutdown();
         }
+        self.terminal_manager.kill_all();
         self.git_worker.send(GitCommand::Shutdown);
         let _ = self.cmd_tx.send(BackendCommand::Shutdown);
     }

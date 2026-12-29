@@ -1,0 +1,8 @@
+[package]
+name = "ide-terminal"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+portable-pty.workspace = true
+vt100.workspace = true

@@ -1,0 +1,467 @@
+use crate::keys::{encode_key, normalize_paste_bytes, TerminalKey};
+use crate::shell::ShellProfile;
+use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtySize};
+use std::ffi::{OsStr, OsString};
+use std::io::{Read, Write};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+
+pub const DEFAULT_SCROLLBACK_LINES: usize = 2_000;
+const MIN_COLS: u16 = 10;
+const MIN_ROWS: u16 = 2;
+
+pub type RepaintFn = Arc<dyn Fn() + Send + Sync>;
+
+#[derive(Debug, Clone)]
+pub struct TerminalEnvConfig {
+    pub cwd: PathBuf,
+    pub python_env_root: Option<PathBuf>,
+    pub is_conda: bool,
+    pub env_label: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TermColor {
+    Default,
+    Indexed(u8),
+    Rgb(u8, u8, u8),
+}
+
+impl From<vt100::Color> for TermColor {
+    fn from(value: vt100::Color) -> Self {
+        match value {
+            vt100::Color::Default => Self::Default,
+            vt100::Color::Idx(i) => Self::Indexed(i),
+            vt100::Color::Rgb(r, g, b) => Self::Rgb(r, g, b),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TerminalCellStyle {
+    pub fg: TermColor,
+    pub bg: TermColor,
+    pub bold: bool,
+    pub underline: bool,
+    pub inverse: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TerminalSpan {
+    pub text: String,
+    pub style: TerminalCellStyle,
+}
+
+#[derive(Debug, Clone)]
+pub struct TerminalSnapshot {
+    pub rows: u16,
+    pub cols: u16,
+    pub lines: Vec<Vec<TerminalSpan>>,
+    pub plain_lines: Vec<String>,
+    /// Visible cursor `(row, col)` when visible and live (at scrollback offset 0).
+    pub cursor: Option<(u16, u16)>,
+    pub scrollback_offset: usize,
+    pub app_cursor_mode: bool,
+}
+
+/// Pure helper producing environment variable overrides for spawning a PTY with
+/// direct `.venv` / Conda injection (no `Activate.ps1` ExecutionPolicy issues).
+pub fn build_env_overrides(
+    base_path: Option<&OsStr>,
+    env: &TerminalEnvConfig,
+) -> Vec<(OsString, OsString)> {
+    let mut vars = vec![
+        (OsString::from("PYTHONUTF8"), OsString::from("1")),
+        (OsString::from("PYTHONIOENCODING"), OsString::from("utf-8")),
+        (OsString::from("TERM"), OsString::from("xterm-256color")),
+        (OsString::from("COLORTERM"), OsString::from("truecolor")),
+    ];
+
+    if let Some(ref root) = env.python_env_root {
+        let mut prepend_dirs: Vec<PathBuf> = Vec::new();
+        #[cfg(windows)]
+        {
+            let scripts = root.join("Scripts");
+            if scripts.is_dir() || !env.is_conda {
+                prepend_dirs.push(scripts);
+            }
+            if env.is_conda {
+                prepend_dirs.push(root.clone());
+                let lib_bin = root.join("Library").join("bin");
+                if lib_bin.is_dir() {
+                    prepend_dirs.push(lib_bin);
+                }
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            prepend_dirs.push(root.join("bin"));
+        }
+
+        let mut all_paths = prepend_dirs;
+        if let Some(existing) = base_path {
+            all_paths.extend(std::env::split_paths(existing));
+        }
+        if let Ok(joined) = std::env::join_paths(all_paths) {
+            vars.push((OsString::from("PATH"), joined));
+        }
+
+        if env.is_conda {
+            vars.push((OsString::from("CONDA_PREFIX"), root.as_os_str().to_owned()));
+        } else {
+            vars.push((OsString::from("VIRTUAL_ENV"), root.as_os_str().to_owned()));
+        }
+    }
+
+    vars
+}
+
+pub struct TerminalSession {
+    profile: ShellProfile,
+    cwd: PathBuf,
+    env_label: Option<String>,
+    size: (u16, u16),
+    scrollback_offset: usize,
+    master: Box<dyn MasterPty + Send>,
+    writer: Arc<Mutex<Box<dyn Write + Send>>>,
+    child: Box<dyn Child + Send + Sync>,
+    parser: Arc<Mutex<vt100::Parser>>,
+    alive: Arc<AtomicBool>,
+}
+
+impl TerminalSession {
+    pub fn spawn(
+        profile: &ShellProfile,
+        env: &TerminalEnvConfig,
+        rows: u16,
+        cols: u16,
+        repaint: RepaintFn,
+    ) -> Result<Self, String> {
+        let rows = rows.max(MIN_ROWS);
+        let cols = cols.max(MIN_COLS);
+
+        let pty_system = native_pty_system();
+        let pair = pty_system
+            .openpty(PtySize {
+                rows,
+                cols,
+                pixel_width: 0,
+                pixel_height: 0,
+            })
+            .map_err(|err| format!("Failed to allocate PTY: {err}"))?;
+
+        let mut cmd = CommandBuilder::new(&profile.program);
+        for arg in &profile.args {
+            cmd.arg(arg);
+        }
+        if env.cwd.is_dir() {
+            cmd.cwd(&env.cwd);
+        }
+        for (key, val) in build_env_overrides(std::env::var_os("PATH").as_deref(), env) {
+            cmd.env(key, val);
+        }
+
+        let child = pair
+            .slave
+            .spawn_command(cmd)
+            .map_err(|err| format!("Failed to spawn '{}': {err}", profile.label))?;
+        // Drop slave end in parent so EOF propagates cleanly when the shell exits.
+        drop(pair.slave);
+
+        let mut reader = pair
+            .master
+            .try_clone_reader()
+            .map_err(|err| format!("Failed to clone PTY reader: {err}"))?;
+        let writer = Arc::new(Mutex::new(
+            pair.master
+                .take_writer()
+                .map_err(|err| format!("Failed to take PTY writer: {err}"))?,
+        ));
+
+        let parser = Arc::new(Mutex::new(vt100::Parser::new(
+            rows,
+            cols,
+            DEFAULT_SCROLLBACK_LINES,
+        )));
+        let alive = Arc::new(AtomicBool::new(true));
+
+        let parser_bg = Arc::clone(&parser);
+        let writer_bg = Arc::clone(&writer);
+        let alive_bg = Arc::clone(&alive);
+        thread::Builder::new()
+            .name("ide-pty-reader".into())
+            .spawn(move || {
+                let mut buf = [0u8; 8192];
+                let mut carry = Vec::<u8>::new();
+                loop {
+                    match reader.read(&mut buf) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            let chunk = &buf[..n];
+                            let (reply_dsr, reply_ok) = detect_terminal_queries(&mut carry, chunk);
+                            let cursor_pos = if let Ok(mut p) = parser_bg.lock() {
+                                p.process(chunk);
+                                reply_dsr.then(|| p.screen().cursor_position())
+                            } else {
+                                None
+                            };
+                            // Reply to Windows ConPTY `PSUEDOCONSOLE_INHERIT_CURSOR` DSR (`\x1b[6n`)
+                            // so conhost does not block waiting for a cursor position report.
+                            if reply_dsr || reply_ok {
+                                if let Ok(mut w) = writer_bg.lock() {
+                                    if let Some((row, col)) = cursor_pos {
+                                        let resp = format!("\x1b[{};{}R", row + 1, col + 1);
+                                        let _ = w.write_all(resp.as_bytes());
+                                    }
+                                    if reply_ok {
+                                        let _ = w.write_all(b"\x1b[0n");
+                                    }
+                                    let _ = w.flush();
+                                }
+                            }
+                            repaint();
+                        }
+                        Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(_) => break,
+                    }
+                }
+                alive_bg.store(false, Ordering::Release);
+                repaint();
+            })
+            .map_err(|err| format!("Failed to spawn PTY reader thread: {err}"))?;
+
+        Ok(Self {
+            profile: profile.clone(),
+            cwd: env.cwd.clone(),
+            env_label: env.env_label.clone(),
+            size: (rows, cols),
+            scrollback_offset: 0,
+            master: pair.master,
+            writer,
+            child,
+            parser,
+            alive,
+        })
+    }
+
+    pub fn profile(&self) -> &ShellProfile {
+        &self.profile
+    }
+
+    pub fn cwd(&self) -> &PathBuf {
+        &self.cwd
+    }
+
+    pub fn env_label(&self) -> Option<&str> {
+        self.env_label.as_deref()
+    }
+
+    pub fn is_alive(&self) -> bool {
+        self.alive.load(Ordering::Acquire)
+    }
+
+    pub fn write_bytes(&mut self, data: &[u8]) {
+        if data.is_empty() || !self.is_alive() {
+            return;
+        }
+        if self.scrollback_offset != 0 {
+            self.scroll_to_bottom();
+        }
+        if let Ok(mut w) = self.writer.lock() {
+            let _ = w.write_all(data);
+            let _ = w.flush();
+        }
+    }
+
+    pub fn send_key(&mut self, key: TerminalKey) {
+        let app_cursor = self
+            .parser
+            .lock()
+            .map(|p| p.screen().application_cursor())
+            .unwrap_or(false);
+        self.write_bytes(encode_key(key, app_cursor));
+    }
+
+    pub fn send_paste(&mut self, text: &str) {
+        let normalized = normalize_paste_bytes(text);
+        self.write_bytes(&normalized);
+    }
+
+    pub fn resize(&mut self, rows: u16, cols: u16) {
+        let rows = rows.max(MIN_ROWS);
+        let cols = cols.max(MIN_COLS);
+        if self.size == (rows, cols) {
+            return;
+        }
+        self.size = (rows, cols);
+        let _ = self.master.resize(PtySize {
+            rows,
+            cols,
+            pixel_width: 0,
+            pixel_height: 0,
+        });
+        if let Ok(mut p) = self.parser.lock() {
+            p.set_size(rows, cols);
+        }
+    }
+
+    pub fn scroll_by(&mut self, delta_lines: isize) {
+        if let Ok(mut p) = self.parser.lock() {
+            let cur = p.screen().scrollback() as isize;
+            let next = (cur + delta_lines).max(0) as usize;
+            p.set_scrollback(next);
+            self.scrollback_offset = p.screen().scrollback();
+        }
+    }
+
+    pub fn scroll_to_bottom(&mut self) {
+        if let Ok(mut p) = self.parser.lock() {
+            p.set_scrollback(0);
+            self.scrollback_offset = 0;
+        }
+    }
+
+    pub fn clear_scrollback(&mut self) {
+        let (rows, cols) = self.size;
+        if let Ok(mut p) = self.parser.lock() {
+            *p = vt100::Parser::new(rows, cols, DEFAULT_SCROLLBACK_LINES);
+        }
+        self.scrollback_offset = 0;
+        // Send Ctrl+L on shells that handle it cleanly (PSReadLine / bash / zsh).
+        // Avoid sending raw `\x0c` to cmd.exe where it can echo as `^L`.
+        if self.is_alive() && self.profile.kind != crate::shell::ShellKind::Cmd {
+            if let Ok(mut w) = self.writer.lock() {
+                let _ = w.write_all(b"\x0c");
+                let _ = w.flush();
+            }
+        }
+    }
+
+    pub fn contents_text(&self) -> String {
+        self.parser
+            .lock()
+            .map(|p| p.screen().contents())
+            .unwrap_or_default()
+    }
+
+    pub fn snapshot(&self) -> TerminalSnapshot {
+        let Ok(p) = self.parser.lock() else {
+            return TerminalSnapshot {
+                rows: self.size.0,
+                cols: self.size.1,
+                lines: Vec::new(),
+                plain_lines: Vec::new(),
+                cursor: None,
+                scrollback_offset: 0,
+                app_cursor_mode: false,
+            };
+        };
+        let screen = p.screen();
+        let (rows, cols) = screen.size();
+        let scrollback_offset = screen.scrollback();
+        let app_cursor_mode = screen.application_cursor();
+
+        let mut lines = Vec::with_capacity(rows as usize);
+        let mut plain_lines = Vec::with_capacity(rows as usize);
+
+        for r in 0..rows {
+            let mut spans: Vec<TerminalSpan> = Vec::new();
+            let mut plain = String::with_capacity(cols as usize);
+
+            for c in 0..cols {
+                let Some(cell) = screen.cell(r, c) else {
+                    plain.push(' ');
+                    let style = TerminalCellStyle {
+                        fg: TermColor::Default,
+                        bg: TermColor::Default,
+                        bold: false,
+                        underline: false,
+                        inverse: false,
+                    };
+                    push_cell(&mut spans, " ", style);
+                    continue;
+                };
+                if cell.is_wide_continuation() {
+                    continue;
+                }
+                let style = TerminalCellStyle {
+                    fg: cell.fgcolor().into(),
+                    bg: cell.bgcolor().into(),
+                    bold: cell.bold(),
+                    underline: cell.underline(),
+                    inverse: cell.inverse(),
+                };
+                if cell.has_contents() {
+                    let ch = cell.contents();
+                    plain.push_str(&ch);
+                    push_cell(&mut spans, &ch, style);
+                } else {
+                    plain.push(' ');
+                    push_cell(&mut spans, " ", style);
+                }
+            }
+
+            lines.push(spans);
+            plain_lines.push(plain.trim_end().to_owned());
+        }
+
+        let cursor = if scrollback_offset == 0 && !screen.hide_cursor() {
+            Some(screen.cursor_position())
+        } else {
+            None
+        };
+
+        TerminalSnapshot {
+            rows,
+            cols,
+            lines,
+            plain_lines,
+            cursor,
+            scrollback_offset,
+            app_cursor_mode,
+        }
+    }
+
+    pub fn kill(&mut self) {
+        self.alive.store(false, Ordering::Release);
+        let _ = self.child.kill();
+    }
+}
+
+impl Drop for TerminalSession {
+    fn drop(&mut self) {
+        self.kill();
+    }
+}
+
+fn push_cell(spans: &mut Vec<TerminalSpan>, text: &str, style: TerminalCellStyle) {
+    if let Some(last) = spans.last_mut() {
+        if last.style == style {
+            last.text.push_str(text);
+            return;
+        }
+    }
+    spans.push(TerminalSpan {
+        text: text.to_owned(),
+        style,
+    });
+}
+
+fn detect_terminal_queries(carry: &mut Vec<u8>, chunk: &[u8]) -> (bool, bool) {
+    const DSR_CURSOR: &[u8] = b"\x1b[6n";
+    const DSR_STATUS: &[u8] = b"\x1b[5n";
+
+    let mut window = Vec::with_capacity(carry.len() + chunk.len());
+    window.extend_from_slice(carry);
+    window.extend_from_slice(chunk);
+
+    let dsr_cursor = window.windows(DSR_CURSOR.len()).any(|w| w == DSR_CURSOR);
+    let dsr_status = window.windows(DSR_STATUS.len()).any(|w| w == DSR_STATUS);
+
+    carry.clear();
+    let keep = window.len().min(3);
+    carry.extend_from_slice(&window[window.len() - keep..]);
+    (dsr_cursor, dsr_status)
+}

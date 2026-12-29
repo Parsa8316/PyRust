@@ -7,6 +7,7 @@ mod new_project;
 mod notebook_view;
 mod project_tree;
 mod quick_open;
+mod terminal_view;
 
 use app::PyRustApp;
 
