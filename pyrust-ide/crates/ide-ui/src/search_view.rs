@@ -67,6 +67,8 @@ pub struct SearchPanelState {
     pub summary: Option<SearchSummary>,
     pub collapsed_files: HashSet<PathBuf>,
     pub selected_match: Option<(PathBuf, usize)>,
+    pub scroll_to_selected: bool,
+    pub reset_scroll_top: bool,
     pub focus_query_input: bool,
     pub last_feedback: Option<(bool, String)>,
 }
@@ -83,6 +85,8 @@ impl Default for SearchPanelState {
             summary: None,
             collapsed_files: HashSet::new(),
             selected_match: None,
+            scroll_to_selected: false,
+            reset_scroll_top: false,
             focus_query_input: false,
             last_feedback: None,
         }
@@ -95,6 +99,8 @@ impl SearchPanelState {
         self.summary = None;
         self.collapsed_files.clear();
         self.selected_match = None;
+        self.scroll_to_selected = false;
+        self.reset_scroll_top = false;
         self.last_feedback = None;
     }
 
@@ -102,6 +108,7 @@ impl SearchPanelState {
         if summary.request_id != self.latest_request_id {
             return;
         }
+        let is_new_request = self.summary.as_ref().map(|s| s.request_id) != Some(summary.request_id);
         self.searching = false;
         self.collapsed_files
             .retain(|p| summary.files.iter().any(|f| &f.path == p));
@@ -116,6 +123,10 @@ impl SearchPanelState {
             }
         } else {
             self.selected_match = first_match_key(&summary);
+        }
+        if is_new_request {
+            self.reset_scroll_top = true;
+            self.scroll_to_selected = false;
         }
         self.summary = Some(summary);
     }
@@ -473,11 +484,16 @@ pub fn show_search_view(
     }
 
     // Results list
-    let scroll_resp = egui::ScrollArea::vertical()
+    let mut scroll_area = egui::ScrollArea::vertical()
         .id_salt("pyrust_search_results_scroll")
         .auto_shrink([false, false])
-        .enable_scrolling(!modal_open)
-        .show(ui, |ui| {
+        .enable_scrolling(!modal_open);
+    if state.reset_scroll_top {
+        scroll_area = scroll_area.vertical_scroll_offset(0.0_f32);
+        state.reset_scroll_top = false;
+    }
+
+    let scroll_resp = scroll_area.show(ui, |ui| {
             if state.options.query.is_empty() {
                 ui.add_space(8.0_f32);
                 ui.label(
@@ -540,7 +556,10 @@ pub fn show_search_view(
                     if is_selected {
                         ui.painter()
                             .rect_filled(row_rect, Rounding::same(2.0_f32), SELECTED_BG);
-                        row_resp.scroll_to_me(None);
+                        if state.scroll_to_selected {
+                            row_resp.scroll_to_me(Some(Align::Center));
+                            state.scroll_to_selected = false;
+                        }
                     } else if !modal_open && row_resp.hovered() {
                         ui.painter()
                             .rect_filled(row_rect, Rounding::same(2.0_f32), HOVER_BG);
@@ -616,6 +635,7 @@ pub fn show_search_view(
         results_focus_id,
         Sense::focusable_noninteractive(),
     );
+    state.scroll_to_selected = false;
 
     action
 }
@@ -1033,7 +1053,11 @@ fn move_selection(state: &mut SearchPanelState, delta: isize) {
         }
         None => 0,
     };
-    state.selected_match = Some(flat[next].clone());
+    let next_key = flat[next].clone();
+    if state.selected_match.as_ref() != Some(&next_key) {
+        state.selected_match = Some(next_key);
+        state.scroll_to_selected = true;
+    }
 }
 
 fn draw_h_divider(ui: &mut egui::Ui, width: f32) {
