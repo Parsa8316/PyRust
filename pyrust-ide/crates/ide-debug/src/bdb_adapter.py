@@ -70,7 +70,7 @@ def _is_expandable(val):
 
 
 def _norm_path(path):
-    return os.path.normcase(os.path.abspath(path))
+    return os.path.normcase(os.path.normpath(os.path.abspath(path)))
 
 
 class _OutputRedirect:
@@ -129,6 +129,11 @@ class _PyRustBdb(bdb.Bdb):
     def __init__(self):
         super().__init__()
         self._started_user = False
+
+    def canonic(self, filename):
+        if filename.startswith("<") and filename.endswith(">"):
+            return filename
+        return _norm_path(filename)
 
     def _is_internal_frame(self, frame):
         fn = frame.f_code.co_filename
@@ -224,19 +229,19 @@ def _apply_breakpoints(dbg, path, lines):
         _state.breakpoints[npath] = set(int(l) for l in lines if int(l) > 0)
     if dbg is None:
         return [{"verified": True, "line": int(l)} for l in lines if int(l) > 0]
-    dbg.clear_all_file_breaks(path)
+    dbg.clear_all_file_breaks(npath)
     results = []
     for l in lines:
         li = int(l)
         if li <= 0:
             continue
-        err = dbg.set_break(path, li)
+        err = dbg.set_break(npath, li)
         results.append({"verified": err is None, "line": li})
     return results
 
 
 def _run_debuggee():
-    program = os.path.abspath(_state.program)
+    program = _norm_path(_state.program)
     cwd = _state.cwd or os.path.dirname(program)
     if os.path.isdir(cwd):
         os.chdir(cwd)
@@ -255,17 +260,19 @@ def _run_debuggee():
     with _state.lock:
         bp_snapshot = list(_state.breakpoints.items())
     for bpath, blines in bp_snapshot:
+        nbpath = _norm_path(bpath)
         for li in blines:
-            dbg.set_break(bpath, li)
+            dbg.set_break(nbpath, li)
 
     exit_code = 0
     try:
         with open(program, "r", encoding="utf-8-sig") as fh:
             source = fh.read()
         code = compile(source, program, "exec")
-        globs = {"__name__": "__main__", "__file__": program, "__package__": None}
+        globs = {"__name__": "__main__", "__file__": os.path.abspath(_state.program), "__package__": None}
         dbg._started_user = True
         dbg.reset()
+        dbg.set_continue()
         sys.settrace(dbg.trace_dispatch)
         try:
             exec(code, globs, globs)

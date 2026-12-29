@@ -13,6 +13,7 @@ use egui_dock::{DockState, NodeIndex, SurfaceIndex, TabViewer};
 use ide_core::{
     DefinitionLocation, Diagnostic, DiagnosticSeverity, GitSnapshot, GutterDiffMark,
 };
+use ide_debug::breakpoint_path_key;
 use ide_editor::OpenDocument;
 use ide_runtime::{PythonInterpreter, RepaintFn, TerminalLineKind};
 use ide_terminal::{TerminalEnvConfig, VenvTarget};
@@ -67,7 +68,7 @@ pub struct DockActions {
     pub search_action: Option<SearchViewAction>,
     pub packages_action: Option<PackagesViewAction>,
     pub debug_action: Option<DebugViewAction>,
-    pub toggle_breakpoint: Option<(PathBuf, usize)>,
+    pub toggle_breakpoint: Option<(u64, Option<PathBuf>, usize)>,
 }
 
 pub fn create_default_layout(initial_doc_id: Option<u64>) -> DockState<IdeTab> {
@@ -207,6 +208,8 @@ pub struct IdeTabViewer<'a> {
     pub active_venv: Option<VenvTarget>,
     pub debug_state: &'a mut DebugPanelState,
     pub breakpoints: &'a HashMap<PathBuf, BTreeSet<usize>>,
+    pub unsaved_breakpoints: &'a HashMap<u64, BTreeSet<usize>>,
+    pub debug_temp_map: &'a HashMap<String, u64>,
     pub repaint: RepaintFn,
     pub diagnostics_by_doc: &'a HashMap<u64, Vec<Diagnostic>>,
     pub gutter_marks_by_doc: &'a HashMap<u64, Vec<GutterDiffMark>>,
@@ -330,14 +333,27 @@ impl TabViewer for IdeTabViewer<'_> {
                         .map(Vec::as_slice)
                         .unwrap_or(&[]);
                     let doc_path_opt = doc.path().map(PathBuf::from);
-                    let doc_bps = doc_path_opt
-                        .as_deref()
-                        .and_then(|p| self.breakpoints.get(p));
-                    let paused_line = self
-                        .debug_state
-                        .paused_location()
-                        .zip(doc_path_opt.as_deref())
-                        .and_then(|((pf, pl), dp)| (pf == dp).then_some(pl));
+                    let doc_bps = match doc_path_opt.as_deref() {
+                        Some(p) => {
+                            let target_key = breakpoint_path_key(p);
+                            self.breakpoints
+                                .iter()
+                                .find(|(bp_path, _)| breakpoint_path_key(bp_path) == target_key)
+                                .map(|(_, set)| set)
+                        }
+                        None => self.unsaved_breakpoints.get(doc_id),
+                    };
+                    let paused_line = self.debug_state.paused_location().and_then(|(pf, pl)| {
+                        let paused_key = breakpoint_path_key(pf);
+                        match doc_path_opt.as_deref() {
+                            Some(dp) => (breakpoint_path_key(dp) == paused_key).then_some(pl),
+                            None => self
+                                .debug_temp_map
+                                .get(&paused_key)
+                                .is_some_and(|&mapped_id| mapped_id == *doc_id)
+                                .then_some(pl),
+                        }
+                    });
                     let ac_for_doc = self.autocomplete.filter(|ac| ac.doc_id == *doc_id);
                     let force_scroll = self.pending_focus_scroll == Some(*doc_id);
                     let focus_only = self.pending_focus_doc == Some(*doc_id);
@@ -421,9 +437,7 @@ impl TabViewer for IdeTabViewer<'_> {
                         self.actions.new_editor_font_size = Some(new_size);
                     }
                     if let Some(bp_line) = outcome.toggle_breakpoint_line {
-                        if let Some(path) = doc_path_opt {
-                            self.actions.toggle_breakpoint = Some((path, bp_line));
-                        }
+                        self.actions.toggle_breakpoint = Some((*doc_id, doc_path_opt, bp_line));
                     }
                 }
             }
@@ -612,6 +626,8 @@ mod tests {
         let mut packages_state = PackagesPanelState::new(false);
         let mut debug_state = DebugPanelState::default();
         let breakpoints = HashMap::new();
+        let unsaved_breakpoints = HashMap::new();
+        let debug_temp_map = HashMap::new();
         let ws_root = PathBuf::from(".");
         let mut find_bar = None;
         let kernels = HashSet::new();
@@ -634,6 +650,8 @@ mod tests {
                 active_venv: None,
                 debug_state: &mut debug_state,
                 breakpoints: &breakpoints,
+                unsaved_breakpoints: &unsaved_breakpoints,
+                debug_temp_map: &debug_temp_map,
                 repaint: Arc::clone(&repaint),
                 diagnostics_by_doc: &diags,
                 gutter_marks_by_doc: &marks,
@@ -682,6 +700,8 @@ mod tests {
                 active_venv: None,
                 debug_state: &mut debug_state,
                 breakpoints: &breakpoints,
+                unsaved_breakpoints: &unsaved_breakpoints,
+                debug_temp_map: &debug_temp_map,
                 repaint,
                 diagnostics_by_doc: &diags,
                 gutter_marks_by_doc: &marks,

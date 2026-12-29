@@ -52,7 +52,7 @@ struct ActiveAdapter {
 }
 
 impl ActiveAdapter {
-    fn send_req(&mut self, command: &str, arguments: Value, kind: PendingRequest) {
+    fn send_req(&mut self, command: &str, arguments: Value, kind: PendingRequest) -> Result<(), String> {
         let seq = self.seq;
         self.seq += 1;
         let msg = json!({
@@ -62,12 +62,15 @@ impl ActiveAdapter {
             "arguments": arguments,
         });
         let bytes = encode_dap_message(&msg);
-        if self.stdin.write_all(&bytes).and_then(|()| self.stdin.flush()).is_ok() {
-            self.pending.insert(seq, kind);
+        if let Err(err) = self.stdin.write_all(&bytes).and_then(|()| self.stdin.flush()) {
+            return Err(format!("Failed to send DAP '{command}': {err}"));
         }
+        self.pending.insert(seq, kind);
+        Ok(())
     }
 
-    fn send_breakpoints(&mut self, path: &Path, lines: &[usize]) {
+    fn send_breakpoints(&mut self, path: &Path, lines: &[usize]) -> Result<(), String> {
+        let norm = normalize_path(path);
         let mut sorted = lines.to_vec();
         sorted.sort_unstable();
         sorted.dedup();
@@ -75,15 +78,15 @@ impl ActiveAdapter {
         self.send_req(
             "setBreakpoints",
             json!({
-                "source": { "path": path.to_string_lossy() },
+                "source": { "path": norm.to_string_lossy() },
                 "breakpoints": bps,
             }),
             PendingRequest::Other,
-        );
+        )
     }
 
     fn terminate(&mut self) {
-        self.send_req(
+        let _ = self.send_req(
             "disconnect",
             json!({ "terminateDebuggee": true }),
             PendingRequest::Disconnect,
@@ -95,6 +98,115 @@ impl ActiveAdapter {
             }
         }
     }
+}
+
+#[derive(Clone)]
+struct LaunchSpec {
+    python_path: PathBuf,
+    program: PathBuf,
+    args: Vec<String>,
+    cwd: PathBuf,
+    breakpoints: HashMap<PathBuf, Vec<usize>>,
+    just_my_code: bool,
+}
+
+fn spawn_session_adapter(
+    engine: DebugEngine,
+    spec: LaunchSpec,
+    active_child_bg: &Arc<Mutex<Option<Child>>>,
+    loop_tx: &Sender<InternalMsg>,
+    event_tx: &Sender<DebugEvent>,
+    repaint: &RepaintFn,
+) -> Result<ActiveAdapter, String> {
+    let mut child = spawn_adapter(&spec.python_path, engine, &spec.cwd)?;
+    let Some(stdin) = child.stdin.take() else {
+        let _ = child.kill();
+        return Err("Adapter stdin unavailable.".to_owned());
+    };
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    if let Ok(mut guard) = active_child_bg.lock() {
+        *guard = Some(child);
+    }
+
+    if let Some(mut out_pipe) = stdout {
+        let reader_tx = loop_tx.clone();
+        let _ = thread::Builder::new()
+            .name("ide-debug-reader".to_owned())
+            .spawn(move || {
+                let mut decoder = DapDecoder::new();
+                let mut buf = [0u8; 8192];
+                loop {
+                    match out_pipe.read(&mut buf) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            decoder.push(&buf[..n]);
+                            while let Ok(Some(val)) = decoder.next_message() {
+                                if reader_tx.send(InternalMsg::Dap(val)).is_err() {
+                                    return;
+                                }
+                            }
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(_) => break,
+                    }
+                }
+                let _ = reader_tx.send(InternalMsg::ReaderClosed);
+            });
+    }
+
+    if let Some(err_pipe) = stderr {
+        let tx_err = event_tx.clone();
+        let rep_err = Arc::clone(repaint);
+        let _ = thread::Builder::new()
+            .name("ide-debug-stderr".to_owned())
+            .spawn(move || {
+                let reader = BufReader::new(err_pipe);
+                for line in reader.lines().map_while(Result::ok) {
+                    let _ = tx_err.send(DebugEvent::Output {
+                        category: OutputCategory::Stderr,
+                        text: format!("{line}\n"),
+                    });
+                    rep_err();
+                }
+            });
+    }
+
+    let mut active = ActiveAdapter {
+        engine,
+        python_path: spec.python_path,
+        program: normalize_path(&spec.program),
+        args: spec.args,
+        cwd: normalize_path(&spec.cwd),
+        just_my_code: spec.just_my_code,
+        child: Arc::clone(active_child_bg),
+        stdin,
+        seq: 1,
+        pending: HashMap::new(),
+        breakpoints: spec
+            .breakpoints
+            .into_iter()
+            .map(|(p, l)| (normalize_path(&p), l))
+            .collect(),
+        current_thread_id: 1,
+        current_frame_id: None,
+        configured: false,
+    };
+
+    let _ = event_tx.send(DebugEvent::Started { engine });
+    repaint();
+    active.send_req(
+        "initialize",
+        json!({
+            "adapterID": "pyrust",
+            "linesStartAt1": true,
+            "columnsStartAt1": true,
+            "pathFormat": "path",
+            "supportsVariableType": true,
+        }),
+        PendingRequest::Initialize,
+    )?;
+    Ok(active)
 }
 
 /// Non-blocking controller owning the background DAP session coordinator thread.
@@ -137,108 +249,56 @@ impl DebugSession {
                                     old.terminate();
                                 }
                                 emit(DebugEvent::StateChanged(DebugState::Starting));
-                                let engine = select_engine(&python_path);
-                                let mut child = match spawn_adapter(&python_path, engine, &cwd) {
-                                    Ok(c) => c,
-                                    Err(err) => {
-                                        emit(DebugEvent::Error(err));
-                                        emit(DebugEvent::StateChanged(DebugState::Terminated));
-                                        continue;
-                                    }
-                                };
-                                let Some(stdin) = child.stdin.take() else {
-                                    let _ = child.kill();
-                                    emit(DebugEvent::Error("Adapter stdin unavailable.".to_owned()));
-                                    emit(DebugEvent::StateChanged(DebugState::Terminated));
-                                    continue;
-                                };
-                                let stdout = child.stdout.take();
-                                let stderr = child.stderr.take();
-                                if let Ok(mut guard) = active_child_bg.lock() {
-                                    *guard = Some(child);
-                                }
-
-                                if let Some(mut out_pipe) = stdout {
-                                    let reader_tx = loop_tx.clone();
-                                    let _ = thread::Builder::new()
-                                        .name("ide-debug-reader".to_owned())
-                                        .spawn(move || {
-                                            let mut decoder = DapDecoder::new();
-                                            let mut buf = [0u8; 8192];
-                                            loop {
-                                                match out_pipe.read(&mut buf) {
-                                                    Ok(0) => break,
-                                                    Ok(n) => {
-                                                        decoder.push(&buf[..n]);
-                                                        while let Ok(Some(val)) =
-                                                            decoder.next_message()
-                                                        {
-                                                            if reader_tx
-                                                                .send(InternalMsg::Dap(val))
-                                                                .is_err()
-                                                            {
-                                                                return;
-                                                            }
-                                                        }
-                                                    }
-                                                    Err(e)
-                                                        if e.kind() == std::io::ErrorKind::Interrupted =>
-                                                    {
-                                                        continue
-                                                    }
-                                                    Err(_) => break,
-                                                }
-                                            }
-                                            let _ = reader_tx.send(InternalMsg::ReaderClosed);
-                                        });
-                                }
-
-                                if let Some(err_pipe) = stderr {
-                                    let tx_err = event_tx.clone();
-                                    let rep_err = Arc::clone(&repaint);
-                                    let _ = thread::Builder::new()
-                                        .name("ide-debug-stderr".to_owned())
-                                        .spawn(move || {
-                                            let reader = BufReader::new(err_pipe);
-                                            for line in reader.lines().map_while(Result::ok) {
-                                                let _ = tx_err.send(DebugEvent::Output {
-                                                    category: OutputCategory::Stderr,
-                                                    text: format!("{line}\n"),
-                                                });
-                                                rep_err();
-                                            }
-                                        });
-                                }
-
-                                let mut active = ActiveAdapter {
-                                    engine,
-                                    python_path,
+                                let spec = LaunchSpec {
+                                    python_path: python_path.clone(),
                                     program,
                                     args,
                                     cwd,
-                                    just_my_code,
-                                    child: Arc::clone(&active_child_bg),
-                                    stdin,
-                                    seq: 1,
-                                    pending: HashMap::new(),
                                     breakpoints,
-                                    current_thread_id: 1,
-                                    current_frame_id: None,
-                                    configured: false,
+                                    just_my_code,
                                 };
-                                emit(DebugEvent::Started { engine });
-                                active.send_req(
-                                    "initialize",
-                                    json!({
-                                        "adapterID": "pyrust",
-                                        "linesStartAt1": true,
-                                        "columnsStartAt1": true,
-                                        "pathFormat": "path",
-                                        "supportsVariableType": true,
-                                    }),
-                                    PendingRequest::Initialize,
-                                );
-                                adapter = Some(active);
+                                let engine = select_engine(&python_path);
+                                match spawn_session_adapter(
+                                    engine,
+                                    spec.clone(),
+                                    &active_child_bg,
+                                    &loop_tx,
+                                    &event_tx,
+                                    &repaint,
+                                ) {
+                                    Ok(active) => {
+                                        adapter = Some(active);
+                                    }
+                                    Err(err) => {
+                                        if engine == DebugEngine::Debugpy {
+                                            emit(DebugEvent::Output {
+                                                category: OutputCategory::Console,
+                                                text: format!(
+                                                    "debugpy failed to start ({err}); falling back to Built-in (bdb).\n"
+                                                ),
+                                            });
+                                            match spawn_session_adapter(
+                                                DebugEngine::BuiltinBdb,
+                                                spec,
+                                                &active_child_bg,
+                                                &loop_tx,
+                                                &event_tx,
+                                                &repaint,
+                                            ) {
+                                                Ok(active) => adapter = Some(active),
+                                                Err(fallback_err) => {
+                                                    emit(DebugEvent::Error(fallback_err));
+                                                    emit(DebugEvent::StateChanged(
+                                                        DebugState::Terminated,
+                                                    ));
+                                                }
+                                            }
+                                        } else {
+                                            emit(DebugEvent::Error(err));
+                                            emit(DebugEvent::StateChanged(DebugState::Terminated));
+                                        }
+                                    }
+                                }
                             }
                             DebugCommand::UpdateBreakpoints { path, lines } => {
                                 if let Some(active) = adapter.as_mut() {
@@ -249,57 +309,73 @@ impl DebugSession {
                                         active.breakpoints.insert(norm.clone(), lines.clone());
                                     }
                                     if active.configured {
-                                        active.send_breakpoints(&norm, &lines);
+                                        if let Err(err) = active.send_breakpoints(&norm, &lines) {
+                                            emit(DebugEvent::Error(err));
+                                        }
                                     }
                                 }
                             }
                             DebugCommand::Continue => {
                                 if let Some(active) = adapter.as_mut() {
-                                    active.send_req(
+                                    if let Err(err) = active.send_req(
                                         "continue",
                                         json!({ "threadId": active.current_thread_id }),
                                         PendingRequest::Other,
-                                    );
-                                    emit(DebugEvent::StateChanged(DebugState::Running));
+                                    ) {
+                                        emit(DebugEvent::Error(err));
+                                    } else {
+                                        emit(DebugEvent::StateChanged(DebugState::Running));
+                                    }
                                 }
                             }
                             DebugCommand::StepOver => {
                                 if let Some(active) = adapter.as_mut() {
-                                    active.send_req(
+                                    if let Err(err) = active.send_req(
                                         "next",
                                         json!({ "threadId": active.current_thread_id }),
                                         PendingRequest::Other,
-                                    );
-                                    emit(DebugEvent::StateChanged(DebugState::Running));
+                                    ) {
+                                        emit(DebugEvent::Error(err));
+                                    } else {
+                                        emit(DebugEvent::StateChanged(DebugState::Running));
+                                    }
                                 }
                             }
                             DebugCommand::StepInto => {
                                 if let Some(active) = adapter.as_mut() {
-                                    active.send_req(
+                                    if let Err(err) = active.send_req(
                                         "stepIn",
                                         json!({ "threadId": active.current_thread_id }),
                                         PendingRequest::Other,
-                                    );
-                                    emit(DebugEvent::StateChanged(DebugState::Running));
+                                    ) {
+                                        emit(DebugEvent::Error(err));
+                                    } else {
+                                        emit(DebugEvent::StateChanged(DebugState::Running));
+                                    }
                                 }
                             }
                             DebugCommand::StepOut => {
                                 if let Some(active) = adapter.as_mut() {
-                                    active.send_req(
+                                    if let Err(err) = active.send_req(
                                         "stepOut",
                                         json!({ "threadId": active.current_thread_id }),
                                         PendingRequest::Other,
-                                    );
-                                    emit(DebugEvent::StateChanged(DebugState::Running));
+                                    ) {
+                                        emit(DebugEvent::Error(err));
+                                    } else {
+                                        emit(DebugEvent::StateChanged(DebugState::Running));
+                                    }
                                 }
                             }
                             DebugCommand::Pause => {
                                 if let Some(active) = adapter.as_mut() {
-                                    active.send_req(
+                                    if let Err(err) = active.send_req(
                                         "pause",
                                         json!({ "threadId": active.current_thread_id }),
                                         PendingRequest::Other,
-                                    );
+                                    ) {
+                                        emit(DebugEvent::Error(err));
+                                    }
                                 }
                             }
                             DebugCommand::Stop => {
@@ -311,24 +387,28 @@ impl DebugSession {
                             DebugCommand::SelectFrame { frame_id } => {
                                 if let Some(active) = adapter.as_mut() {
                                     active.current_frame_id = Some(frame_id);
-                                    active.send_req(
+                                    if let Err(err) = active.send_req(
                                         "scopes",
                                         json!({ "frameId": frame_id }),
                                         PendingRequest::Scopes { frame_id },
-                                    );
+                                    ) {
+                                        emit(DebugEvent::Error(err));
+                                    }
                                 }
                             }
                             DebugCommand::ExpandVariable {
                                 variables_reference,
                             } => {
                                 if let Some(active) = adapter.as_mut() {
-                                    active.send_req(
+                                    if let Err(err) = active.send_req(
                                         "variables",
                                         json!({ "variablesReference": variables_reference }),
                                         PendingRequest::Variables {
                                             variables_reference,
                                         },
-                                    );
+                                    ) {
+                                        emit(DebugEvent::Error(err));
+                                    }
                                 }
                             }
                             DebugCommand::Evaluate {
@@ -344,11 +424,13 @@ impl DebugSession {
                                     if let Some(id) = fid {
                                         args["frameId"] = json!(id);
                                     }
-                                    active.send_req(
+                                    if let Err(err) = active.send_req(
                                         "evaluate",
                                         args,
                                         PendingRequest::Evaluate { expression },
-                                    );
+                                    ) {
+                                        emit(DebugEvent::Error(err));
+                                    }
                                 }
                             }
                             DebugCommand::Shutdown => {
@@ -381,14 +463,17 @@ impl DebugSession {
                                                 "python": [active.python_path.to_string_lossy()],
                                                 "console": "internalConsole",
                                                 "redirectOutput": true,
+                                                "subProcess": false,
                                                 "justMyCode": active.just_my_code,
                                             });
                                             // Do NOT block waiting for `launch` response before handling `initialized`.
-                                            active.send_req(
+                                            if let Err(err) = active.send_req(
                                                 "launch",
                                                 launch_args,
                                                 PendingRequest::Launch,
-                                            );
+                                            ) {
+                                                emit(DebugEvent::Error(err));
+                                            }
                                         } else {
                                             let msg = val
                                                 .get("message")
@@ -406,12 +491,55 @@ impl DebugSession {
                                                 .and_then(Value::as_str)
                                                 .unwrap_or("Launch failed")
                                                 .to_owned();
-                                            emit(DebugEvent::Error(msg));
+                                            if active.engine == DebugEngine::Debugpy && !active.configured {
+                                                let spec = LaunchSpec {
+                                                    python_path: active.python_path.clone(),
+                                                    program: active.program.clone(),
+                                                    args: active.args.clone(),
+                                                    cwd: active.cwd.clone(),
+                                                    breakpoints: active.breakpoints.clone(),
+                                                    just_my_code: active.just_my_code,
+                                                };
+                                                if let Some(mut old) = adapter.take() {
+                                                    old.terminate();
+                                                }
+                                                emit(DebugEvent::Output {
+                                                    category: OutputCategory::Console,
+                                                    text: format!(
+                                                        "debugpy launch failed ({msg}); falling back to Built-in (bdb).\n"
+                                                    ),
+                                                });
+                                                match spawn_session_adapter(
+                                                    DebugEngine::BuiltinBdb,
+                                                    spec,
+                                                    &active_child_bg,
+                                                    &loop_tx,
+                                                    &event_tx,
+                                                    &repaint,
+                                                ) {
+                                                    Ok(fb) => adapter = Some(fb),
+                                                    Err(fb_err) => {
+                                                        emit(DebugEvent::Error(fb_err));
+                                                        emit(DebugEvent::StateChanged(
+                                                            DebugState::Terminated,
+                                                        ));
+                                                    }
+                                                }
+                                            } else {
+                                                emit(DebugEvent::Error(msg));
+                                            }
                                         }
                                     }
                                     Some(PendingRequest::ConfigurationDone) => {
                                         if success {
                                             emit(DebugEvent::StateChanged(DebugState::Running));
+                                        } else {
+                                            let msg = val
+                                                .get("message")
+                                                .and_then(Value::as_str)
+                                                .unwrap_or("configurationDone failed")
+                                                .to_owned();
+                                            emit(DebugEvent::Error(msg));
                                         }
                                     }
                                     Some(PendingRequest::StackTrace { thread_id, reason }) => {
@@ -428,7 +556,7 @@ impl DebugSession {
                                         emit(DebugEvent::StackFrames(frames));
                                         if let Some(frame) = top {
                                             active.current_frame_id = Some(frame.id);
-                                            active.send_req(
+                                            let _ = active.send_req(
                                                 "scopes",
                                                 json!({ "frameId": frame.id }),
                                                 PendingRequest::Scopes { frame_id: frame.id },
@@ -444,7 +572,7 @@ impl DebugSession {
                                             .collect();
                                         emit(DebugEvent::ScopesLoaded { frame_id, scopes });
                                         for vref in to_fetch {
-                                            active.send_req(
+                                            let _ = active.send_req(
                                                 "variables",
                                                 json!({ "variablesReference": vref }),
                                                 PendingRequest::Variables {
@@ -479,7 +607,19 @@ impl DebugSession {
                                         };
                                         emit(DebugEvent::EvalResult { expression, result });
                                     }
-                                    _ => {}
+                                    _ => {
+                                        if !success {
+                                            let cmd_name = val
+                                                .get("command")
+                                                .and_then(Value::as_str)
+                                                .unwrap_or("DAP request");
+                                            let msg = val
+                                                .get("message")
+                                                .and_then(Value::as_str)
+                                                .unwrap_or("Request failed");
+                                            emit(DebugEvent::Error(format!("{cmd_name}: {msg}")));
+                                        }
+                                    }
                                 }
                             } else if msg_type == "event" {
                                 let event_name =
@@ -494,13 +634,17 @@ impl DebugSession {
                                             .map(|(p, l)| (p.clone(), l.clone()))
                                             .collect();
                                         for (path, lines) in bp_entries {
-                                            active.send_breakpoints(&path, &lines);
+                                            if let Err(err) = active.send_breakpoints(&path, &lines) {
+                                                emit(DebugEvent::Error(err));
+                                            }
                                         }
-                                        active.send_req(
+                                        if let Err(err) = active.send_req(
                                             "configurationDone",
                                             json!({}),
                                             PendingRequest::ConfigurationDone,
-                                        );
+                                        ) {
+                                            emit(DebugEvent::Error(err));
+                                        }
                                     }
                                     "stopped" => {
                                         let reason = body
@@ -513,7 +657,7 @@ impl DebugSession {
                                             .and_then(Value::as_i64)
                                             .unwrap_or(1);
                                         active.current_thread_id = thread_id;
-                                        active.send_req(
+                                        if let Err(err) = active.send_req(
                                             "stackTrace",
                                             json!({
                                                 "threadId": thread_id,
@@ -521,7 +665,9 @@ impl DebugSession {
                                                 "levels": 30,
                                             }),
                                             PendingRequest::StackTrace { thread_id, reason },
-                                        );
+                                        ) {
+                                            emit(DebugEvent::Error(err));
+                                        }
                                     }
                                     "output" => {
                                         let cat_str = body
@@ -556,8 +702,43 @@ impl DebugSession {
                         }
                         InternalMsg::ReaderClosed => {
                             if let Some(mut finished) = adapter.take() {
-                                finished.terminate();
-                                emit(DebugEvent::StateChanged(DebugState::Terminated));
+                                if finished.engine == DebugEngine::Debugpy && !finished.configured {
+                                    let spec = LaunchSpec {
+                                        python_path: finished.python_path.clone(),
+                                        program: finished.program.clone(),
+                                        args: finished.args.clone(),
+                                        cwd: finished.cwd.clone(),
+                                        breakpoints: finished.breakpoints.clone(),
+                                        just_my_code: finished.just_my_code,
+                                    };
+                                    finished.terminate();
+                                    emit(DebugEvent::Output {
+                                        category: OutputCategory::Console,
+                                        text: "debugpy closed before initializing; falling back to Built-in (bdb).\n".to_owned(),
+                                    });
+                                    match spawn_session_adapter(
+                                        DebugEngine::BuiltinBdb,
+                                        spec,
+                                        &active_child_bg,
+                                        &loop_tx,
+                                        &event_tx,
+                                        &repaint,
+                                    ) {
+                                        Ok(fb) => adapter = Some(fb),
+                                        Err(fb_err) => {
+                                            emit(DebugEvent::Error(fb_err));
+                                            emit(DebugEvent::StateChanged(DebugState::Terminated));
+                                        }
+                                    }
+                                } else {
+                                    if !finished.configured {
+                                        emit(DebugEvent::Error(
+                                            "Debug adapter exited before initializing.".to_owned(),
+                                        ));
+                                    }
+                                    finished.terminate();
+                                    emit(DebugEvent::StateChanged(DebugState::Terminated));
+                                }
                             }
                         }
                     }
@@ -676,6 +857,21 @@ fn parse_variables(body: Option<&Value>) -> Vec<VariableItem> {
                 .unwrap_or(0),
         })
         .collect()
+}
+
+/// Returns a platform-consistent lookup key for matching breakpoint file paths
+/// across Windows drive-letter casing, slash directions, and `\\?\` verbatim prefixes.
+pub fn breakpoint_path_key(path: &Path) -> String {
+    let norm = normalize_path(path);
+    let s = norm.to_string_lossy().replace('\\', "/");
+    #[cfg(windows)]
+    {
+        s.to_ascii_lowercase()
+    }
+    #[cfg(not(windows))]
+    {
+        s
+    }
 }
 
 fn normalize_path(path: &Path) -> PathBuf {

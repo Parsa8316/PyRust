@@ -1639,11 +1639,26 @@ fn render_lines_block(
             num_color,
         );
 
-        // Debugger breakpoint dot & paused execution arrow (only for lines in `row_range`).
+        // Debugger breakpoint dot, hover preview dot & paused execution arrow (only for lines in `row_range`).
         let line_no_1 = line_idx + 1;
         let bp_center = Pos2::new(rect.left() + 12.0_f32, line_center_y);
-        if breakpoints.is_some_and(|set| set.contains(&line_no_1)) {
+        let has_bp = breakpoints.is_some_and(|set| set.contains(&line_no_1));
+        if has_bp {
             painter.circle_filled(bp_center, 4.5_f32, BREAKPOINT_COLOR);
+        } else if extend_to_viewport
+            && !input_blocked
+            && hover_pos.is_some_and(|hp| {
+                hp.x >= rect.left()
+                    && hp.x < rect.left() + gutter_width
+                    && hp.y >= y
+                    && hp.y < y + row_height
+            })
+        {
+            painter.circle_filled(
+                bp_center,
+                4.0_f32,
+                Color32::from_rgba_unmultiplied(229, 83, 75, 95),
+            );
         }
         if paused_line == Some(line_no_1) {
             let tip = Pos2::new(bp_center.x + 4.5_f32, bp_center.y);

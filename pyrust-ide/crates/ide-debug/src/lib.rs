@@ -7,7 +7,7 @@ pub use protocol::{
     encode_dap_message, DapDecoder, DebugCommand, DebugEngine, DebugEvent, DebugState,
     OutputCategory, ScopeItem, StackFrameItem, VariableItem,
 };
-pub use session::{DebugSession, RepaintFn};
+pub use session::{breakpoint_path_key, DebugSession, RepaintFn};
 
 #[cfg(test)]
 mod tests {
@@ -16,7 +16,7 @@ mod tests {
     use serde_json::json;
     use std::collections::HashMap;
     use std::fs;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
     use std::sync::Arc;
     use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -49,6 +49,46 @@ mod tests {
             }
         }
         None
+    }
+
+    #[test]
+    fn windows_path_key_normalizes_drive_case_and_slashes() {
+        let a = breakpoint_path_key(Path::new(r"C:\Foo\Bar.py"));
+        let b = breakpoint_path_key(Path::new("c:/foo/bar.py"));
+        #[cfg(windows)]
+        assert_eq!(a, b);
+        #[cfg(not(windows))]
+        assert_ne!(a, b);
+        assert!(!breakpoint_path_key(Path::new(r"\\?\C:\Foo\Bar.py")).starts_with(r"\\?\"));
+    }
+
+    #[test]
+    fn missing_python_emits_error_and_terminates_cleanly() {
+        let repaint: RepaintFn = Arc::new(|| {});
+        let session = DebugSession::spawn(repaint);
+        session.send(DebugCommand::Start {
+            python_path: PathBuf::from("pyrust_nonexistent_python_binary_xyz"),
+            program: PathBuf::from("missing.py"),
+            args: Vec::new(),
+            cwd: std::env::temp_dir(),
+            breakpoints: HashMap::new(),
+            just_my_code: true,
+        });
+
+        let mut saw_error = false;
+        let mut saw_terminated = false;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline && (!saw_error || !saw_terminated) {
+            match session.try_recv() {
+                Ok(DebugEvent::Error(_)) => saw_error = true,
+                Ok(DebugEvent::StateChanged(DebugState::Terminated)) => saw_terminated = true,
+                Ok(_) => {}
+                Err(_) => std::thread::sleep(Duration::from_millis(20)),
+            }
+        }
+        assert!(saw_error, "expected DebugEvent::Error for invalid Python executable");
+        assert!(saw_terminated, "expected DebugState::Terminated after startup error");
+        session.shutdown();
     }
 
     #[test]

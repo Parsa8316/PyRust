@@ -31,7 +31,9 @@ use ide_core::{
     Diagnostic, GitChangeKind, GitCommand, GitEvent, GitSnapshot, GutterDiffMark, InterpreterEnv,
     QuickOpenMode,
 };
-use ide_debug::{DebugCommand, DebugEvent, DebugSession, DebugState, OutputCategory};
+use ide_debug::{
+    breakpoint_path_key, DebugCommand, DebugEvent, DebugSession, DebugState, OutputCategory,
+};
 use ide_editor::{CellKind, CellOutput, OpenDocument};
 use ide_git::{open_url_in_browser, GitWorker};
 use ide_index::{
@@ -113,6 +115,8 @@ pub struct PyRustApp {
     debug_session: DebugSession,
     debug_state: DebugPanelState,
     breakpoints: HashMap<PathBuf, BTreeSet<usize>>,
+    unsaved_breakpoints: HashMap<u64, BTreeSet<usize>>,
+    debug_temp_map: HashMap<String, u64>,
     script_runner: ScriptRunner,
     kernels: HashMap<u64, NotebookKernel>,
 
@@ -212,6 +216,8 @@ impl PyRustApp {
             debug_session,
             debug_state: DebugPanelState::default(),
             breakpoints: HashMap::new(),
+            unsaved_breakpoints: HashMap::new(),
+            debug_temp_map: HashMap::new(),
             script_runner: ScriptRunner::new(),
             kernels: HashMap::new(),
             status_text: "Scanning Python interpreters...".to_owned(),
@@ -1096,6 +1102,24 @@ impl PyRustApp {
 
         match result {
             Ok(saved_path) => {
+                let norm_saved = normalize_path(&saved_path);
+                if let Some(migrated) = self.unsaved_breakpoints.remove(&doc_id) {
+                    let target_key = breakpoint_path_key(&norm_saved);
+                    let existing_key = self
+                        .breakpoints
+                        .keys()
+                        .find(|k| breakpoint_path_key(k) == target_key)
+                        .cloned()
+                        .unwrap_or_else(|| norm_saved.clone());
+                    let entry = self.breakpoints.entry(existing_key.clone()).or_default();
+                    entry.extend(migrated);
+                    let lines: Vec<usize> = entry.iter().copied().collect();
+                    self.debug_session.send(DebugCommand::UpdateBreakpoints {
+                        path: existing_key,
+                        lines,
+                    });
+                }
+                self.debug_temp_map.retain(|_, &mut id| id != doc_id);
                 let msg = format!("Saved {}", saved_path.display());
                 self.status_text = msg.clone();
                 self.push_terminal(TerminalLineKind::System, msg);
@@ -2402,6 +2426,8 @@ impl eframe::App for PyRustApp {
                     active_venv,
                     debug_state: &mut self.debug_state,
                     breakpoints: &self.breakpoints,
+                    unsaved_breakpoints: &self.unsaved_breakpoints,
+                    debug_temp_map: &self.debug_temp_map,
                     repaint: Arc::clone(&self.repaint),
                     diagnostics_by_doc: &self.diagnostics_by_doc,
                     gutter_marks_by_doc: &self.gutter_marks_by_doc,
@@ -2449,6 +2475,8 @@ impl eframe::App for PyRustApp {
         for closed_id in closed_ids {
             self.diagnostics_by_doc.remove(&closed_id);
             self.gutter_marks_by_doc.remove(&closed_id);
+            self.unsaved_breakpoints.remove(&closed_id);
+            self.debug_temp_map.retain(|_, &mut id| id != closed_id);
             self.dismiss_autocomplete(Some(closed_id));
             let _ = self
                 .cmd_tx
@@ -2646,8 +2674,8 @@ impl eframe::App for PyRustApp {
                 }
             }
         }
-        if let Some((bp_path, bp_line)) = actions.toggle_breakpoint {
-            self.toggle_breakpoint(&bp_path, bp_line);
+        if let Some((doc_id, bp_path_opt, bp_line)) = actions.toggle_breakpoint {
+            self.toggle_breakpoint_for_doc(doc_id, bp_path_opt.as_deref(), bp_line);
         }
         if let Some(dbg_action) = actions.debug_action {
             self.handle_debug_action(dbg_action);
@@ -3437,21 +3465,59 @@ impl PyRustApp {
         }
     }
 
-    fn toggle_breakpoint(&mut self, path: &Path, line: usize) {
+    fn toggle_breakpoint_for_doc(&mut self, doc_id: u64, path: Option<&Path>, line: usize) {
         if line == 0 {
             return;
         }
-        let norm = normalize_path(path);
-        let set = self.breakpoints.entry(norm.clone()).or_default();
+        if let Some(p) = path {
+            self.toggle_breakpoint(p, line);
+            return;
+        }
+        let set = self.unsaved_breakpoints.entry(doc_id).or_default();
         if !set.remove(&line) {
             set.insert(line);
         }
         let lines: Vec<usize> = set.iter().copied().collect();
         if lines.is_empty() {
-            self.breakpoints.remove(&norm);
+            self.unsaved_breakpoints.remove(&doc_id);
+        }
+        // Mirror live breakpoint updates if this scratch tab has an active temp debug file.
+        if let Some(temp_path) = self
+            .debug_temp_map
+            .iter()
+            .find(|(_, &id)| id == doc_id)
+            .map(|(k, _)| PathBuf::from(k))
+        {
+            self.debug_session.send(DebugCommand::UpdateBreakpoints {
+                path: temp_path,
+                lines,
+            });
+        }
+        self.status_text = format!("Toggled breakpoint on line {line}");
+    }
+
+    fn toggle_breakpoint(&mut self, path: &Path, line: usize) {
+        if line == 0 {
+            return;
+        }
+        let norm = normalize_path(path);
+        let target_key = breakpoint_path_key(&norm);
+        let map_key = self
+            .breakpoints
+            .keys()
+            .find(|k| breakpoint_path_key(k) == target_key)
+            .cloned()
+            .unwrap_or_else(|| norm.clone());
+        let set = self.breakpoints.entry(map_key.clone()).or_default();
+        if !set.remove(&line) {
+            set.insert(line);
+        }
+        let lines: Vec<usize> = set.iter().copied().collect();
+        if lines.is_empty() {
+            self.breakpoints.remove(&map_key);
         }
         self.debug_session.send(DebugCommand::UpdateBreakpoints {
-            path: norm,
+            path: map_key,
             lines,
         });
     }
@@ -3459,22 +3525,33 @@ impl PyRustApp {
     fn toggle_breakpoint_at_cursor(&mut self) {
         let target = self
             .active_doc_id
-            .and_then(|id| self.documents.get(&id))
-            .and_then(|doc| match doc {
-                OpenDocument::Text(t) => t
-                    .path
-                    .as_ref()
-                    .map(|p| (p.clone(), t.cursor_line_col().0 + 1)),
+            .and_then(|id| self.documents.get(&id).map(|doc| (id, doc)))
+            .and_then(|(id, doc)| match doc {
+                OpenDocument::Text(t) => Some((id, t.path.clone(), t.cursor_line_col().0 + 1)),
                 OpenDocument::Notebook(_) => None,
             });
-        if let Some((path, line)) = target {
-            self.toggle_breakpoint(&path, line);
+        if let Some((doc_id, path, line)) = target {
+            self.toggle_breakpoint_for_doc(doc_id, path.as_deref(), line);
         } else {
-            self.status_text = "Save the file first to set a breakpoint.".to_owned();
+            self.status_text = "Breakpoints are supported in Python text editors.".to_owned();
         }
     }
 
     fn jump_to_debug_line(&mut self, path: PathBuf, line_1_based: usize) {
+        let key = breakpoint_path_key(&path);
+        if let Some(&scratch_id) = self.debug_temp_map.get(&key) {
+            if self.documents.contains_key(&scratch_id) {
+                if let Some(tab_loc) = self.dock_state.find_tab(&IdeTab::Editor(scratch_id)) {
+                    self.dock_state.set_active_tab(tab_loc);
+                }
+                self.active_doc_id = Some(scratch_id);
+                if let Some(OpenDocument::Text(text_doc)) = self.documents.get_mut(&scratch_id) {
+                    text_doc.set_cursor_line_col(line_1_based.saturating_sub(1), 0, false);
+                    self.pending_focus_scroll = Some(scratch_id);
+                }
+                return;
+            }
+        }
         if let Some(doc_id) = self.open_file(path) {
             if let Some(OpenDocument::Text(text_doc)) = self.documents.get_mut(&doc_id) {
                 text_doc.set_cursor_line_col(line_1_based.saturating_sub(1), 0, false);
@@ -3483,9 +3560,22 @@ impl PyRustApp {
         }
     }
 
+    fn report_debug_error(&mut self, msg: String) {
+        self.debug_state.last_error = Some(msg.clone());
+        self.debug_state
+            .push_output(OutputCategory::Stderr, format!("{msg}\n"));
+        self.status_text = msg;
+    }
+
     fn debug_active(&mut self) {
+        // Always focus the Debug tab immediately so clicking `DBG` / `Shift+F9` gives clear feedback.
+        if let Some(loc) = self.dock_state.find_tab(&IdeTab::Debug) {
+            self.dock_state.set_active_tab(loc);
+        }
+        self.debug_state.last_error = None;
+
         let Some(python_path) = self.current_interpreter().map(|i| i.path.clone()) else {
-            self.status_text = "No Python interpreter selected!".to_owned();
+            self.report_debug_error("No Python interpreter selected! Select one from the top toolbar.".to_owned());
             return;
         };
 
@@ -3495,11 +3585,19 @@ impl PyRustApp {
             .cloned()
             .unwrap_or(RunConfig::CurrentFile);
 
+        let mut extra_bps: Option<(PathBuf, Vec<usize>)> = None;
         let (program, args, cwd) = match active_cfg {
             RunConfig::DjangoServer {
                 manage_py,
                 host_port,
             } => {
+                if !manage_py.is_file() {
+                    self.report_debug_error(format!(
+                        "Cannot debug Django server: '{}' not found.",
+                        manage_py.display()
+                    ));
+                    return;
+                }
                 let cwd = manage_py
                     .parent()
                     .map(PathBuf::from)
@@ -3512,9 +3610,23 @@ impl PyRustApp {
             }
             RunConfig::FastApiServer { cwd, .. } => {
                 let prog = cwd.join("main.py");
+                if !prog.is_file() {
+                    self.report_debug_error(format!(
+                        "Cannot debug FastAPI: '{}' not found.",
+                        prog.display()
+                    ));
+                    return;
+                }
                 (prog, Vec::new(), cwd)
             }
             RunConfig::FlaskServer { app_file } => {
+                if !app_file.is_file() {
+                    self.report_debug_error(format!(
+                        "Cannot debug Flask: '{}' not found.",
+                        app_file.display()
+                    ));
+                    return;
+                }
                 let cwd = app_file
                     .parent()
                     .map(PathBuf::from)
@@ -3523,34 +3635,98 @@ impl PyRustApp {
             }
             RunConfig::CurrentFile => {
                 let Some(doc_id) = self.active_doc_id else {
-                    self.status_text = "Open a Python file to debug.".to_owned();
+                    self.report_debug_error("Open a Python file to debug.".to_owned());
                     return;
                 };
-                let path_opt = self
-                    .documents
-                    .get(&doc_id)
-                    .and_then(|d| d.path().map(normalize_path));
-                let Some(prog) = path_opt else {
-                    self.status_text = "Save the file before starting the debugger.".to_owned();
-                    return;
+                let (is_notebook, is_python, is_dirty, existing_path, content) = {
+                    let Some(doc) = self.documents.get(&doc_id) else {
+                        self.report_debug_error("No active editor document to debug.".to_owned());
+                        return;
+                    };
+                    match doc {
+                        OpenDocument::Notebook(_) => (true, false, false, None, String::new()),
+                        OpenDocument::Text(t) => (
+                            false,
+                            t.is_python(),
+                            t.is_dirty(),
+                            t.path.as_ref().map(|p| normalize_path(p)),
+                            t.to_string_content(),
+                        ),
+                    }
                 };
-                let cwd = prog
-                    .parent()
-                    .map(PathBuf::from)
-                    .unwrap_or_else(|| self.workspace_root.clone());
-                (prog, Vec::new(), cwd)
+                if is_notebook {
+                    self.report_debug_error(
+                        "Cannot debug a Jupyter notebook (.ipynb) directly; open a .py file.".to_owned(),
+                    );
+                    return;
+                }
+                if !is_python {
+                    self.report_debug_error("Active tab is not a Python file.".to_owned());
+                    return;
+                }
+
+                if let Some(prog) = existing_path {
+                    if is_dirty {
+                        if let Some(OpenDocument::Text(t)) = self.documents.get_mut(&doc_id) {
+                            if let Err(err) = t.save() {
+                                self.report_debug_error(format!(
+                                    "Failed to auto-save '{}' before debugging: {err}",
+                                    prog.display()
+                                ));
+                                return;
+                            }
+                        }
+                    }
+                    let cwd = prog
+                        .parent()
+                        .map(PathBuf::from)
+                        .unwrap_or_else(|| self.workspace_root.clone());
+                    (prog, Vec::new(), cwd)
+                } else {
+                    // Unsaved scratch buffer (e.g. `scratch.py`): write to a temp file so
+                    // debugging works out-of-the-box and maps breakpoints/paused lines back.
+                    let temp_path = normalize_path(
+                        &std::env::temp_dir().join(format!("pyrust_scratch_{doc_id}.py")),
+                    );
+                    if let Err(err) = std::fs::write(&temp_path, content.as_bytes()) {
+                        self.report_debug_error(format!(
+                            "Failed to write scratch file for debugging: {err}"
+                        ));
+                        return;
+                    }
+                    let temp_key = breakpoint_path_key(&temp_path);
+                    self.debug_temp_map.insert(temp_key, doc_id);
+                    if let Some(set) = self.unsaved_breakpoints.get(&doc_id) {
+                        extra_bps = Some((temp_path.clone(), set.iter().copied().collect()));
+                    }
+                    (temp_path, Vec::new(), self.workspace_root.clone())
+                }
             }
         };
 
-        if let Some(loc) = self.dock_state.find_tab(&IdeTab::Debug) {
-            self.dock_state.set_active_tab(loc);
-        }
+        // Ensure any stale/finished debug session is cleared before launching a new one.
+        self.debug_session.send(DebugCommand::Stop);
         self.debug_state.reset_for_new_session();
-        let bps: HashMap<PathBuf, Vec<usize>> = self
+        self.debug_state.push_output(
+            OutputCategory::Console,
+            format!("Starting debugger for {}\n", program.display()),
+        );
+        self.status_text = format!(
+            "Starting debugger: {}",
+            program
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| program.display().to_string())
+        );
+
+        let mut bps: HashMap<PathBuf, Vec<usize>> = self
             .breakpoints
             .iter()
             .map(|(p, set)| (p.clone(), set.iter().copied().collect()))
             .collect();
+        if let Some((tmp_path, lines)) = extra_bps {
+            bps.insert(tmp_path, lines);
+        }
         self.debug_session.send(DebugCommand::Start {
             python_path,
             program,
