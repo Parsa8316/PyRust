@@ -9,16 +9,53 @@ pub enum HighlightKind {
     Comment,
     Keyword,
     String,
+    Escape,
     Number,
     Function,
     Type,
     Constant,
     Variable,
+    Parameter,
     Builtin,
     Operator,
     Property,
     Decorator,
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CaptureKind {
+    Style(HighlightKind),
+    Interpolation,
+}
+
+const EXTRA_HIGHLIGHTS_QUERY: &str = r#"
+(decorator "@" @decorator)
+(decorator (identifier) @decorator)
+(decorator (attribute attribute: (identifier) @decorator))
+(decorator (call function: (identifier) @decorator))
+(decorator (call function: (attribute attribute: (identifier) @decorator)))
+
+(class_definition name: (identifier) @type)
+
+(parameters (identifier) @variable.parameter)
+(parameters (list_splat_pattern (identifier) @variable.parameter))
+(parameters (dictionary_splat_pattern (identifier) @variable.parameter))
+(default_parameter name: (identifier) @variable.parameter)
+(typed_parameter (identifier) @variable.parameter)
+(typed_parameter (list_splat_pattern (identifier) @variable.parameter))
+(typed_parameter (dictionary_splat_pattern (identifier) @variable.parameter))
+(typed_default_parameter name: (identifier) @variable.parameter)
+
+[
+  "and"
+  "in"
+  "is"
+  "not"
+  "or"
+  "is not"
+  "not in"
+] @keyword
+"#;
 
 impl HighlightKind {
     fn priority(self) -> u8 {
@@ -26,46 +63,54 @@ impl HighlightKind {
             Self::Plain => 0,
             Self::Variable => 1,
             Self::Operator => 2,
-            Self::Property => 3,
-            Self::Function => 4,
-            Self::Type => 5,
-            Self::Constant => 6,
-            Self::Builtin => 7,
-            Self::Decorator => 8,
-            Self::Number => 9,
-            Self::Keyword => 10,
-            Self::String => 11,
-            Self::Comment => 12,
+            Self::Parameter => 3,
+            Self::Property => 4,
+            Self::Function => 5,
+            Self::Type => 6,
+            Self::Constant => 7,
+            Self::Builtin => 8,
+            Self::Decorator => 9,
+            Self::Number => 10,
+            Self::Keyword => 11,
+            Self::String => 12,
+            Self::Escape => 13,
+            Self::Comment => 14,
         }
     }
 
-    fn from_capture_name(name: &str) -> Self {
-        if name.starts_with("comment") {
-            Self::Comment
-        } else if name.starts_with("string") || name.starts_with("escape") {
-            Self::String
-        } else if name.starts_with("keyword") {
-            Self::Keyword
+    fn from_capture_name(name: &str) -> CaptureKind {
+        if name == "embedded" {
+            CaptureKind::Interpolation
+        } else if name.starts_with("comment") {
+            CaptureKind::Style(Self::Comment)
+        } else if name.starts_with("escape") || name == "punctuation.special" {
+            CaptureKind::Style(Self::Escape)
+        } else if name.starts_with("string") {
+            CaptureKind::Style(Self::String)
+        } else if name.starts_with("keyword") || name == "constant.builtin" {
+            CaptureKind::Style(Self::Keyword)
         } else if name.starts_with("number") || name.starts_with("float") {
-            Self::Number
+            CaptureKind::Style(Self::Number)
         } else if name.starts_with("decorator") {
-            Self::Decorator
+            CaptureKind::Style(Self::Decorator)
         } else if name.ends_with(".builtin") {
-            Self::Builtin
+            CaptureKind::Style(Self::Builtin)
         } else if name.starts_with("function") {
-            Self::Function
+            CaptureKind::Style(Self::Function)
         } else if name.starts_with("type") || name.starts_with("constructor") {
-            Self::Type
+            CaptureKind::Style(Self::Type)
         } else if name.starts_with("constant") {
-            Self::Constant
+            CaptureKind::Style(Self::Constant)
         } else if name.starts_with("property") || name.starts_with("attribute") {
-            Self::Property
+            CaptureKind::Style(Self::Property)
         } else if name.starts_with("operator") {
-            Self::Operator
+            CaptureKind::Style(Self::Operator)
+        } else if name == "variable.parameter" {
+            CaptureKind::Style(Self::Parameter)
         } else if name.starts_with("variable") {
-            Self::Variable
+            CaptureKind::Style(Self::Variable)
         } else {
-            Self::Plain
+            CaptureKind::Style(Self::Plain)
         }
     }
 }
@@ -89,7 +134,7 @@ pub struct PythonHighlighter {
     tree: Option<Tree>,
     query: Query,
     cursor: QueryCursor,
-    capture_kinds: Vec<HighlightKind>,
+    capture_kinds: Vec<CaptureKind>,
 }
 
 impl PythonHighlighter {
@@ -100,7 +145,12 @@ impl PythonHighlighter {
             .set_language(&language)
             .expect("failed to load tree-sitter-python language");
 
-        let query = Query::new(&language, tree_sitter_python::HIGHLIGHTS_QUERY)
+        let combined_query = format!(
+            "{}\n{}",
+            tree_sitter_python::HIGHLIGHTS_QUERY,
+            EXTRA_HIGHLIGHTS_QUERY
+        );
+        let query = Query::new(&language, &combined_query)
             .expect("failed to compile Python highlight query");
 
         let capture_kinds = query
@@ -161,7 +211,7 @@ impl PythonHighlighter {
         while let Some((m, capture_idx)) = captures.next() {
             let capture = m.captures[*capture_idx];
             let kind = self.capture_kinds[capture.index as usize];
-            if kind == HighlightKind::Plain {
+            if kind == CaptureKind::Style(HighlightKind::Plain) {
                 continue;
             }
 
@@ -172,13 +222,59 @@ impl PythonHighlighter {
                 continue;
             }
 
-            for slot in &mut styles[start..end] {
-                if kind.priority() >= slot.priority() {
-                    *slot = kind;
+            match kind {
+                CaptureKind::Interpolation => {
+                    for slot in &mut styles[start..end] {
+                        if *slot == HighlightKind::String {
+                            *slot = HighlightKind::Plain;
+                        }
+                    }
+                }
+                CaptureKind::Style(style) => {
+                    for slot in &mut styles[start..end] {
+                        if style.priority() >= slot.priority() {
+                            *slot = style;
+                        }
+                    }
                 }
             }
         }
 
         styles
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{HighlightKind, PythonHighlighter};
+    use ropey::Rope;
+
+    #[test]
+    fn highlights_fstring_interpolation_params_decorators_and_keyword_ops() {
+        let src = "@property\ndef greet(name: str, count: int = 1) -> str:\n    if name and count is not None:\n        return f\"Hi {name}!\\n{d['k']}\"\nclass my_cls:\n    pass\n";
+        let rope = Rope::from_str(src);
+        let mut hl = PythonHighlighter::new(&rope);
+        let styles = hl.highlight_range(&rope, 0..src.len());
+
+        let at = |needle: &str| {
+            let idx = src.find(needle).expect("needle not found");
+            styles[idx]
+        };
+
+        assert_eq!(at("@property"), HighlightKind::Decorator);
+        assert_eq!(at("property"), HighlightKind::Decorator);
+        assert_eq!(at("greet"), HighlightKind::Function);
+        assert_eq!(at("name: str"), HighlightKind::Parameter);
+        assert_eq!(at("count: int"), HighlightKind::Parameter);
+        assert_eq!(at("and "), HighlightKind::Keyword);
+        assert_eq!(at("is not"), HighlightKind::Keyword);
+        assert_eq!(at("None"), HighlightKind::Keyword);
+        assert_eq!(at("{name}"), HighlightKind::Escape);
+        assert_eq!(at("name}!"), HighlightKind::Variable);
+        assert_eq!(at("}!"), HighlightKind::Escape);
+        assert_eq!(at("\\n"), HighlightKind::Escape);
+        assert_eq!(at("'k'"), HighlightKind::String);
+        assert_eq!(at("Hi "), HighlightKind::String);
+        assert_eq!(at("my_cls"), HighlightKind::Type);
     }
 }

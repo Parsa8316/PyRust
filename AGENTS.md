@@ -38,6 +38,8 @@ Workspace Members: Before adding code to ide-index or ide-python, uncomment them
 A. Reactive UI (Zero Idle CPU)
 egui runs in event-driven mode (eframe). NEVER call ctx.request_repaint() or ctx.request_repaint_after(...) unconditionally inside eframe::App::update().
 
+Narrow Exception — Focused-Only Caret Blinking: An editor (`show_code_editor` / `show_inline_code_editor`) may schedule a single `ctx.request_repaint_after(...)` timer (for only the remaining time until the next `~530 ms` toggle) ONLY while BOTH that editor has keyboard focus AND the OS window is focused (`ctx.input(|i| i.focused)`). When unfocused, zero repaints are scheduled (0% idle CPU).
+
 Background workers must hold a RepaintFn (Arc<dyn Fn() + Send + Sync>) or cloned egui::Context and trigger a repaint only when pushing a new event/update.
 
 Never block the UI thread on disk scans, process execution, parsing, or channel .recv(). Always use non-blocking .try_recv() in update().

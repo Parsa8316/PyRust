@@ -3,6 +3,7 @@ mod dock;
 mod editor_view;
 mod notebook_view;
 mod project_tree;
+mod quick_open;
 
 use app::PyRustApp;
 

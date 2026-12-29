@@ -26,9 +26,12 @@ pub fn show_notebook_editor(
     doc_id: u64,
     nb: &mut NotebookDocument,
     kernel_alive: bool,
+    editor_font_size: f32,
+    modal_open: bool,
 ) -> NotebookOutcome {
     let mut modified = false;
     let mut any_focus = false;
+    let mut new_editor_font_size: Option<f32> = None;
     let mut pending_mutation: Option<CellMutation> = None;
     let mut action: Option<NotebookAction> = None;
 
@@ -93,6 +96,7 @@ pub fn show_notebook_editor(
             egui::ScrollArea::vertical()
                 .id_salt(("notebook_scroll", doc_id))
                 .auto_shrink([false, false])
+                .enable_scrolling(!modal_open)
                 .show(ui, |ui| {
                     let cell_count = nb.cells.len();
 
@@ -115,7 +119,8 @@ pub fn show_notebook_editor(
                                     ui.make_persistent_id(("nb_cell_editor", doc_id, idx));
 
                                 // میانبر Shift+Enter برای اجرای سریع سلول فعال
-                                if cell.kind == CellKind::Code
+                                if !modal_open
+                                    && cell.kind == CellKind::Code
                                     && ui.memory(|m| m.has_focus(cell_editor_id))
                                     && ui.input_mut(|i| {
                                         i.consume_key(egui::Modifiers::SHIFT, egui::Key::Enter)
@@ -190,8 +195,13 @@ pub fn show_notebook_editor(
 
                                 ui.add_space(4.0);
 
-                                let outcome =
-                                    show_inline_code_editor(ui, cell_editor_id, &mut cell.doc);
+                                let outcome = show_inline_code_editor(
+                                    ui,
+                                    cell_editor_id,
+                                    &mut cell.doc,
+                                    editor_font_size,
+                                    modal_open,
+                                );
 
                                 if outcome.has_focus {
                                     nb.active_cell = idx;
@@ -199,6 +209,9 @@ pub fn show_notebook_editor(
                                 }
                                 if outcome.modified {
                                     modified = true;
+                                }
+                                if outcome.new_editor_font_size.is_some() {
+                                    new_editor_font_size = outcome.new_editor_font_size;
                                 }
 
                                 if nb.show_outputs && !cell.outputs.is_empty() {
@@ -239,6 +252,7 @@ pub fn show_notebook_editor(
         editor: EditorOutcome {
             modified,
             has_focus: any_focus,
+            new_editor_font_size,
             ..Default::default()
         },
         action,

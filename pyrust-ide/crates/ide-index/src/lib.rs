@@ -11,8 +11,9 @@ pub use shard::{
     HEADER_SIZE, SHARD_MAGIC, SHARD_SCHEMA_VERSION,
 };
 pub use walk::{
-    collect_python_files, is_python_path, module_name_from_rel_path, read_text_if_non_binary,
-    should_ignore_dir, FileFingerprint, IGNORED_DIRS,
+    collect_project_files, collect_python_files, is_project_file_path, is_python_path,
+    module_name_from_rel_path, read_text_if_non_binary, scan_workspace, should_ignore_dir,
+    should_ignore_rel_path, FileFingerprint, WorkspaceScan, IGNORED_DIRS,
 };
 
 use rayon::prelude::*;
@@ -28,6 +29,7 @@ pub struct WorkspaceIndex {
     cache_dir: PathBuf,
     ws_hash: u64,
     active_shard: Option<MappedShard>,
+    project_files: Vec<String>,
     loaded_from_cache: bool,
 }
 
@@ -52,7 +54,7 @@ impl WorkspaceIndex {
     {
         let normalized_root = normalize_root_string(&root);
         let ws_hash = workspace_cache_hash(&normalized_root);
-        let files = collect_python_files(&root);
+        let scan = scan_workspace(&root);
 
         let mut this = Self {
             root,
@@ -60,22 +62,28 @@ impl WorkspaceIndex {
             cache_dir,
             ws_hash,
             active_shard: None,
+            project_files: scan.project_files,
             loaded_from_cache: false,
         };
 
         // Try loading the newest valid cached shard whose file fingerprints still match.
-        if let Some(cached) = this.try_load_matching_cached(&files) {
+        if let Some(cached) = this.try_load_matching_cached(&scan.python_files) {
             let keep = cached.path().to_path_buf();
             this.active_shard = Some(cached);
             this.loaded_from_cache = true;
             shard::cleanup_old_shards(&this.cache_dir, this.ws_hash, Some(&keep));
-            let total = files.len();
+            let total = scan.python_files.len();
             progress(total, total);
             return Ok(this);
         }
 
         // Otherwise build a fresh shard in parallel via rayon and swap atomically.
-        let shard_data = build_index_shard(&this.normalized_root, &files, extract, progress);
+        let shard_data = build_index_shard(
+            &this.normalized_root,
+            &scan.python_files,
+            extract,
+            progress,
+        );
         this.install_new_shard(&shard_data)?;
         this.loaded_from_cache = false;
         Ok(this)
@@ -87,8 +95,14 @@ impl WorkspaceIndex {
         F: Fn(&Path, &str, &str) -> Vec<RawSymbol> + Sync,
         P: Fn(usize, usize) + Sync,
     {
-        let files = collect_python_files(&self.root);
-        let shard_data = build_index_shard(&self.normalized_root, &files, extract, progress);
+        let scan = scan_workspace(&self.root);
+        self.project_files = scan.project_files;
+        let shard_data = build_index_shard(
+            &self.normalized_root,
+            &scan.python_files,
+            extract,
+            progress,
+        );
         self.install_new_shard(&shard_data)?;
         self.loaded_from_cache = false;
         Ok(())
@@ -149,6 +163,80 @@ impl WorkspaceIndex {
             .as_ref()
             .map(|s| s.archived().symbols.len())
             .unwrap_or(0)
+    }
+
+    /// Returns the sorted list of workspace project files (relative forward-slash paths).
+    pub fn project_files(&self) -> &[String] {
+        &self.project_files
+    }
+
+    /// Incrementally registers a newly saved file inside the workspace file catalog.
+    pub fn add_project_file(&mut self, path: &Path) {
+        if !is_project_file_path(path) {
+            return;
+        }
+        let Some(rel) = normalize_rel_path(&self.root, path) else {
+            return;
+        };
+        if should_ignore_rel_path(&rel) {
+            return;
+        }
+        if let Err(idx) = self.project_files.binary_search(&rel) {
+            self.project_files.insert(idx, rel);
+        }
+    }
+
+    /// Visits searchable symbol entries directly from the mmap shard with zero per-symbol allocation.
+    ///
+    /// Callback arguments: `(name, kind, file_rel_path, parent_name, sig_preview, line, col)`.
+    pub fn visit_symbol_candidates<F>(&self, mut f: F)
+    where
+        F: FnMut(&str, SymbolKind, &str, Option<&str>, Option<&str>, u32, u32),
+    {
+        let Some(shard) = self.active_shard.as_ref() else {
+            return;
+        };
+        let archived = shard.archived();
+        for sym_id in archived.name_sorted_symbols.iter() {
+            let Some(rec) = archived.symbols.get(sym_id.0.to_native() as usize) else {
+                continue;
+            };
+            let kind = SymbolKind::from_archived(&rec.kind);
+            if matches!(
+                kind,
+                SymbolKind::Module | SymbolKind::Parameter | SymbolKind::ImportAlias
+            ) {
+                continue;
+            }
+            if kind == SymbolKind::Variable && rec.parent.is_some() {
+                continue;
+            }
+            let file_id = rec.file.0.to_native() as usize;
+            let Some(file_entry) = archived.files.get(file_id) else {
+                continue;
+            };
+            let file_rel = archived.strings.get_str(NameId(file_entry.path.0.to_native()));
+            let name = archived.strings.get_str(NameId(rec.name.0.to_native()));
+            let parent_name = rec.parent.as_ref().and_then(|pid| {
+                archived
+                    .symbols
+                    .get(pid.0.to_native() as usize)
+                    .map(|p| archived.strings.get_str(NameId(p.name.0.to_native())))
+            });
+            let sig_preview = rec
+                .sig_preview
+                .as_ref()
+                .map(|sid| archived.strings.get_str(NameId(sid.0.to_native())));
+            f(
+                name,
+                kind,
+                file_rel,
+                parent_name,
+                sig_preview,
+                rec.line.to_native(),
+                rec.col.to_native(),
+            );
+        }
     }
 
     pub fn file_path(&self, file_id: FileId) -> Option<PathBuf> {
@@ -648,6 +736,61 @@ mod tests {
         assert_eq!(files[1].module_name, "pkg.mod_a");
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn workspace_file_catalog_includes_project_files_and_filters_ignored() {
+        let root = make_temp_dir("catalog");
+        fs::create_dir_all(root.join("pkg")).unwrap();
+        fs::write(root.join("pkg/app.py"), "def run(): pass\n").unwrap();
+        fs::write(root.join("pkg/types.pyi"), "x: int\n").unwrap();
+        fs::write(root.join("demo.ipynb"), "{}").unwrap();
+        fs::write(root.join("pyproject.toml"), "[project]\nname='x'\n").unwrap();
+        fs::write(root.join("config.json"), "{}").unwrap();
+        fs::write(root.join("README.md"), "# hi\n").unwrap();
+        fs::write(root.join("notes.txt"), "hi\n").unwrap();
+        fs::write(root.join("model.pt"), b"\0\0\0").unwrap();
+        fs::write(root.join("archive.zip"), b"PK\0\0").unwrap();
+        fs::write(root.join("doc.pdf"), b"%PDF\0").unwrap();
+        fs::write(root.join("lib.dll"), b"MZ\0\0").unwrap();
+        fs::write(root.join("compiled.pyc"), b"\0\0").unwrap();
+        fs::write(root.join("compiled.pyo"), b"\0\0").unwrap();
+
+        for ignored in &[".venv", "venv", "env", "__pycache__", ".git", "target", ".idea", ".vscode", "node_modules"] {
+            let dir = root.join(ignored);
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("skip.py"), "pass\n").unwrap();
+        }
+
+        let catalog = collect_project_files(&root);
+        assert_eq!(
+            catalog,
+            vec![
+                "README.md",
+                "config.json",
+                "demo.ipynb",
+                "notes.txt",
+                "pkg/app.py",
+                "pkg/types.pyi",
+                "pyproject.toml",
+            ]
+        );
+
+        let cache = make_temp_dir("catalog_cache");
+        let mut idx =
+            WorkspaceIndex::open_or_build_in_dir(root.clone(), cache.clone(), dummy_extractor, |_, _| {})
+                .unwrap();
+        let added = root.join("settings.yaml");
+        fs::write(&added, "debug: true\n").unwrap();
+        idx.add_project_file(&added);
+        assert!(idx.project_files().iter().any(|p| p == "settings.yaml"));
+        // Ignored extensions must not sneak in via incremental registration.
+        idx.add_project_file(&root.join("weights.onnx"));
+        assert!(!idx.project_files().iter().any(|p| p == "weights.onnx"));
+
+        drop(idx);
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&cache);
     }
 
     #[test]

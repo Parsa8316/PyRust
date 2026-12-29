@@ -47,6 +47,7 @@ pub struct DockActions {
     pub accept_completion_index: Option<(u64, usize)>,
     pub goto_definition: Option<(u64, u64, usize)>,
     pub jump_to_location: Option<DefinitionLocation>,
+    pub new_editor_font_size: Option<f32>,
 }
 
 pub fn create_default_layout(initial_doc_id: Option<u64>) -> DockState<IdeTab> {
@@ -75,7 +76,10 @@ pub struct IdeTabViewer<'a> {
     pub diagnostics_by_doc: &'a HashMap<u64, Vec<Diagnostic>>,
     pub autocomplete: Option<&'a AutocompletePopupState>,
     pub find_bar: &'a mut Option<FindBarState>,
+    pub editor_font_size: f32,
+    pub modal_open: bool,
     pub pending_focus_scroll: Option<u64>,
+    pub pending_focus_doc: Option<u64>,
     pub script_running: bool,
     pub active_kernels: &'a HashSet<u64>,
     pub actions: &'a mut DockActions,
@@ -125,6 +129,7 @@ impl TabViewer for IdeTabViewer<'_> {
                         .unwrap_or(&[]);
                     let ac_for_doc = self.autocomplete.filter(|ac| ac.doc_id == *doc_id);
                     let force_scroll = self.pending_focus_scroll == Some(*doc_id);
+                    let focus_only = self.pending_focus_doc == Some(*doc_id);
 
                     let outcome = match doc {
                         OpenDocument::Text(text_doc) => show_code_editor(
@@ -134,11 +139,21 @@ impl TabViewer for IdeTabViewer<'_> {
                             doc_diags,
                             ac_for_doc,
                             force_scroll,
+                            focus_only,
+                            self.modal_open,
                             self.find_bar,
+                            self.editor_font_size,
                         ),
                         OpenDocument::Notebook(nb_doc) => {
                             let kernel_alive = self.active_kernels.contains(doc_id);
-                            let nb_out = show_notebook_editor(ui, *doc_id, nb_doc, kernel_alive);
+                            let nb_out = show_notebook_editor(
+                                ui,
+                                *doc_id,
+                                nb_doc,
+                                kernel_alive,
+                                self.editor_font_size,
+                                self.modal_open,
+                            );
                             if let Some(act) = nb_out.action {
                                 self.actions.notebook_action = Some((*doc_id, act));
                             }
@@ -176,6 +191,9 @@ impl TabViewer for IdeTabViewer<'_> {
                     }
                     if let Some(cursor_byte) = outcome.goto_definition_at {
                         self.actions.goto_definition = Some((*doc_id, doc.version(), cursor_byte));
+                    }
+                    if let Some(new_size) = outcome.new_editor_font_size {
+                        self.actions.new_editor_font_size = Some(new_size);
                     }
                 }
             }

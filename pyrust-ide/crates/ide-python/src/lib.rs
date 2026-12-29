@@ -3,9 +3,10 @@ mod diagnostics;
 mod extract;
 mod goto_definition;
 mod parser;
+mod quick_open;
 
 use extract::{extract_file, FileExtraction};
-use ide_core::{CompletionList, DefinitionLocation, Diagnostic};
+use ide_core::{CompletionList, DefinitionLocation, Diagnostic, QuickOpenItem};
 use ide_index::{module_name_from_rel_path, RawSymbol, SymbolId, SymbolKind, WorkspaceIndex};
 use parser::{parse_ephemeral, ParsedDocument};
 use std::collections::HashMap;
@@ -168,7 +169,10 @@ impl AnalysisHost {
         let path = normalize_path(&path);
         let diags = self.update_document(doc_id, Some(path.clone()), version, content);
         if let Some(state) = self.open_docs.get(&doc_id) {
-            self.saved_overrides.insert(path, state.extraction.clone());
+            self.saved_overrides.insert(path.clone(), state.extraction.clone());
+        }
+        if let Some(idx) = &mut self.index {
+            idx.add_project_file(&path);
         }
         diags
     }
@@ -202,6 +206,18 @@ impl AnalysisHost {
 
     pub fn goto_definition(&self, doc_id: u64, cursor_byte: usize) -> Option<DefinitionLocation> {
         goto_definition::resolve_goto_definition(self, doc_id, cursor_byte)
+    }
+
+    pub fn search_files(&self, query: &str, recent_paths: &[PathBuf]) -> Vec<QuickOpenItem> {
+        quick_open::search_files(self, query, recent_paths)
+    }
+
+    pub fn search_workspace_symbols(&self, query: &str) -> Vec<QuickOpenItem> {
+        quick_open::search_workspace_symbols(self, query)
+    }
+
+    pub fn document_symbols(&self, doc_id: u64, query: &str) -> Vec<QuickOpenItem> {
+        quick_open::document_symbols(self, doc_id, query)
     }
 
     pub(crate) fn module_name_for_path(&self, path: Option<&Path>) -> String {
@@ -871,5 +887,77 @@ def helper(x: int) -> int:
         assert!(labels.contains(&"start"));
         assert!(labels.contains(&"running"));
         assert!(labels.contains(&"check"));
+    }
+
+    #[test]
+    fn quick_open_searches_files_workspace_symbols_and_document_outline() {
+        let ws = make_temp_dir("quick_open_ws");
+        let cache = make_temp_dir("quick_open_cache");
+        fs::create_dir_all(ws.join("pkg")).unwrap();
+        let helpers_path = ws.join("pkg/helpers.py");
+        let app_path = ws.join("app.py");
+        let config_path = ws.join("pyproject.toml");
+        fs::write(
+            &helpers_path,
+            "TOP_CONST = 42\n\nclass DataService:\n    def load_items(self, limit: int):\n        local_tmp = limit\n        return local_tmp\n",
+        )
+        .unwrap();
+        fs::write(&app_path, "def main():\n    pass\n").unwrap();
+        fs::write(&config_path, "[project]\nname = 'demo'\n").unwrap();
+
+        let mut host = AnalysisHost::with_cache_dir(cache.clone());
+        host.open_workspace(ws.clone(), |_, _| {}).unwrap();
+
+        // 1. search_files: empty query prioritizes recent files first.
+        let recent = vec![config_path.clone(), helpers_path.clone()];
+        let empty_files = host.search_files("", &recent);
+        assert_eq!(empty_files[0].title, "pyproject.toml");
+        assert_eq!(empty_files[1].title, "helpers.py");
+
+        // Fuzzy filename match highlights characters inside `title`.
+        let matched_files = host.search_files("hlp", &recent);
+        assert_eq!(matched_files[0].title, "helpers.py");
+        assert_eq!(matched_files[0].match_indices, vec![0, 2, 3]);
+
+        // 2. search_workspace_symbols: finds shard class/method/top-level var, excludes local_tmp.
+        let ws_syms = host.search_workspace_symbols("load");
+        assert!(ws_syms
+            .iter()
+            .any(|item| item.title == "load_items" && item.subtitle.contains("DataService")));
+        assert!(host.search_workspace_symbols("local_tmp").is_empty());
+        assert!(host
+            .search_workspace_symbols("TOP_CONST")
+            .iter()
+            .any(|item| item.title == "TOP_CONST"));
+
+        // Unsaved open document overlay appears immediately and overrides stale shard lines.
+        let unsaved = "class BrandNew:\n    def run_now(self):\n        pass\n";
+        host.update_document(99, None, 1, Arc::from(unsaved));
+        let unsaved_hit = host.search_workspace_symbols("BrandNew");
+        assert_eq!(unsaved_hit.len(), 1);
+        assert_eq!(unsaved_hit[0].doc_id, Some(99));
+
+        // Saved new file gets registered incrementally into workspace catalog.
+        let new_file = ws.join("extra.json");
+        fs::write(&new_file, "{}").unwrap();
+        host.save_document(100, new_file.clone(), 1, Arc::from("{}"));
+        assert!(host
+            .search_files("extra", &[])
+            .iter()
+            .any(|i| i.title == "extra.json"));
+
+        // 3. document_symbols: ordered by line number when query is empty, filtered when non-empty.
+        let outline = host.document_symbols(99, "");
+        let titles: Vec<&str> = outline.iter().map(|i| i.title.as_str()).collect();
+        assert_eq!(titles, vec!["BrandNew", "run_now"]);
+        assert!(outline[1].subtitle.contains("BrandNew"));
+
+        let filtered = host.document_symbols(99, "rn");
+        assert_eq!(filtered[0].title, "run_now");
+        assert!(!filtered[0].match_indices.is_empty());
+
+        drop(host);
+        let _ = fs::remove_dir_all(&ws);
+        let _ = fs::remove_dir_all(&cache);
     }
 }

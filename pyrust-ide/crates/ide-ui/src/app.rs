@@ -1,11 +1,15 @@
 use crate::dock::{create_default_layout, DockActions, IdeTab, IdeTabViewer, TerminalEntry};
-use crate::editor_view::{AutocompleteAction, AutocompletePopupState, FindBarState};
+use crate::editor_view::{
+    AutocompleteAction, AutocompletePopupState, FindBarState, DEFAULT_EDITOR_FONT_SIZE,
+    MAX_EDITOR_FONT_SIZE, MIN_EDITOR_FONT_SIZE,
+};
 use crate::notebook_view::NotebookAction;
 use crate::project_tree::ProjectTree;
+use crate::quick_open::{show_quick_open, PaletteMode, QuickOpenAction, QuickOpenState};
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender};
 use egui::{Color32, RichText};
 use egui_dock::{DockArea, DockState, Style, SurfaceIndex};
-use ide_core::{BackendCommand, BackendEvent, DefinitionLocation, Diagnostic};
+use ide_core::{BackendCommand, BackendEvent, DefinitionLocation, Diagnostic, QuickOpenMode};
 use ide_editor::{CellKind, CellOutput, OpenDocument};
 use ide_python::AnalysisHost;
 use ide_runtime::{
@@ -20,6 +24,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 const MAX_TERMINAL_LINES: usize = 5_000;
+const MAX_RECENT_FILES: usize = 32;
 const EDIT_DEBOUNCE_MS: u64 = 180;
 
 pub struct PyRustApp {
@@ -30,14 +35,19 @@ pub struct PyRustApp {
     next_doc_id: u64,
     active_doc_id: Option<u64>,
 
-    // Diagnostics, autocomplete & go-to-definition state
+    // Diagnostics, autocomplete, quick open & go-to-definition state
     diagnostics_by_doc: HashMap<u64, Vec<Diagnostic>>,
     autocomplete: Option<AutocompletePopupState>,
     find_bar: Option<FindBarState>,
+    quick_open: Option<QuickOpenState>,
+    recent_files: Vec<PathBuf>,
+    editor_font_size: f32,
     next_request_id: u64,
     latest_completion_req: u64,
     latest_goto_req: u64,
+    latest_quick_open_req: u64,
     pending_focus_scroll: Option<u64>,
+    pending_focus_doc: Option<u64>,
 
     // وضعیت مفسر، اجرای اسکریپت و کرنل نوت‌بوک‌ها
     interpreters: Vec<PythonInterpreter>,
@@ -57,7 +67,7 @@ pub struct PyRustApp {
 
 impl PyRustApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
-        cc.egui_ctx.set_visuals(egui::Visuals::dark());
+        configure_ide_theme_and_fonts(&cc.egui_ctx);
 
         let (cmd_tx, cmd_rx) = crossbeam_channel::unbounded::<BackendCommand>();
         let (event_tx, event_rx) = crossbeam_channel::unbounded::<BackendEvent>();
@@ -97,10 +107,15 @@ impl PyRustApp {
             diagnostics_by_doc: HashMap::new(),
             autocomplete: None,
             find_bar: None,
+            quick_open: None,
+            recent_files: Vec::new(),
+            editor_font_size: DEFAULT_EDITOR_FONT_SIZE,
             next_request_id: 1,
             latest_completion_req: 0,
             latest_goto_req: 0,
+            latest_quick_open_req: 0,
             pending_focus_scroll: None,
+            pending_focus_doc: None,
             interpreters: Vec::new(),
             selected_interpreter: None,
             creating_venv: false,
@@ -142,13 +157,27 @@ impl PyRustApp {
 
     fn open_folder_dialog(&mut self) {
         if let Some(folder) = rfd::FileDialog::new().pick_folder() {
-            self.workspace_root = folder.clone();
-            self.project_tree.set_root(folder.clone());
-            self.status_text = format!("Opened workspace: {}", folder.display());
+            let norm_folder = normalize_path(&folder);
+            self.workspace_root = norm_folder.clone();
+            self.project_tree.set_root(norm_folder.clone());
+            self.close_quick_open(true);
+            self.dismiss_autocomplete(None);
+            let open_paths: HashSet<PathBuf> = self
+                .documents
+                .values()
+                .filter_map(|doc| doc.path().map(normalize_path))
+                .collect();
+            self.recent_files
+                .retain(|p| p.starts_with(&norm_folder) || open_paths.contains(p));
+            self.status_text = format!("Opened workspace: {}", norm_folder.display());
             let _ = self
                 .cmd_tx
-                .send(BackendCommand::OpenWorkspace(folder.clone()));
-            discover_interpreters_async(folder, self.runtime_tx.clone(), Arc::clone(&self.repaint));
+                .send(BackendCommand::OpenWorkspace(norm_folder.clone()));
+            discover_interpreters_async(
+                norm_folder,
+                self.runtime_tx.clone(),
+                Arc::clone(&self.repaint),
+            );
         }
     }
 
@@ -398,6 +427,30 @@ impl PyRustApp {
         }
     }
 
+    fn record_recent_file(&mut self, path: &Path) {
+        let norm = normalize_path(path);
+        self.recent_files.retain(|p| p != &norm);
+        self.recent_files.insert(0, norm);
+        self.recent_files.truncate(MAX_RECENT_FILES);
+    }
+
+    fn open_quick_open(&mut self, mode: PaletteMode) {
+        self.dismiss_autocomplete(None);
+        if let Some(state) = self.quick_open.as_mut() {
+            state.switch_mode(mode);
+        } else {
+            self.quick_open = Some(QuickOpenState::open_with_mode(mode));
+        }
+    }
+
+    fn close_quick_open(&mut self, restore_focus: bool) {
+        self.quick_open = None;
+        self.latest_quick_open_req += 1;
+        if restore_focus {
+            self.pending_focus_doc = self.active_doc_id;
+        }
+    }
+
     fn open_file(&mut self, path: PathBuf) -> Option<u64> {
         let path = normalize_path(&path);
         if let Some((&existing_id, _)) = self.documents.iter().find(|(_, doc)| {
@@ -410,6 +463,7 @@ impl PyRustApp {
                 self.push_editor_tab(existing_id);
             }
             self.active_doc_id = Some(existing_id);
+            self.record_recent_file(&path);
             return Some(existing_id);
         }
 
@@ -431,6 +485,7 @@ impl PyRustApp {
                 self.documents.insert(doc_id, doc);
                 self.push_editor_tab(doc_id);
                 self.active_doc_id = Some(doc_id);
+                self.record_recent_file(&path);
                 Some(doc_id)
             }
             Err(err) => {
@@ -449,6 +504,9 @@ impl PyRustApp {
                     self.dock_state.set_active_tab(tab_loc);
                 }
                 self.active_doc_id = Some(id);
+                if let Some(path) = loc.path.as_deref() {
+                    self.record_recent_file(path);
+                }
                 Some(id)
             } else if let Some(path) = loc.path {
                 self.open_file(path)
@@ -577,6 +635,7 @@ impl PyRustApp {
                 self.status_text = msg.clone();
                 self.push_terminal(TerminalLineKind::System, msg);
                 self.project_tree.refresh();
+                self.record_recent_file(&saved_path);
                 if let Some((version, content)) = saved_sync {
                     let _ = self.cmd_tx.send(BackendCommand::DocumentSaved {
                         doc_id,
@@ -656,6 +715,14 @@ impl PyRustApp {
                         self.jump_to_location(loc);
                     } else {
                         self.status_text = "Definition not found".to_owned();
+                    }
+                }
+                BackendEvent::QuickOpenResults { request_id, items } => {
+                    if request_id != self.latest_quick_open_req {
+                        continue;
+                    }
+                    if let Some(qo) = self.quick_open.as_mut() {
+                        qo.apply_results(request_id, items);
                     }
                 }
             }
@@ -741,12 +808,111 @@ impl eframe::App for PyRustApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_events();
 
-        // میانبرهای سراسری
-        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::S)) {
-            self.save_active_document();
+        // میانبرهای سراسری Quick Open & Navigation
+        if ctx.input_mut(|i| {
+            i.consume_key(egui::Modifiers::COMMAND, egui::Key::P)
+                || i.consume_key(
+                    egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
+                    egui::Key::N,
+                )
+        }) {
+            self.open_quick_open(PaletteMode::Files);
+        } else if ctx.input_mut(|i| {
+            i.consume_key(
+                egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
+                egui::Key::O,
+            )
+        }) {
+            self.open_quick_open(PaletteMode::WorkspaceSymbols);
+        } else if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::F12)) {
+            self.open_quick_open(PaletteMode::DocumentSymbols);
+        } else if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::G)) {
+            self.open_quick_open(PaletteMode::GoToLine);
         }
-        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::F5)) {
-            self.run_active();
+
+        // Snapshot modal state before rendering `DockArea` so editors cannot receive
+        // keyboard or pointer events (or steal focus) even on the closing frame.
+        let modal_open = self.quick_open.is_some();
+
+        // میانبرهای سراسری
+        if !modal_open {
+            if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::S)) {
+                self.save_active_document();
+            }
+            if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::F5)) {
+                self.run_active();
+            }
+            if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Num0)) {
+                self.editor_font_size = DEFAULT_EDITOR_FONT_SIZE;
+            } else if ctx.input_mut(|i| {
+                i.consume_key(egui::Modifiers::COMMAND, egui::Key::Equals)
+                    || i.consume_key(
+                        egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
+                        egui::Key::Equals,
+                    )
+                    || i.consume_key(egui::Modifiers::COMMAND, egui::Key::Plus)
+                    || i.consume_key(
+                        egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
+                        egui::Key::Plus,
+                    )
+            }) {
+                self.editor_font_size = (self.editor_font_size + 1.0_f32)
+                    .clamp(MIN_EDITOR_FONT_SIZE, MAX_EDITOR_FONT_SIZE);
+            } else if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Minus)) {
+                self.editor_font_size = (self.editor_font_size - 1.0_f32)
+                    .clamp(MIN_EDITOR_FONT_SIZE, MAX_EDITOR_FONT_SIZE);
+            }
+        }
+
+        // Render Quick Open modal BEFORE DockArea so Escape / Up / Down / Enter are consumed first.
+        if let Some(mut qo_state) = self.quick_open.take() {
+            let active_text_doc = self
+                .active_doc_id
+                .and_then(|id| self.documents.get(&id))
+                .and_then(|doc| match doc {
+                    OpenDocument::Text(d) => Some(d),
+                    OpenDocument::Notebook(_) => None,
+                });
+            let qo_action = show_quick_open(ctx, &mut qo_state, self.active_doc_id, active_text_doc);
+            match qo_action {
+                QuickOpenAction::None => {
+                    self.quick_open = Some(qo_state);
+                }
+                QuickOpenAction::Close => {
+                    self.close_quick_open(true);
+                    ctx.request_repaint();
+                }
+                QuickOpenAction::QueryBackend { mode, query } => {
+                    let req_id = self.next_request_id;
+                    self.next_request_id += 1;
+                    self.latest_quick_open_req = req_id;
+                    qo_state.active_request_id = req_id;
+                    let _ = self.cmd_tx.send(BackendCommand::QuickOpenQuery {
+                        request_id: req_id,
+                        mode,
+                        query,
+                        active_doc_id: self.active_doc_id,
+                        recent_files: self.recent_files.clone(),
+                    });
+                    self.quick_open = Some(qo_state);
+                }
+                QuickOpenAction::Accept(item) => {
+                    self.close_quick_open(false);
+                    if item.line.is_some() {
+                        self.jump_to_location(DefinitionLocation {
+                            doc_id: item.doc_id,
+                            path: item.path,
+                            line: item.line.unwrap_or(0) as u32,
+                            col: item.col.unwrap_or(0) as u32,
+                        });
+                    } else if let Some(path) = item.path {
+                        if let Some(opened_id) = self.open_file(path) {
+                            self.pending_focus_doc = Some(opened_id);
+                        }
+                    }
+                    ctx.request_repaint();
+                }
+            }
         }
 
         let script_running = self.script_runner.is_running();
@@ -803,6 +969,26 @@ impl eframe::App for PyRustApp {
                             self.runtime_tx.clone(),
                             Arc::clone(&self.repaint),
                         );
+                    }
+                });
+
+                ui.menu_button("Navigate", |ui| {
+                    if ui.button("Go to File... (Ctrl+P / Ctrl+Shift+N)").clicked() {
+                        ui.close_menu();
+                        self.open_quick_open(PaletteMode::Files);
+                    }
+                    if ui.button("Go to Symbol... (Ctrl+Shift+O)").clicked() {
+                        ui.close_menu();
+                        self.open_quick_open(PaletteMode::WorkspaceSymbols);
+                    }
+                    if ui.button("File Structure... (Ctrl+F12)").clicked() {
+                        ui.close_menu();
+                        self.open_quick_open(PaletteMode::DocumentSymbols);
+                    }
+                    ui.separator();
+                    if ui.button("Go to Line... (Ctrl+G)").clicked() {
+                        ui.close_menu();
+                        self.open_quick_open(PaletteMode::GoToLine);
                     }
                 });
 
@@ -921,7 +1107,11 @@ impl eframe::App for PyRustApp {
             .and_then(|id| self.documents.get(&id))
             .and_then(|d| d.path().map(PathBuf::from));
         let active_kernels: HashSet<u64> = self.kernels.keys().copied().collect();
-        let pending_focus_scroll = self.pending_focus_scroll.take();
+        let (pending_focus_scroll, pending_focus_doc) = if modal_open {
+            (None, None)
+        } else {
+            (self.pending_focus_scroll.take(), self.pending_focus_doc.take())
+        };
 
         egui::CentralPanel::default()
             .frame(egui::Frame::none())
@@ -934,7 +1124,10 @@ impl eframe::App for PyRustApp {
                     diagnostics_by_doc: &self.diagnostics_by_doc,
                     autocomplete: self.autocomplete.as_ref(),
                     find_bar: &mut self.find_bar,
+                    editor_font_size: self.editor_font_size,
+                    modal_open,
                     pending_focus_scroll,
+                    pending_focus_doc,
                     script_running,
                     active_kernels: &active_kernels,
                     actions: &mut actions,
@@ -1078,6 +1271,9 @@ impl eframe::App for PyRustApp {
         if let Some((doc_id, nb_act)) = actions.notebook_action {
             self.handle_notebook_action(doc_id, nb_act);
         }
+        if let Some(new_size) = actions.new_editor_font_size {
+            self.editor_font_size = new_size.clamp(MIN_EDITOR_FONT_SIZE, MAX_EDITOR_FONT_SIZE);
+        }
         if let Some(path) = actions.open_file {
             self.open_file(path);
         }
@@ -1090,6 +1286,130 @@ impl eframe::App for PyRustApp {
         }
         let _ = self.cmd_tx.send(BackendCommand::Shutdown);
     }
+}
+
+fn configure_ide_theme_and_fonts(ctx: &egui::Context) {
+    let mut visuals = egui::Visuals::dark();
+    visuals.panel_fill = Color32::from_rgb(43, 45, 48);
+    visuals.window_fill = Color32::from_rgb(43, 45, 48);
+    visuals.extreme_bg_color = Color32::from_rgb(30, 31, 34);
+    visuals.faint_bg_color = Color32::from_rgb(38, 40, 46);
+    visuals.selection.bg_fill = Color32::from_rgb(46, 67, 110);
+    visuals.selection.stroke = egui::Stroke::new(1.0_f32, Color32::from_rgb(86, 168, 245));
+    visuals.widgets.noninteractive.bg_stroke =
+        egui::Stroke::new(1.0_f32, Color32::from_rgb(57, 59, 64));
+    ctx.set_visuals(visuals);
+    // Reserve Ctrl+= / Ctrl++ / Ctrl+- / Ctrl+0 for editor font zoom instead of scaling all chrome.
+    ctx.options_mut(|o| o.zoom_with_keyboard = false);
+
+    if let Some((font_name, bytes)) = load_system_coding_font() {
+        let mut fonts = egui::FontDefinitions::default();
+        fonts
+            .font_data
+            .insert(font_name.clone(), egui::FontData::from_owned(bytes));
+        fonts
+            .families
+            .entry(egui::FontFamily::Monospace)
+            .or_default()
+            .insert(0, font_name);
+        ctx.set_fonts(fonts);
+    }
+}
+
+fn load_system_coding_font() -> Option<(String, Vec<u8>)> {
+    const FONT_CANDIDATES: &[&str] = &[
+        "JetBrainsMono-Regular.ttf",
+        "CascadiaMono.ttf",
+        "CascadiaCode.ttf",
+        "consola.ttf",
+        "FiraCode-Regular.ttf",
+        "DejaVuSansMono.ttf",
+    ];
+    const MAX_FONT_BYTES: u64 = 20 * 1024 * 1024;
+
+    let mut search_dirs: Vec<PathBuf> = Vec::new();
+    #[cfg(windows)]
+    {
+        search_dirs.push(PathBuf::from(r"C:\Windows\Fonts"));
+        if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA") {
+            search_dirs.push(
+                PathBuf::from(local_app_data)
+                    .join("Microsoft")
+                    .join("Windows")
+                    .join("Fonts"),
+            );
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        search_dirs.push(PathBuf::from("/System/Library/Fonts"));
+        search_dirs.push(PathBuf::from("/Library/Fonts"));
+        if let Some(home) = std::env::var_os("HOME") {
+            search_dirs.push(PathBuf::from(home).join("Library").join("Fonts"));
+        }
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        search_dirs.push(PathBuf::from("/usr/share/fonts"));
+        search_dirs.push(PathBuf::from("/usr/local/share/fonts"));
+        if let Some(home) = std::env::var_os("HOME") {
+            let home_path = PathBuf::from(home);
+            search_dirs.push(home_path.join(".local").join("share").join("fonts"));
+            search_dirs.push(home_path.join(".fonts"));
+        }
+    }
+
+    for candidate in FONT_CANDIDATES {
+        for dir in &search_dirs {
+            if let Some(path) = find_font_file(dir, candidate, 4) {
+                let Ok(meta) = std::fs::metadata(&path) else {
+                    continue;
+                };
+                if meta.len() == 0 || meta.len() > MAX_FONT_BYTES {
+                    continue;
+                }
+                if let Ok(bytes) = std::fs::read(&path) {
+                    return Some(("system_coding_mono".to_owned(), bytes));
+                }
+            }
+        }
+    }
+    None
+}
+
+fn find_font_file(dir: &Path, target_name: &str, max_depth: usize) -> Option<PathBuf> {
+    let direct = dir.join(target_name);
+    if direct.is_file() {
+        return Some(direct);
+    }
+    if max_depth == 0 {
+        return None;
+    }
+    let entries = std::fs::read_dir(dir).ok()?;
+    let mut subdirs = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if file_type.is_file() {
+            if path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.eq_ignore_ascii_case(target_name))
+            {
+                return Some(path);
+            }
+        } else if file_type.is_dir() {
+            subdirs.push(path);
+        }
+    }
+    for subdir in subdirs {
+        if let Some(found) = find_font_file(&subdir, target_name, max_depth - 1) {
+            return Some(found);
+        }
+    }
+    None
 }
 
 fn normalize_path(path: &Path) -> PathBuf {
@@ -1292,6 +1612,37 @@ fn spawn_backend_worker(
                         let _ = event_tx.send(BackendEvent::GotoDefinitionResult {
                             request_id,
                             location,
+                        });
+                        egui_ctx.request_repaint();
+                    }
+                    BackendCommand::QuickOpenQuery {
+                        request_id,
+                        mode,
+                        query,
+                        active_doc_id,
+                        recent_files,
+                    } => {
+                        if matches!(
+                            mode,
+                            QuickOpenMode::WorkspaceSymbols | QuickOpenMode::DocumentSymbols
+                        ) {
+                            let due_ids: Vec<u64> = pending_edits.keys().copied().collect();
+                            for doc_id in due_ids {
+                                flush_doc(doc_id, &mut pending_edits, &mut host);
+                            }
+                        }
+                        let items = match mode {
+                            QuickOpenMode::Files => host.search_files(&query, &recent_files),
+                            QuickOpenMode::WorkspaceSymbols => {
+                                host.search_workspace_symbols(&query)
+                            }
+                            QuickOpenMode::DocumentSymbols => active_doc_id
+                                .map(|doc_id| host.document_symbols(doc_id, &query))
+                                .unwrap_or_default(),
+                        };
+                        let _ = event_tx.send(BackendEvent::QuickOpenResults {
+                            request_id,
+                            items,
                         });
                         egui_ctx.request_repaint();
                     }

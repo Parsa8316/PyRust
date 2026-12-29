@@ -1,3 +1,6 @@
+pub mod fuzzy;
+pub use fuzzy::{fuzzy_match, FuzzyMatch};
+
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -65,6 +68,40 @@ pub struct DefinitionLocation {
     pub col: u32,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum QuickOpenMode {
+    Files,
+    WorkspaceSymbols,
+    DocumentSymbols,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum QuickOpenKind {
+    File,
+    Module,
+    Class,
+    Function,
+    Method,
+    Variable,
+    Parameter,
+    ImportAlias,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QuickOpenItem {
+    pub title: String,
+    pub subtitle: String,
+    pub kind: QuickOpenKind,
+    pub path: Option<PathBuf>,
+    pub doc_id: Option<u64>,
+    /// 0-based line
+    pub line: Option<usize>,
+    /// 0-based char column
+    pub col: Option<usize>,
+    /// Matched Unicode character indices inside `title`.
+    pub match_indices: Vec<usize>,
+}
+
 /// Commands sent from UI thread to the background `AnalysisHost` worker.
 #[derive(Debug)]
 pub enum BackendCommand {
@@ -103,6 +140,13 @@ pub enum BackendCommand {
         request_id: u64,
         cursor_byte: usize,
     },
+    QuickOpenQuery {
+        request_id: u64,
+        mode: QuickOpenMode,
+        query: String,
+        active_doc_id: Option<u64>,
+        recent_files: Vec<PathBuf>,
+    },
     Shutdown,
 }
 
@@ -123,5 +167,9 @@ pub enum BackendEvent {
     GotoDefinitionResult {
         request_id: u64,
         location: Option<DefinitionLocation>,
+    },
+    QuickOpenResults {
+        request_id: u64,
+        items: Vec<QuickOpenItem>,
     },
 }

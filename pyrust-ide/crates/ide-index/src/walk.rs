@@ -6,6 +6,7 @@ use std::time::UNIX_EPOCH;
 pub const IGNORED_DIRS: &[&str] = &[
     ".venv",
     "venv",
+    "env",
     "__pycache__",
     ".git",
     "target",
@@ -20,8 +21,115 @@ pub const IGNORED_DIRS: &[&str] = &[
 ];
 
 const PYTHON_EXTENSIONS: &[&str] = &["py", "pyi", "pyw"];
+const PROJECT_EXTENSIONS: &[&str] = &[
+    "py",
+    "pyi",
+    "pyw",
+    "ipynb",
+    "toml",
+    "json",
+    "yaml",
+    "yml",
+    "md",
+    "txt",
+    "cfg",
+    "ini",
+    "rs",
+    "js",
+    "ts",
+    "jsx",
+    "tsx",
+    "html",
+    "css",
+    "scss",
+    "sql",
+    "sh",
+    "bat",
+    "ps1",
+    "xml",
+    "csv",
+    "tsv",
+    "env",
+    "lock",
+    "in",
+    "go",
+    "c",
+    "h",
+    "cpp",
+    "hpp",
+    "java",
+    "kt",
+    "rb",
+    "php",
+    "gitignore",
+    "editorconfig",
+];
+const IGNORED_EXTENSIONS: &[&str] = &[
+    "pyc",
+    "pyo",
+    "pyd",
+    "pt",
+    "pth",
+    "onnx",
+    "safetensors",
+    "ckpt",
+    "bin",
+    "pkl",
+    "pickle",
+    "npy",
+    "npz",
+    "zip",
+    "rar",
+    "7z",
+    "tar",
+    "gz",
+    "xz",
+    "pdf",
+    "docx",
+    "doc",
+    "xlsx",
+    "xls",
+    "pptx",
+    "ppt",
+    "png",
+    "jpg",
+    "jpeg",
+    "gif",
+    "webp",
+    "bmp",
+    "ico",
+    "mp4",
+    "mp3",
+    "wav",
+    "exe",
+    "dll",
+    "so",
+    "dylib",
+    "db",
+    "sqlite",
+    "sqlite3",
+];
+const KNOWN_PROJECT_FILENAMES: &[&str] = &[
+    "makefile",
+    "dockerfile",
+    "license",
+    "readme",
+    "procfile",
+    "justfile",
+    "pipfile",
+    ".gitignore",
+    ".editorconfig",
+    ".env",
+];
 const MAX_INDEX_FILE_BYTES: u64 = 4 * 1024 * 1024;
 const BINARY_SNIFF_BYTES: usize = 4096;
+
+#[derive(Debug, Clone, Default)]
+pub struct WorkspaceScan {
+    pub python_files: Vec<FileFingerprint>,
+    /// Compact sorted forward-slash paths relative to workspace root.
+    pub project_files: Vec<String>,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileFingerprint {
@@ -43,9 +151,33 @@ pub fn is_python_path(path: &Path) -> bool {
         .is_some_and(|ext| PYTHON_EXTENSIONS.contains(&ext.to_ascii_lowercase().as_str()))
 }
 
-/// Iteratively walks `root` and collects Python source files (ignoring heavy/build dirs).
-pub fn collect_python_files(root: &Path) -> Vec<FileFingerprint> {
-    let mut results = Vec::new();
+pub fn is_project_file_path(path: &Path) -> bool {
+    if let Some(ext) = path.extension().and_then(|ext| ext.to_str()) {
+        let lower = ext.to_ascii_lowercase();
+        if IGNORED_EXTENSIONS.contains(&lower.as_str()) {
+            return false;
+        }
+        if PROJECT_EXTENSIONS.contains(&lower.as_str()) {
+            return true;
+        }
+    }
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| KNOWN_PROJECT_FILENAMES.contains(&name.to_ascii_lowercase().as_str()))
+}
+
+pub fn should_ignore_rel_path(rel_path: &str) -> bool {
+    rel_path
+        .split('/')
+        .rev()
+        .skip(1)
+        .any(should_ignore_dir)
+}
+
+/// Performs a single iterative walk of `root`, collecting both Python fingerprints and the
+/// compact project file catalog for Quick Open.
+pub fn scan_workspace(root: &Path) -> WorkspaceScan {
+    let mut scan = WorkspaceScan::default();
     let mut stack = vec![root.to_path_buf()];
 
     while let Some(dir) = stack.pop() {
@@ -67,7 +199,23 @@ pub fn collect_python_files(root: &Path) -> Vec<FileFingerprint> {
                 }
                 continue;
             }
-            if !file_type.is_file() || !is_python_path(&path) {
+            if !file_type.is_file() {
+                continue;
+            }
+            let is_py = is_python_path(&path);
+            let is_proj = is_py || is_project_file_path(&path);
+            if !is_proj {
+                continue;
+            }
+
+            let rel_path = path
+                .strip_prefix(root)
+                .unwrap_or(&path)
+                .to_string_lossy()
+                .replace('\\', "/");
+            scan.project_files.push(rel_path.clone());
+
+            if !is_py {
                 continue;
             }
             let Ok(meta) = entry.metadata() else {
@@ -83,14 +231,9 @@ pub fn collect_python_files(root: &Path) -> Vec<FileFingerprint> {
                 .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
                 .map(|d| d.as_secs())
                 .unwrap_or(0);
-            let rel_path = path
-                .strip_prefix(root)
-                .unwrap_or(&path)
-                .to_string_lossy()
-                .replace('\\', "/");
             let module_name = module_name_from_rel_path(&rel_path);
 
-            results.push(FileFingerprint {
+            scan.python_files.push(FileFingerprint {
                 path,
                 rel_path,
                 module_name,
@@ -100,8 +243,19 @@ pub fn collect_python_files(root: &Path) -> Vec<FileFingerprint> {
         }
     }
 
-    results.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
-    results
+    scan.python_files.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
+    scan.project_files.sort();
+    scan
+}
+
+/// Iteratively walks `root` and collects Python source files (ignoring heavy/build dirs).
+pub fn collect_python_files(root: &Path) -> Vec<FileFingerprint> {
+    scan_workspace(root).python_files
+}
+
+/// Collects sorted relative paths of project files suitable for Quick Open.
+pub fn collect_project_files(root: &Path) -> Vec<String> {
+    scan_workspace(root).project_files
 }
 
 /// Computes a dotted Python module name from a forward-slash relative path.
