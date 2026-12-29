@@ -8,6 +8,7 @@ mod notebook_view;
 mod project_tree;
 mod quick_open;
 mod terminal_view;
+mod tree_dialog;
 
 use app::PyRustApp;
 

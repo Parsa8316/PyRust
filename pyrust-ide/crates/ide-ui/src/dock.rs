@@ -3,7 +3,7 @@ use crate::editor_view::{
 };
 use crate::git_view::{show_git_view, GitPanelState, GitViewAction};
 use crate::notebook_view::{show_notebook_editor, NotebookAction};
-use crate::project_tree::{GitTreeDecorations, ProjectTree};
+use crate::project_tree::{GitTreeDecorations, ProjectTree, ProjectTreeAction};
 use crate::terminal_view::TerminalManager;
 use egui::{Color32, RichText};
 use egui_dock::{DockState, NodeIndex, SurfaceIndex, TabViewer};
@@ -43,6 +43,7 @@ pub struct DocUpdateEvent {
 #[derive(Default)]
 pub struct DockActions {
     pub open_file: Option<PathBuf>,
+    pub tree_actions: Vec<ProjectTreeAction>,
     pub active_doc: Option<u64>,
     pub notebook_action: Option<(u64, NotebookAction)>,
     pub clear_terminal: bool,
@@ -187,6 +188,17 @@ pub struct IdeTabViewer<'a> {
 impl TabViewer for IdeTabViewer<'_> {
     type Tab = IdeTab;
 
+    fn id(&mut self, tab: &mut Self::Tab) -> egui::Id {
+        match tab {
+            IdeTab::ProjectTree => egui::Id::new("ide_tab_project_tree"),
+            IdeTab::Editor(doc_id) => egui::Id::new(("ide_tab_editor", *doc_id)),
+            IdeTab::Run => egui::Id::new("ide_tab_run"),
+            IdeTab::Terminal => egui::Id::new("ide_tab_terminal"),
+            IdeTab::Problems => egui::Id::new("ide_tab_problems"),
+            IdeTab::Git => egui::Id::new("ide_tab_git"),
+        }
+    }
+
     fn title(&mut self, tab: &mut Self::Tab) -> egui::WidgetText {
         match tab {
             IdeTab::ProjectTree => "Project".into(),
@@ -224,12 +236,13 @@ impl TabViewer for IdeTabViewer<'_> {
     fn ui(&mut self, ui: &mut egui::Ui, tab: &mut Self::Tab) {
         match tab {
             IdeTab::ProjectTree => {
-                if let Some(path) =
-                    self.project_tree
-                        .show(ui, self.active_file_path, self.git_tree_decorations)
-                {
-                    self.actions.open_file = Some(path);
-                }
+                let tree_actions = self.project_tree.show(
+                    ui,
+                    self.active_file_path,
+                    self.git_tree_decorations,
+                    self.modal_open,
+                );
+                self.actions.tree_actions.extend(tree_actions);
             }
             IdeTab::Editor(doc_id) => {
                 if let Some(doc) = self.documents.get_mut(doc_id) {
@@ -453,8 +466,106 @@ impl TabViewer for IdeTabViewer<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::{create_default_layout, insert_editor_tab, IdeTab};
-    use egui_dock::{Node, SurfaceIndex};
+    use super::{create_default_layout, insert_editor_tab, IdeTab, IdeTabViewer};
+    use crate::git_view::GitPanelState;
+    use crate::project_tree::{GitTreeDecorations, ProjectTree};
+    use crate::terminal_view::TerminalManager;
+    use egui_dock::{Node, SurfaceIndex, TabViewer};
+    use ide_editor::{Document, OpenDocument};
+    use ide_terminal::TerminalEnvConfig;
+    use std::collections::{HashMap, HashSet};
+    use std::path::PathBuf;
+    use std::sync::Arc;
+
+    #[test]
+    fn tab_viewer_id_stays_stable_when_editor_becomes_dirty() {
+        let mut docs = HashMap::new();
+        docs.insert(42, OpenDocument::Text(Document::from_text("foo.py", "x = 1\n")));
+        let mut tree = ProjectTree::new(PathBuf::from("."));
+        let mut term_mgr = TerminalManager::default();
+        let diags = HashMap::new();
+        let marks = HashMap::new();
+        let mut git_state = GitPanelState::default();
+        let git_deco = GitTreeDecorations::default();
+        let mut find_bar = None;
+        let kernels = HashSet::new();
+        let mut actions = super::DockActions::default();
+        let repaint: ide_runtime::RepaintFn = Arc::new(|| {});
+
+        let (clean_id, clean_title) = {
+            let mut viewer = IdeTabViewer {
+                project_tree: &mut tree,
+                documents: &mut docs,
+                active_file_path: None,
+                terminal_lines: &[],
+                terminal_manager: &mut term_mgr,
+                terminal_env: TerminalEnvConfig {
+                    cwd: PathBuf::from("."),
+                    python_env_root: None,
+                    env_label: None,
+                    is_conda: false,
+                },
+                repaint: Arc::clone(&repaint),
+                diagnostics_by_doc: &diags,
+                gutter_marks_by_doc: &marks,
+                git_state: &mut git_state,
+                git_snapshot: None,
+                git_tree_decorations: &git_deco,
+                autocomplete: None,
+                find_bar: &mut find_bar,
+                editor_font_size: 14.5,
+                modal_open: false,
+                pending_focus_scroll: None,
+                pending_focus_doc: None,
+                script_running: false,
+                active_kernels: &kernels,
+                actions: &mut actions,
+            };
+            let mut tab = IdeTab::Editor(42);
+            (viewer.id(&mut tab), viewer.title(&mut tab).text().to_owned())
+        };
+
+        if let Some(OpenDocument::Text(d)) = docs.get_mut(&42) {
+            d.insert_text("y");
+        }
+
+        let (dirty_id, dirty_title) = {
+            let mut viewer = IdeTabViewer {
+                project_tree: &mut tree,
+                documents: &mut docs,
+                active_file_path: None,
+                terminal_lines: &[],
+                terminal_manager: &mut term_mgr,
+                terminal_env: TerminalEnvConfig {
+                    cwd: PathBuf::from("."),
+                    python_env_root: None,
+                    env_label: None,
+                    is_conda: false,
+                },
+                repaint,
+                diagnostics_by_doc: &diags,
+                gutter_marks_by_doc: &marks,
+                git_state: &mut git_state,
+                git_snapshot: None,
+                git_tree_decorations: &git_deco,
+                autocomplete: None,
+                find_bar: &mut find_bar,
+                editor_font_size: 14.5,
+                modal_open: false,
+                pending_focus_scroll: None,
+                pending_focus_doc: None,
+                script_running: false,
+                active_kernels: &kernels,
+                actions: &mut actions,
+            };
+            let mut tab = IdeTab::Editor(42);
+            (viewer.id(&mut tab), viewer.title(&mut tab).text().to_owned())
+        };
+
+        assert_eq!(clean_title, "foo.py");
+        assert_eq!(dirty_title, "foo.py *");
+        assert_eq!(clean_id, dirty_id);
+    }
 
     #[test]
     fn reopening_editor_after_closing_last_tab_splits_above_terminal() {

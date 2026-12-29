@@ -250,6 +250,21 @@ impl NotebookDocument {
         self.path.as_deref()
     }
 
+    pub fn relocate_path(&mut self, old_base: &Path, new_base: &Path) -> bool {
+        let Some(ref current) = self.path else {
+            return false;
+        };
+        let Some(new_path) = crate::remap_path(current, old_base, new_base) else {
+            return false;
+        };
+        self.title = new_path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| self.title.clone());
+        self.path = Some(new_path);
+        true
+    }
+
     pub fn mark_cell_running(&mut self, cell_idx: usize) {
         if let Some(cell) = self.cells.get_mut(cell_idx) {
             cell.running = true;

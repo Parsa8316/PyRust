@@ -9,15 +9,18 @@ use crate::git_publish::{show_git_publish_modal, GitPublishAction, GitPublishSta
 use crate::git_view::{GitPanelState, GitViewAction};
 use crate::new_project::{show_new_project_modal, EnvMode, NewProjectAction, NewProjectState};
 use crate::notebook_view::NotebookAction;
-use crate::project_tree::{GitTreeDecorations, ProjectTree};
+use crate::project_tree::{GitTreeDecorations, ProjectTree, ProjectTreeAction};
 use crate::quick_open::{show_quick_open, PaletteMode, QuickOpenAction, QuickOpenState};
 use crate::terminal_view::TerminalManager;
+use crate::tree_dialog::{show_tree_dialog, TreeDialogAction, TreeDialogState};
 use crossbeam_channel::{Receiver, Sender};
 use egui::{Color32, RichText};
 use egui_dock::{DockArea, DockState, Style};
 use ide_core::{
-    BackendCommand, BackendEvent, DefinitionLocation, Diagnostic, GitChangeKind, GitCommand,
-    GitEvent, GitSnapshot, GutterDiffMark, InterpreterEnv, QuickOpenMode,
+    copy_entry, create_file, create_folder, delete_entry, is_same_or_descendant, move_entry,
+    rename_entry, reveal_in_file_manager, BackendCommand, BackendEvent, DefinitionLocation,
+    Diagnostic, GitChangeKind, GitCommand, GitEvent, GitSnapshot, GutterDiffMark, InterpreterEnv,
+    QuickOpenMode,
 };
 use ide_editor::{CellKind, CellOutput, OpenDocument};
 use ide_git::{open_url_in_browser, GitWorker};
@@ -66,6 +69,7 @@ pub struct PyRustApp {
     find_bar: Option<FindBarState>,
     quick_open: Option<QuickOpenState>,
     new_project: Option<NewProjectState>,
+    tree_dialog: Option<TreeDialogState>,
     recent_files: Vec<PathBuf>,
     editor_font_size: f32,
     next_request_id: u64,
@@ -152,6 +156,7 @@ impl PyRustApp {
             find_bar: None,
             quick_open: None,
             new_project: None,
+            tree_dialog: None,
             recent_files: Vec::new(),
             editor_font_size: DEFAULT_EDITOR_FONT_SIZE,
             next_request_id: 1,
@@ -437,6 +442,7 @@ impl PyRustApp {
             self.project_tree.set_root(norm_folder.clone());
             self.close_quick_open(true);
             self.git_publish = None;
+            self.tree_dialog = None;
             self.dismiss_autocomplete(None);
             let open_paths: HashSet<PathBuf> = self
                 .documents
@@ -1239,6 +1245,7 @@ impl PyRustApp {
                         self.gutter_marks_by_doc.clear();
                         self.git_panel_state.reset_for_workspace();
                         self.git_publish = None;
+                        self.tree_dialog = None;
                         self.autocomplete = None;
                         self.find_bar = None;
                         self.quick_open = None;
@@ -1434,6 +1441,7 @@ impl eframe::App for PyRustApp {
         // میانبر New Project (`Ctrl+Alt+N`)
         if self.new_project.is_none()
             && self.git_publish.is_none()
+            && self.tree_dialog.is_none()
             && ctx.input_mut(|i| {
                 i.consume_key(
                     egui::Modifiers::COMMAND | egui::Modifiers::ALT,
@@ -1444,8 +1452,8 @@ impl eframe::App for PyRustApp {
             self.open_new_project_modal();
         }
 
-        // میانبرهای سراسری Quick Open & Navigation (only when New Project / Git Publish modal is closed)
-        if self.new_project.is_none() && self.git_publish.is_none() {
+        // میانبرهای سراسری Quick Open & Navigation (only when other modals are closed)
+        if self.new_project.is_none() && self.git_publish.is_none() && self.tree_dialog.is_none() {
             if ctx.input_mut(|i| i.consume_key(egui::Modifiers::ALT, egui::Key::F12)) {
                 self.open_interactive_terminal();
             } else if ctx.input_mut(|i| {
@@ -1472,8 +1480,10 @@ impl eframe::App for PyRustApp {
 
         // Snapshot modal state before rendering `DockArea` so editors cannot receive
         // keyboard or pointer events (or steal focus) even on the closing frame.
-        let modal_open =
-            self.quick_open.is_some() || self.new_project.is_some() || self.git_publish.is_some();
+        let modal_open = self.quick_open.is_some()
+            || self.new_project.is_some()
+            || self.git_publish.is_some()
+            || self.tree_dialog.is_some();
 
         // میانبرهای سراسری
         if !modal_open {
@@ -1667,6 +1677,85 @@ impl eframe::App for PyRustApp {
                     gp_state.status_text = format!("Adding remote '{name}'...");
                     self.git_worker.send(GitCommand::AddRemote { name, url });
                     self.git_publish = Some(gp_state);
+                }
+            }
+        }
+
+        // Render Project Explorer modal BEFORE DockArea with strict single-area z-order safety.
+        if let Some(mut td_state) = self.tree_dialog.take() {
+            let td_action = show_tree_dialog(ctx, &mut td_state);
+            match td_action {
+                TreeDialogAction::None => {
+                    self.tree_dialog = Some(td_state);
+                }
+                TreeDialogAction::Cancel => {
+                    ctx.request_repaint();
+                }
+                TreeDialogAction::ConfirmCreateFile { parent_dir, name } => {
+                    match create_file(&parent_dir, &name) {
+                        Ok(created) => {
+                            let created = normalize_path(&created);
+                            self.sync_after_create_or_copy(&created, true);
+                            self.status_text = format!("Created file: {name}");
+                        }
+                        Err(err) => {
+                            td_state.error_text = Some(err);
+                            self.tree_dialog = Some(td_state);
+                        }
+                    }
+                    ctx.request_repaint();
+                }
+                TreeDialogAction::ConfirmCreateFolder { parent_dir, name } => {
+                    match create_folder(&parent_dir, &name) {
+                        Ok(created) => {
+                            let created = normalize_path(&created);
+                            self.sync_after_create_or_copy(&created, false);
+                            self.status_text = format!("Created folder: {name}");
+                        }
+                        Err(err) => {
+                            td_state.error_text = Some(err);
+                            self.tree_dialog = Some(td_state);
+                        }
+                    }
+                    ctx.request_repaint();
+                }
+                TreeDialogAction::ConfirmRename { target, new_name } => {
+                    match rename_entry(&target, &new_name) {
+                        Ok(new_path) => {
+                            let old_norm = normalize_path(&target);
+                            let new_norm = normalize_path(&new_path);
+                            self.sync_after_relocate(&old_norm, &new_norm);
+                            self.status_text = format!("Renamed to {new_name}");
+                        }
+                        Err(err) => {
+                            td_state.error_text = Some(err);
+                            self.tree_dialog = Some(td_state);
+                        }
+                    }
+                    ctx.request_repaint();
+                }
+                TreeDialogAction::ConfirmDelete { target } => {
+                    if is_same_or_descendant(&target, &self.workspace_root) {
+                        td_state.error_text =
+                            Some("Cannot delete the workspace root folder.".to_owned());
+                        self.tree_dialog = Some(td_state);
+                    } else {
+                        match delete_entry(&target) {
+                            Ok(()) => {
+                                let name = target
+                                    .file_name()
+                                    .map(|n| n.to_string_lossy().into_owned())
+                                    .unwrap_or_else(|| target.display().to_string());
+                                self.sync_after_delete(&target);
+                                self.status_text = format!("Deleted {name}");
+                            }
+                            Err(err) => {
+                                td_state.error_text = Some(err);
+                                self.tree_dialog = Some(td_state);
+                            }
+                        }
+                    }
+                    ctx.request_repaint();
                 }
             }
         }
@@ -2206,6 +2295,9 @@ impl eframe::App for PyRustApp {
                 }
             }
         }
+        for tree_action in actions.tree_actions {
+            self.handle_tree_action(ctx, tree_action);
+        }
         if let Some(path) = actions.open_file {
             self.open_file(path);
         }
@@ -2219,6 +2311,296 @@ impl eframe::App for PyRustApp {
         self.terminal_manager.kill_all();
         self.git_worker.send(GitCommand::Shutdown);
         let _ = self.cmd_tx.send(BackendCommand::Shutdown);
+    }
+}
+
+impl PyRustApp {
+    fn handle_tree_action(&mut self, ctx: &egui::Context, action: ProjectTreeAction) {
+        match action {
+            ProjectTreeAction::OpenFile(path) => {
+                if let Some(doc_id) = self.open_file(path) {
+                    self.pending_focus_doc = Some(doc_id);
+                }
+            }
+            ProjectTreeAction::RequestNewPythonFile(parent_dir) => {
+                self.tree_dialog = Some(TreeDialogState::new_python_file(parent_dir));
+            }
+            ProjectTreeAction::RequestNewFile(parent_dir) => {
+                self.tree_dialog = Some(TreeDialogState::new_file(parent_dir));
+            }
+            ProjectTreeAction::RequestNewFolder(parent_dir) => {
+                self.tree_dialog = Some(TreeDialogState::new_folder(parent_dir));
+            }
+            ProjectTreeAction::RequestRename { path, is_dir } => {
+                if is_same_or_descendant(&path, &self.workspace_root) {
+                    self.status_text = "Cannot rename the workspace root folder.".to_owned();
+                } else {
+                    self.tree_dialog = Some(TreeDialogState::rename(path, is_dir));
+                }
+            }
+            ProjectTreeAction::RequestDelete { path, is_dir } => {
+                if is_same_or_descendant(&path, &self.workspace_root) {
+                    self.status_text = "Cannot delete the workspace root folder.".to_owned();
+                } else {
+                    self.tree_dialog = Some(TreeDialogState::delete(path, is_dir));
+                }
+            }
+            ProjectTreeAction::Copy(path) => {
+                let name = path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                self.project_tree.set_clipboard(path, false);
+                self.status_text = format!("Copied {name}");
+            }
+            ProjectTreeAction::Cut(path) => {
+                let name = path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                self.project_tree.set_clipboard(path, true);
+                self.status_text = format!("Cut {name}");
+            }
+            ProjectTreeAction::Paste { target_dir } => {
+                let Some(clip) = self.project_tree.clipboard().cloned() else {
+                    return;
+                };
+                if clip.is_cut {
+                    match move_entry(&clip.path, &target_dir) {
+                        Ok(moved) => {
+                            let old_norm = normalize_path(&clip.path);
+                            let new_norm = normalize_path(&moved);
+                            self.project_tree.clear_clipboard();
+                            self.project_tree.expand_dir(&target_dir);
+                            self.project_tree.set_selected_path(Some(new_norm.clone()));
+                            self.sync_after_relocate(&old_norm, &new_norm);
+                            self.status_text = format!(
+                                "Moved {}",
+                                new_norm
+                                    .file_name()
+                                    .map(|n| n.to_string_lossy().into_owned())
+                                    .unwrap_or_default()
+                            );
+                        }
+                        Err(err) => {
+                            self.status_text = err.clone();
+                            self.push_terminal(TerminalLineKind::Stderr, format!("[fs] {err}"));
+                        }
+                    }
+                } else {
+                    match copy_entry(&clip.path, &target_dir) {
+                        Ok(copied) => {
+                            let copied = normalize_path(&copied);
+                            self.sync_after_create_or_copy(&copied, false);
+                            self.status_text = format!(
+                                "Pasted {}",
+                                copied
+                                    .file_name()
+                                    .map(|n| n.to_string_lossy().into_owned())
+                                    .unwrap_or_default()
+                            );
+                        }
+                        Err(err) => {
+                            self.status_text = err.clone();
+                            self.push_terminal(TerminalLineKind::Stderr, format!("[fs] {err}"));
+                        }
+                    }
+                }
+            }
+            ProjectTreeAction::Duplicate(path) => {
+                let Some(parent) = path.parent().map(PathBuf::from) else {
+                    return;
+                };
+                match copy_entry(&path, &parent) {
+                    Ok(copied) => {
+                        let copied = normalize_path(&copied);
+                        self.sync_after_create_or_copy(&copied, false);
+                        self.status_text = format!(
+                            "Duplicated to {}",
+                            copied
+                                .file_name()
+                                .map(|n| n.to_string_lossy().into_owned())
+                                .unwrap_or_default()
+                        );
+                    }
+                    Err(err) => {
+                        self.status_text = err.clone();
+                        self.push_terminal(TerminalLineKind::Stderr, format!("[fs] {err}"));
+                    }
+                }
+            }
+            ProjectTreeAction::Move { src, target_dir } => {
+                match move_entry(&src, &target_dir) {
+                    Ok(moved) => {
+                        let old_norm = normalize_path(&src);
+                        let new_norm = normalize_path(&moved);
+                        self.project_tree.expand_dir(&target_dir);
+                        self.project_tree.set_selected_path(Some(new_norm.clone()));
+                        self.sync_after_relocate(&old_norm, &new_norm);
+                        self.status_text = format!(
+                            "Moved {}",
+                            new_norm
+                                .file_name()
+                                .map(|n| n.to_string_lossy().into_owned())
+                                .unwrap_or_default()
+                        );
+                    }
+                    Err(err) => {
+                        self.status_text = err.clone();
+                        self.push_terminal(TerminalLineKind::Stderr, format!("[fs] {err}"));
+                    }
+                }
+            }
+            ProjectTreeAction::CopyPath(path) => {
+                let s = path.display().to_string();
+                ctx.copy_text(s.clone());
+                self.status_text = format!("Copied path: {s}");
+            }
+            ProjectTreeAction::CopyRelativePath(path) => {
+                let norm = normalize_path(&path);
+                let rel = norm
+                    .strip_prefix(&self.workspace_root)
+                    .map(|r| r.to_string_lossy().replace('\\', "/"))
+                    .unwrap_or_else(|_| path.display().to_string());
+                ctx.copy_text(rel.clone());
+                self.status_text = format!("Copied relative path: {rel}");
+            }
+            ProjectTreeAction::RevealInExplorer(path) => {
+                if let Err(err) = reveal_in_file_manager(&path) {
+                    self.status_text = err.clone();
+                    self.push_terminal(TerminalLineKind::Stderr, format!("[fs] {err}"));
+                }
+            }
+        }
+    }
+
+    fn sync_after_create_or_copy(&mut self, created_path: &Path, open_created: bool) {
+        self.project_tree.expand_ancestors(created_path);
+        self.project_tree
+            .set_selected_path(Some(created_path.to_path_buf()));
+        self.project_tree.refresh();
+        if open_created && created_path.is_file() {
+            if let Some(doc_id) = self.open_file(created_path.to_path_buf()) {
+                self.pending_focus_doc = Some(doc_id);
+            }
+        }
+        let _ = self
+            .cmd_tx
+            .send(BackendCommand::OpenWorkspace(self.workspace_root.clone()));
+        self.git_worker.send(GitCommand::Refresh);
+        self.refresh_run_configs(None);
+    }
+
+    fn sync_after_relocate(&mut self, old_base: &Path, new_base: &Path) {
+        let old_norm = normalize_path(old_base);
+        let new_norm = normalize_path(new_base);
+
+        self.project_tree.relocate_state(&old_norm, &new_norm);
+        self.project_tree.expand_ancestors(&new_norm);
+        self.project_tree.set_selected_path(Some(new_norm.clone()));
+        self.project_tree.refresh();
+
+        let mut relocated_updates = Vec::new();
+        for (&doc_id, doc) in &mut self.documents {
+            if doc.relocate_path(&old_norm, &new_norm) {
+                let info = match doc {
+                    OpenDocument::Text(t) => (
+                        t.path.clone(),
+                        t.is_python(),
+                        t.version,
+                        Some(t.to_string_content()),
+                    ),
+                    OpenDocument::Notebook(n) => (n.path().map(PathBuf::from), false, n.version, None),
+                };
+                relocated_updates.push((doc_id, info));
+            }
+        }
+
+        for (doc_id, (new_path_opt, is_python, version, content_opt)) in relocated_updates {
+            if is_python {
+                if let Some(content) = content_opt.as_deref() {
+                    let _ = self.cmd_tx.send(BackendCommand::OpenDocument {
+                        doc_id,
+                        path: new_path_opt.clone(),
+                        version,
+                        content: Arc::from(content),
+                    });
+                }
+            } else {
+                let _ = self
+                    .cmd_tx
+                    .send(BackendCommand::DocumentClosed { doc_id });
+                self.diagnostics_by_doc.remove(&doc_id);
+                self.dismiss_autocomplete(Some(doc_id));
+            }
+            if let (Some(new_path), Some(content)) = (new_path_opt, content_opt) {
+                self.git_worker.send(GitCommand::ComputeGutterDiff {
+                    doc_id,
+                    version,
+                    path: new_path,
+                    content,
+                });
+            }
+        }
+
+        for entry in &mut self.recent_files {
+            let cur = normalize_path(entry);
+            if cur == old_norm {
+                *entry = new_norm.clone();
+            } else if let Ok(rel) = cur.strip_prefix(&old_norm) {
+                *entry = new_norm.join(rel);
+            }
+        }
+
+        let _ = self
+            .cmd_tx
+            .send(BackendCommand::OpenWorkspace(self.workspace_root.clone()));
+        self.git_worker.send(GitCommand::Refresh);
+        self.refresh_run_configs(None);
+    }
+
+    fn sync_after_delete(&mut self, deleted_path: &Path) {
+        let del_norm = normalize_path(deleted_path);
+        self.project_tree.handle_deleted_path(&del_norm);
+        self.project_tree.refresh();
+
+        let to_close: Vec<u64> = self
+            .documents
+            .iter()
+            .filter_map(|(&id, doc)| {
+                doc.path()
+                    .is_some_and(|p| is_same_or_descendant(&del_norm, p))
+                    .then_some(id)
+            })
+            .collect();
+
+        for doc_id in to_close {
+            if let Some(loc) = self.dock_state.find_tab(&IdeTab::Editor(doc_id)) {
+                self.dock_state.remove_tab(loc);
+            }
+            self.documents.remove(&doc_id);
+            if let Some(kernel) = self.kernels.remove(&doc_id) {
+                kernel.shutdown();
+            }
+            self.diagnostics_by_doc.remove(&doc_id);
+            self.gutter_marks_by_doc.remove(&doc_id);
+            self.dismiss_autocomplete(Some(doc_id));
+            let _ = self
+                .cmd_tx
+                .send(BackendCommand::DocumentClosed { doc_id });
+            if self.active_doc_id == Some(doc_id) {
+                self.active_doc_id = self.documents.keys().next().copied();
+            }
+        }
+
+        self.recent_files
+            .retain(|p| !is_same_or_descendant(&del_norm, p));
+
+        let _ = self
+            .cmd_tx
+            .send(BackendCommand::OpenWorkspace(self.workspace_root.clone()));
+        self.git_worker.send(GitCommand::Refresh);
+        self.refresh_run_configs(None);
     }
 }
 

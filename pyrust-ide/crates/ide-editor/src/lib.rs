@@ -102,6 +102,13 @@ impl OpenDocument {
         }
     }
 
+    pub fn relocate_path(&mut self, old_base: &Path, new_base: &Path) -> bool {
+        match self {
+            Self::Text(d) => d.relocate_path(old_base, new_base),
+            Self::Notebook(n) => n.relocate_path(old_base, new_base),
+        }
+    }
+
     pub fn is_dirty(&self) -> bool {
         match self {
             Self::Text(d) => d.is_dirty(),
@@ -154,6 +161,26 @@ impl OpenDocument {
             Self::Notebook(n) => n.status_summary(),
         }
     }
+}
+
+pub(crate) fn remap_path(current: &Path, old_base: &Path, new_base: &Path) -> Option<PathBuf> {
+    let strip_verbatim = |p: &Path| -> PathBuf {
+        #[cfg(windows)]
+        {
+            let s = p.to_string_lossy();
+            if let Some(rest) = s.strip_prefix(r"\\?\") {
+                return PathBuf::from(rest);
+            }
+        }
+        p.to_path_buf()
+    };
+    let cur = strip_verbatim(current);
+    let old = strip_verbatim(old_base);
+    let new_b = strip_verbatim(new_base);
+    if cur == old {
+        return Some(new_b);
+    }
+    cur.strip_prefix(&old).ok().map(|rel| new_b.join(rel))
 }
 
 /// تشخیص سریع باینری بدون بارگذاری فایل حجیم در رم (فقط بررسی پسوند و ۴ کیلوبایت اول)

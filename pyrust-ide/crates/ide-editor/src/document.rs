@@ -115,6 +115,27 @@ impl Document {
         self.version != self.saved_version
     }
 
+    pub fn relocate_path(&mut self, old_base: &Path, new_base: &Path) -> bool {
+        let Some(ref current) = self.path else {
+            return false;
+        };
+        let Some(new_path) = crate::remap_path(current, old_base, new_base) else {
+            return false;
+        };
+        self.title = new_path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| self.title.clone());
+        let should_be_py = is_python_file(&new_path);
+        if should_be_py && self.highlighter.is_none() {
+            self.highlighter = Some(PythonHighlighter::new(&self.rope));
+        } else if !should_be_py && self.highlighter.is_some() {
+            self.highlighter = None;
+        }
+        self.path = Some(new_path);
+        true
+    }
+
     pub fn is_python(&self) -> bool {
         self.highlighter.is_some()
     }
@@ -1659,5 +1680,42 @@ mod tests {
         doc.move_word_right(true);
         assert_eq!(doc.selected_text().as_deref(), Some("alpha"));
         assert_eq!(doc.find_matches("return", true).len(), 1);
+    }
+
+    #[test]
+    fn relocate_path_updates_title_highlighter_and_preserves_unsaved_edits() {
+        use std::path::{Path, PathBuf};
+
+        let mut doc = Document::from_text_with_syntax("note.txt", "def f():\n    return 1\n", false);
+        doc.path = Some(PathBuf::from("/ws/pkg/note.txt"));
+        doc.insert_text("# edited\n");
+        let saved_version = doc.version;
+        assert!(doc.is_dirty());
+        assert!(!doc.is_python());
+
+        // Direct rename `.txt` -> `.py` enables Python highlighter while keeping unsaved text.
+        assert!(doc.relocate_path(Path::new("/ws/pkg/note.txt"), Path::new("/ws/pkg/mod.py")));
+        assert_eq!(doc.path.as_deref(), Some(Path::new("/ws/pkg/mod.py")));
+        assert_eq!(doc.title, "mod.py");
+        assert!(doc.is_python());
+        assert!(doc.is_dirty());
+        assert_eq!(doc.version, saved_version);
+        assert!(doc.to_string_content().starts_with("# edited\n"));
+
+        // Renaming parent directory remaps nested path cleanly and keeps undo history intact.
+        assert!(doc.relocate_path(Path::new("/ws/pkg"), Path::new("/ws/app")));
+        assert_eq!(doc.path.as_deref(), Some(Path::new("/ws/app/mod.py")));
+        assert_eq!(doc.title, "mod.py");
+        assert!(doc.undo());
+        assert_eq!(doc.to_string_content(), "def f():\n    return 1\n");
+
+        // Unrelated base path returns false and leaves document untouched.
+        assert!(!doc.relocate_path(Path::new("/ws/other"), Path::new("/ws/moved")));
+        assert_eq!(doc.path.as_deref(), Some(Path::new("/ws/app/mod.py")));
+
+        // Renaming `.py` -> `.md` disables Python highlighter.
+        assert!(doc.relocate_path(Path::new("/ws/app/mod.py"), Path::new("/ws/app/mod.md")));
+        assert!(!doc.is_python());
+        assert_eq!(doc.title, "mod.md");
     }
 }

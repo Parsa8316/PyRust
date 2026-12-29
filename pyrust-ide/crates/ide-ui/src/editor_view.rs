@@ -286,9 +286,13 @@ pub fn show_code_editor(
     find_bar: &mut Option<FindBarState>,
     editor_font_size: f32,
 ) -> EditorOutcome {
-    let editor_id = ui.make_persistent_id(("pyrust_code_editor", doc_id));
+    let editor_id = Id::new(("pyrust_code_editor", doc_id));
     if !modal_open && (force_scroll_to_cursor || request_focus_only) {
-        ui.memory_mut(|m| m.request_focus(editor_id));
+        ui.memory_mut(|m| {
+            if !m.has_focus(editor_id) {
+                m.request_focus(editor_id);
+            }
+        });
     }
     let has_focus = !modal_open && ui.memory(|m| m.has_focus(editor_id));
     let popup_open = !modal_open && autocomplete.is_some_and(|ac| !ac.items.is_empty());
@@ -388,7 +392,11 @@ pub fn show_code_editor(
                     show_autocomplete_popup(ui.ctx(), doc_id, anchor, editor_rect, row_height, ac)
                 {
                     outcome.accept_completion_index = Some(clicked_idx);
-                    ui.memory_mut(|m| m.request_focus(editor_id));
+                    ui.memory_mut(|m| {
+                        if !m.has_focus(editor_id) {
+                            m.request_focus(editor_id);
+                        }
+                    });
                 }
             }
         }
@@ -1214,21 +1222,33 @@ fn render_lines_block(
 
     let mut pointer_activity = false;
     if !input_blocked && response.triple_clicked() {
-        ui.memory_mut(|m| m.request_focus(editor_id));
+        ui.memory_mut(|m| {
+            if !m.has_focus(editor_id) {
+                m.request_focus(editor_id);
+            }
+        });
         if let Some(pos) = ui.input(|i| i.pointer.interact_pos()) {
             let (line, _) = pos_to_line_col(pos, doc);
             doc.select_line_at(line);
             pointer_activity = true;
         }
     } else if !input_blocked && response.double_clicked() {
-        ui.memory_mut(|m| m.request_focus(editor_id));
+        ui.memory_mut(|m| {
+            if !m.has_focus(editor_id) {
+                m.request_focus(editor_id);
+            }
+        });
         if let Some(pos) = ui.input(|i| i.pointer.interact_pos()) {
             let (line, col) = pos_to_line_col(pos, doc);
             doc.select_word_at(line, col);
             pointer_activity = true;
         }
     } else if !input_blocked && response.hovered() && ui.input(|i| i.pointer.primary_pressed()) {
-        ui.memory_mut(|m| m.request_focus(editor_id));
+        ui.memory_mut(|m| {
+            if !m.has_focus(editor_id) {
+                m.request_focus(editor_id);
+            }
+        });
         if let Some(pos) = ui.input(|i| i.pointer.interact_pos()) {
             let (line, col) = pos_to_line_col(pos, doc);
             let (shift, cmd) =

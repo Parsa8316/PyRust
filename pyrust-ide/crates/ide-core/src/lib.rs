@@ -1,5 +1,10 @@
+pub mod fs_ops;
 pub mod fuzzy;
 pub mod git;
+pub use fs_ops::{
+    copy_entry, create_file, create_folder, delete_entry, is_same_or_descendant, move_entry,
+    rename_entry, reveal_in_file_manager, validate_entry_name,
+};
 pub use fuzzy::{fuzzy_match, FuzzyMatch};
 pub use git::{
     DiffHunk, DiffLine, DiffLineKind, FileDiff, GhAuthStatus, GitChangeKind, GitCommand,
