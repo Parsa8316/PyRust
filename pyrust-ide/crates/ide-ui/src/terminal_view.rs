@@ -1,6 +1,6 @@
 use egui::text::{LayoutJob, TextFormat};
 use egui::{
-    Color32, CursorIcon, Event, EventFilter, FontId, Id, Key, PointerButton, Pos2, Rect, RichText,
+    Color32, CursorIcon, Event, EventFilter, FontId, Key, PointerButton, Pos2, Rect, RichText,
     Rounding, Sense, Stroke,
 };
 use ide_terminal::{
@@ -21,6 +21,8 @@ const CURSOR_BG: Color32 = Color32::from_rgb(206, 210, 218);
 const ENV_BADGE_BG: Color32 = Color32::from_rgb(34, 62, 42);
 const ENV_BADGE_FG: Color32 = Color32::from_rgb(122, 198, 134);
 const ERROR_RED: Color32 = Color32::from_rgb(240, 118, 112);
+const FOCUS_BORDER: Color32 = Color32::from_rgb(53, 116, 240);
+const UNFOCUS_BORDER: Color32 = Color32::from_rgb(57, 59, 64);
 
 const TERM_FONT_SIZE: f32 = 13.5;
 const CARET_BLINK_SECS: f64 = 0.530;
@@ -324,6 +326,10 @@ impl TerminalManager {
             return;
         };
 
+        if let Some(write_err) = tab.session.take_write_error() {
+            self.last_error = Some(write_err);
+        }
+
         render_terminal_canvas(ui, tab, modal_open, &mut self.pending_focus);
     }
 }
@@ -337,22 +343,22 @@ fn render_terminal_canvas(
     let available = ui.available_rect_before_wrap();
     let canvas_w = available.width().max(120.0_f32);
     let canvas_h = available.height().max(80.0_f32);
-    let (canvas_rect, response) = ui.allocate_exact_size(
-        egui::vec2(canvas_w, canvas_h),
-        if modal_open {
-            Sense::hover()
-        } else {
-            Sense::click_and_drag()
-        },
-    );
-    let term_id = Id::new(("pyrust_terminal_canvas", tab.id));
+    let (_, canvas_rect) = ui.allocate_space(egui::vec2(canvas_w, canvas_h));
+    // Bind `ui.interact` directly to `term_id` so clicking the canvas gives focus to the exact
+    // same widget ID checked by `has_focus` and `set_focus_lock_filter` in egui 0.29.
+    let term_id = ui.make_persistent_id(("pyrust_terminal_canvas", tab.id));
+    let sense = if modal_open {
+        Sense::hover()
+    } else {
+        Sense::click_and_drag()
+    };
+    let response = ui.interact(canvas_rect, term_id, sense);
 
-    if !modal_open && *pending_focus {
+    let pointer_pressed_inside =
+        !modal_open && response.hovered() && ui.input(|i| i.pointer.primary_pressed());
+    if !modal_open && (*pending_focus || response.clicked() || pointer_pressed_inside) {
         ui.memory_mut(|m| m.request_focus(term_id));
         *pending_focus = false;
-    }
-    if !modal_open && response.clicked() {
-        ui.memory_mut(|m| m.request_focus(term_id));
     }
 
     let font_id = FontId::monospace(TERM_FONT_SIZE);
@@ -363,21 +369,6 @@ fn render_terminal_canvas(
     let target_cols = (usable_w / char_w).floor().clamp(20.0_f32, 400.0_f32) as u16;
     let target_rows = (usable_h / row_h).floor().clamp(5.0_f32, 200.0_f32) as u16;
     tab.session.resize(target_rows, target_cols);
-
-    let has_focus = !modal_open && ui.memory(|m| m.has_focus(term_id));
-    if !modal_open && has_focus {
-        ui.memory_mut(|m| {
-            m.set_focus_lock_filter(
-                term_id,
-                EventFilter {
-                    tab: true,
-                    horizontal_arrows: true,
-                    vertical_arrows: true,
-                    escape: true,
-                },
-            );
-        });
-    }
 
     // Handle pointer hover cursor, scrollback wheel, and text selection drag.
     let origin = Pos2::new(canvas_rect.left() + CANVAS_PAD_X, canvas_rect.top() + CANVAS_PAD_Y);
@@ -406,8 +397,7 @@ fn render_terminal_canvas(
 
     let snap = tab.session.snapshot();
 
-    if !modal_open && response.hovered() && ui.input(|i| i.pointer.primary_pressed()) {
-        ui.memory_mut(|m| m.request_focus(term_id));
+    if pointer_pressed_inside {
         if let Some(pos) = ui.input(|i| i.pointer.interact_pos()) {
             let cell = pos_to_cell(pos, snap.rows, snap.cols);
             tab.selection = Some((cell, cell));
@@ -429,15 +419,29 @@ fn render_terminal_canvas(
         }
     }
 
+    let has_focus = !modal_open && ui.memory(|m| m.has_focus(term_id));
+    if has_focus {
+        ui.memory_mut(|m| {
+            m.set_focus_lock_filter(
+                term_id,
+                EventFilter {
+                    tab: true,
+                    horizontal_arrows: true,
+                    vertical_arrows: true,
+                    escape: true,
+                },
+            );
+        });
+    }
+
     // Handle keyboard & clipboard when focused and no modal is open.
     let mut key_activity = false;
-    if !modal_open && has_focus {
+    if has_focus {
         let events = ui.input(|i| i.events.clone());
         for ev in events {
             match ev {
                 Event::Text(text) => {
-                    let ctrl = ui.input(|i| i.modifiers.ctrl && !i.modifiers.alt);
-                    if !ctrl && !text.is_empty() {
+                    if !text.is_empty() && !text.chars().all(char::is_control) {
                         tab.session.write_bytes(text.as_bytes());
                         tab.selection = None;
                         key_activity = true;
@@ -530,6 +534,16 @@ fn render_terminal_canvas(
     // ── Paint terminal grid (1 LayoutJob per row) ──────────────────────────────
     let painter = ui.painter_at(canvas_rect);
     painter.rect_filled(canvas_rect, Rounding::ZERO, TERM_BG);
+    let border_color = if has_focus {
+        FOCUS_BORDER
+    } else {
+        UNFOCUS_BORDER
+    };
+    painter.rect_stroke(
+        canvas_rect.shrink(0.5_f32),
+        Rounding::ZERO,
+        Stroke::new(1.0_f32, border_color),
+    );
 
     let sel_norm = tab.selection.map(normalize_selection);
 
@@ -622,41 +636,40 @@ fn render_terminal_canvas(
             egui::vec2(char_w, row_h),
         );
 
-        if has_focus {
-            if !window_focused {
-                painter.rect_stroke(
-                    cursor_rect,
-                    Rounding::ZERO,
-                    Stroke::new(1.0_f32, cursor_unfocused_color()),
-                );
-            } else {
-                let elapsed = (now - last_activity).max(0.0);
-                let phase = (elapsed / CARET_BLINK_SECS) as u64;
-                let visible = phase % 2 == 0;
-                let wait_secs =
-                    (CARET_BLINK_SECS - (elapsed % CARET_BLINK_SECS)).clamp(0.016, CARET_BLINK_SECS);
-                ui.ctx()
-                    .request_repaint_after(Duration::from_secs_f64(wait_secs));
+        if has_focus && window_focused {
+            let elapsed = (now - last_activity).max(0.0);
+            let phase = (elapsed / CARET_BLINK_SECS) as u64;
+            let visible = phase % 2 == 0;
+            let wait_secs =
+                (CARET_BLINK_SECS - (elapsed % CARET_BLINK_SECS)).clamp(0.016, CARET_BLINK_SECS);
+            ui.ctx()
+                .request_repaint_after(Duration::from_secs_f64(wait_secs));
 
-                if visible {
-                    painter.rect_filled(cursor_rect, Rounding::ZERO, CURSOR_BG);
-                    if let Some(ch) = snap
-                        .plain_lines
-                        .get(cur_r as usize)
-                        .and_then(|l| l.chars().nth(cur_c as usize))
-                    {
-                        if ch != ' ' {
-                            painter.text(
-                                cursor_rect.left_top(),
-                                egui::Align2::LEFT_TOP,
-                                ch.to_string(),
-                                font_id,
-                                CURSOR_FG,
-                            );
-                        }
+            if visible {
+                painter.rect_filled(cursor_rect, Rounding::ZERO, CURSOR_BG);
+                if let Some(ch) = snap
+                    .plain_lines
+                    .get(cur_r as usize)
+                    .and_then(|l| l.chars().nth(cur_c as usize))
+                {
+                    if ch != ' ' {
+                        painter.text(
+                            cursor_rect.left_top(),
+                            egui::Align2::LEFT_TOP,
+                            ch.to_string(),
+                            font_id,
+                            CURSOR_FG,
+                        );
                     }
                 }
             }
+        } else {
+            // Unfocused canvas or unfocused OS window: draw static hollow cursor, zero repaints.
+            painter.rect_stroke(
+                cursor_rect,
+                Rounding::ZERO,
+                Stroke::new(1.0_f32, cursor_unfocused_color()),
+            );
         }
     }
 

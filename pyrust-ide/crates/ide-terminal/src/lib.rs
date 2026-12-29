@@ -84,14 +84,18 @@ mod tests {
         assert_eq!(normalize_paste_bytes("a\r\nb\nc"), b"a\rb\rc");
     }
 
-    #[test]
-    fn live_pty_spawns_echoes_and_kills_cleanly() {
-        let shells = detect_available_shells();
-        let profile = shells
-            .iter()
-            .find(|s| s.kind == ShellKind::Cmd)
-            .unwrap_or(&shells[0]);
+    fn wait_for_text(session: &TerminalSession, needle: &str, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            if session.contents_text().contains(needle) {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(40));
+        }
+        false
+    }
 
+    fn verify_shell_roundtrip(profile: &ShellProfile) {
         let env = TerminalEnvConfig {
             cwd: std::env::temp_dir(),
             python_env_root: None,
@@ -102,24 +106,54 @@ mod tests {
         let mut session =
             TerminalSession::spawn(profile, &env, 24, 80, repaint).expect("spawn live pty");
 
-        session.write_bytes(b"echo PYRUST_PTY_OK\r");
-        let deadline = Instant::now() + Duration::from_secs(8);
-        let mut saw_marker = false;
-        while Instant::now() < deadline {
-            if session.contents_text().contains("PYRUST_PTY_OK") {
-                saw_marker = true;
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(40));
-        }
+        // Wait briefly for the shell prompt before sending interactive input.
+        let _ = wait_for_text(&session, ">", Duration::from_secs(5));
 
-        let alive_before_kill = session.is_alive();
-        let captured = session.contents_text();
-        session.kill();
+        session.write_bytes(b"echo PYRUST_INPUT_OK\r");
+        let saw_echo = wait_for_text(&session, "PYRUST_INPUT_OK", Duration::from_secs(8));
+        let alive_before_bs = session.is_alive();
+        let captured_echo = session.contents_text();
         assert!(
-            saw_marker,
-            "expected PTY output to contain PYRUST_PTY_OK (alive={alive_before_kill}, shell={:?}, contents={captured:?})",
+            saw_echo,
+            "expected PTY output to contain PYRUST_INPUT_OK (alive={alive_before_bs}, shell={:?}, contents={captured_echo:?})",
             profile.program
         );
+
+        // Verify Backspace editing (`echo AB` + Backspace + `C\r` -> outputs `AC`, not `ABC`).
+        session.write_bytes(b"echo PYR_AB");
+        std::thread::sleep(Duration::from_millis(120));
+        session.send_key(TerminalKey::Backspace);
+        std::thread::sleep(Duration::from_millis(80));
+        session.write_bytes(b"C\r");
+        let saw_bs = wait_for_text(&session, "PYR_AC", Duration::from_secs(8));
+        let captured_bs = session.contents_text();
+        session.kill();
+        assert!(
+            saw_bs,
+            "expected Backspace edit to yield PYR_AC (shell={:?}, contents={captured_bs:?})",
+            profile.program
+        );
+    }
+
+    #[test]
+    fn live_pty_spawns_echoes_and_kills_cleanly() {
+        let shells = detect_available_shells();
+        let profile = shells
+            .iter()
+            .find(|s| s.kind == ShellKind::Cmd)
+            .unwrap_or(&shells[0]);
+        verify_shell_roundtrip(profile);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn live_pty_powershell_accepts_input_and_backspace() {
+        let shells = detect_available_shells();
+        if let Some(ps) = shells
+            .iter()
+            .find(|s| matches!(s.kind, ShellKind::PowerShell7 | ShellKind::WindowsPowerShell))
+        {
+            verify_shell_roundtrip(ps);
+        }
     }
 }

@@ -5,6 +5,7 @@ use std::ffi::{OsStr, OsString};
 use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
 
@@ -125,7 +126,8 @@ pub struct TerminalSession {
     size: (u16, u16),
     scrollback_offset: usize,
     master: Box<dyn MasterPty + Send>,
-    writer: Arc<Mutex<Box<dyn Write + Send>>>,
+    writer_tx: Sender<Vec<u8>>,
+    last_write_error: Arc<Mutex<Option<String>>>,
     child: Box<dyn Child + Send + Sync>,
     parser: Arc<Mutex<vt100::Parser>>,
     alive: Arc<AtomicBool>,
@@ -174,22 +176,45 @@ impl TerminalSession {
             .master
             .try_clone_reader()
             .map_err(|err| format!("Failed to clone PTY reader: {err}"))?;
-        let writer = Arc::new(Mutex::new(
-            pair.master
-                .take_writer()
-                .map_err(|err| format!("Failed to take PTY writer: {err}"))?,
-        ));
+        let mut writer = pair
+            .master
+            .take_writer()
+            .map_err(|err| format!("Failed to take PTY writer: {err}"))?;
+
+        // Dedicated non-blocking writer thread serializes user input and ConPTY DSR replies
+        // so the UI thread never blocks even if the PTY pipe buffer temporarily fills.
+        let (writer_tx, writer_rx) = mpsc::channel::<Vec<u8>>();
+        let last_write_error: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let write_err_bg = Arc::clone(&last_write_error);
+        let alive = Arc::new(AtomicBool::new(true));
+        let alive_writer = Arc::clone(&alive);
+        let repaint_writer = Arc::clone(&repaint);
+        thread::Builder::new()
+            .name("ide-pty-writer".into())
+            .spawn(move || {
+                while let Ok(bytes) = writer_rx.recv() {
+                    if let Err(err) = writer.write_all(&bytes).and_then(|()| writer.flush()) {
+                        if let Ok(mut slot) = write_err_bg.lock() {
+                            *slot = Some(format!("Terminal write error: {err}"));
+                        }
+                        alive_writer.store(false, Ordering::Release);
+                        repaint_writer();
+                        break;
+                    }
+                }
+            })
+            .map_err(|err| format!("Failed to spawn PTY writer thread: {err}"))?;
 
         let parser = Arc::new(Mutex::new(vt100::Parser::new(
             rows,
             cols,
             DEFAULT_SCROLLBACK_LINES,
         )));
-        let alive = Arc::new(AtomicBool::new(true));
 
         let parser_bg = Arc::clone(&parser);
-        let writer_bg = Arc::clone(&writer);
+        let writer_tx_bg = writer_tx.clone();
         let alive_bg = Arc::clone(&alive);
+        let repaint_reader = Arc::clone(&repaint);
         thread::Builder::new()
             .name("ide-pty-reader".into())
             .spawn(move || {
@@ -209,26 +234,21 @@ impl TerminalSession {
                             };
                             // Reply to Windows ConPTY `PSUEDOCONSOLE_INHERIT_CURSOR` DSR (`\x1b[6n`)
                             // so conhost does not block waiting for a cursor position report.
-                            if reply_dsr || reply_ok {
-                                if let Ok(mut w) = writer_bg.lock() {
-                                    if let Some((row, col)) = cursor_pos {
-                                        let resp = format!("\x1b[{};{}R", row + 1, col + 1);
-                                        let _ = w.write_all(resp.as_bytes());
-                                    }
-                                    if reply_ok {
-                                        let _ = w.write_all(b"\x1b[0n");
-                                    }
-                                    let _ = w.flush();
-                                }
+                            if let Some((row, col)) = cursor_pos {
+                                let resp = format!("\x1b[{};{}R", row + 1, col + 1);
+                                let _ = writer_tx_bg.send(resp.into_bytes());
                             }
-                            repaint();
+                            if reply_ok {
+                                let _ = writer_tx_bg.send(b"\x1b[0n".to_vec());
+                            }
+                            repaint_reader();
                         }
                         Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
                         Err(_) => break,
                     }
                 }
                 alive_bg.store(false, Ordering::Release);
-                repaint();
+                repaint_reader();
             })
             .map_err(|err| format!("Failed to spawn PTY reader thread: {err}"))?;
 
@@ -239,7 +259,8 @@ impl TerminalSession {
             size: (rows, cols),
             scrollback_offset: 0,
             master: pair.master,
-            writer,
+            writer_tx,
+            last_write_error,
             child,
             parser,
             alive,
@@ -262,6 +283,13 @@ impl TerminalSession {
         self.alive.load(Ordering::Acquire)
     }
 
+    pub fn take_write_error(&self) -> Option<String> {
+        self.last_write_error
+            .lock()
+            .ok()
+            .and_then(|mut slot| slot.take())
+    }
+
     pub fn write_bytes(&mut self, data: &[u8]) {
         if data.is_empty() || !self.is_alive() {
             return;
@@ -269,9 +297,11 @@ impl TerminalSession {
         if self.scrollback_offset != 0 {
             self.scroll_to_bottom();
         }
-        if let Ok(mut w) = self.writer.lock() {
-            let _ = w.write_all(data);
-            let _ = w.flush();
+        if self.writer_tx.send(data.to_vec()).is_err() {
+            if let Ok(mut slot) = self.last_write_error.lock() {
+                *slot = Some("Terminal input channel is closed.".to_owned());
+            }
+            self.alive.store(false, Ordering::Release);
         }
     }
 
@@ -332,10 +362,7 @@ impl TerminalSession {
         // Send Ctrl+L on shells that handle it cleanly (PSReadLine / bash / zsh).
         // Avoid sending raw `\x0c` to cmd.exe where it can echo as `^L`.
         if self.is_alive() && self.profile.kind != crate::shell::ShellKind::Cmd {
-            if let Ok(mut w) = self.writer.lock() {
-                let _ = w.write_all(b"\x0c");
-                let _ = w.flush();
-            }
+            let _ = self.writer_tx.send(b"\x0c".to_vec());
         }
     }
 
