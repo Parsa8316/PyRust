@@ -1,4 +1,6 @@
-use crate::dock::{create_default_layout, DockActions, IdeTab, IdeTabViewer, TerminalEntry};
+use crate::dock::{
+    create_default_layout, insert_editor_tab, DockActions, IdeTab, IdeTabViewer, TerminalEntry,
+};
 use crate::editor_view::{
     AutocompleteAction, AutocompletePopupState, FindBarState, DEFAULT_EDITOR_FONT_SIZE,
     MAX_EDITOR_FONT_SIZE, MIN_EDITOR_FONT_SIZE,
@@ -9,7 +11,7 @@ use crate::project_tree::ProjectTree;
 use crate::quick_open::{show_quick_open, PaletteMode, QuickOpenAction, QuickOpenState};
 use crossbeam_channel::{Receiver, Sender};
 use egui::{Color32, RichText};
-use egui_dock::{DockArea, DockState, Style, SurfaceIndex};
+use egui_dock::{DockArea, DockState, Style};
 use ide_core::{
     BackendCommand, BackendEvent, DefinitionLocation, Diagnostic, InterpreterEnv, QuickOpenMode,
 };
@@ -227,6 +229,13 @@ impl PyRustApp {
                 .collect();
             self.recent_files
                 .retain(|p| p.starts_with(&norm_folder) || open_paths.contains(p));
+            let has_open_editor = self
+                .documents
+                .keys()
+                .any(|id| self.dock_state.find_tab(&IdeTab::Editor(*id)).is_some());
+            if !has_open_editor {
+                self.dock_state = create_default_layout(None);
+            }
             self.refresh_run_configs(None);
             self.status_text = format!("Opened workspace: {}", norm_folder.display());
             let _ = self
@@ -772,31 +781,7 @@ impl PyRustApp {
     }
 
     fn push_editor_tab(&mut self, doc_id: u64) {
-        let existing_editor_leaf = self
-            .documents
-            .keys()
-            .filter(|&&id| id != doc_id)
-            .find_map(|&id| self.dock_state.find_tab(&IdeTab::Editor(id)))
-            .map(|(surface, node, _)| (surface, node));
-
-        if let Some((surface, node)) = existing_editor_leaf {
-            self.dock_state
-                .set_focused_node_and_surface((surface, node));
-            self.dock_state.push_to_focused_leaf(IdeTab::Editor(doc_id));
-        } else if let Some((surface, tree_node, _)) = self.dock_state.find_tab(&IdeTab::ProjectTree)
-        {
-            if surface == SurfaceIndex::main() {
-                self.dock_state.main_surface_mut().split_right(
-                    tree_node,
-                    0.22,
-                    vec![IdeTab::Editor(doc_id)],
-                );
-            } else {
-                self.dock_state.push_to_focused_leaf(IdeTab::Editor(doc_id));
-            }
-        } else {
-            self.dock_state.push_to_focused_leaf(IdeTab::Editor(doc_id));
-        }
+        insert_editor_tab(&mut self.dock_state, doc_id, self.documents.keys().copied());
     }
 
     fn save_active_document(&mut self) {
@@ -1046,6 +1031,7 @@ impl PyRustApp {
 
                         if let Some(entry) = created.entry_file {
                             if let Some(doc_id) = self.open_file(entry) {
+                                self.dock_state = create_default_layout(Some(doc_id));
                                 self.pending_focus_doc = Some(doc_id);
                             }
                         }

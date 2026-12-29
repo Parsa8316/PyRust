@@ -4,7 +4,7 @@ use crate::editor_view::{
 use crate::notebook_view::{show_notebook_editor, NotebookAction};
 use crate::project_tree::ProjectTree;
 use egui::{Color32, RichText};
-use egui_dock::{DockState, NodeIndex, TabViewer};
+use egui_dock::{DockState, NodeIndex, SurfaceIndex, TabViewer};
 use ide_core::{DefinitionLocation, Diagnostic, DiagnosticSeverity};
 use ide_editor::OpenDocument;
 use ide_runtime::TerminalLineKind;
@@ -51,21 +51,86 @@ pub struct DockActions {
 }
 
 pub fn create_default_layout(initial_doc_id: Option<u64>) -> DockState<IdeTab> {
-    let initial_tabs = match initial_doc_id {
-        Some(id) => vec![IdeTab::Editor(id)],
-        None => Vec::new(),
-    };
+    match initial_doc_id {
+        Some(id) => {
+            let mut dock_state = DockState::new(vec![IdeTab::Editor(id)]);
+            let surface = dock_state.main_surface_mut();
 
-    let mut dock_state = DockState::new(initial_tabs);
-    let surface = dock_state.main_surface_mut();
+            let [center, _left] =
+                surface.split_left(NodeIndex::root(), 0.22_f32, vec![IdeTab::ProjectTree]);
 
-    let [center, _left] =
-        surface.split_left(NodeIndex::root(), 0.22_f32, vec![IdeTab::ProjectTree]);
+            let [_center, _bottom] =
+                surface.split_below(center, 0.75_f32, vec![IdeTab::Terminal, IdeTab::Problems]);
 
-    let [_center, _bottom] =
-        surface.split_below(center, 0.75_f32, vec![IdeTab::Terminal, IdeTab::Problems]);
+            dock_state
+        }
+        None => {
+            let mut dock_state = DockState::new(vec![IdeTab::Terminal, IdeTab::Problems]);
+            let surface = dock_state.main_surface_mut();
 
-    dock_state
+            let [_right, _left] =
+                surface.split_left(NodeIndex::root(), 0.22_f32, vec![IdeTab::ProjectTree]);
+
+            dock_state
+        }
+    }
+}
+
+pub fn insert_editor_tab(
+    dock_state: &mut DockState<IdeTab>,
+    doc_id: u64,
+    existing_editor_ids: impl IntoIterator<Item = u64>,
+) {
+    let existing_editor_leaf = existing_editor_ids
+        .into_iter()
+        .filter(|&id| id != doc_id)
+        .find_map(|id| dock_state.find_tab(&IdeTab::Editor(id)))
+        .map(|(surface, node, _)| (surface, node));
+
+    if let Some((surface, node)) = existing_editor_leaf {
+        dock_state.set_focused_node_and_surface((surface, node));
+        dock_state.push_to_focused_leaf(IdeTab::Editor(doc_id));
+        return;
+    }
+
+    // Prefer splitting vertically above Terminal/Problems on the main surface so the
+    // new editor gets ~75% height above the bottom panel while leaving Project untouched.
+    // Note: in egui_dock 0.14, `Node::Vertical.fraction` is always the TOP child's share
+    // (`parent.left()`), and `split_above` places the new node at `parent.left()` without
+    // inverting `fraction` (even though its doc comment says it is the old node's share).
+    let bottom_node_main = dock_state
+        .find_tab(&IdeTab::Terminal)
+        .filter(|(surface, _, _)| *surface == SurfaceIndex::main())
+        .or_else(|| {
+            dock_state
+                .find_tab(&IdeTab::Problems)
+                .filter(|(surface, _, _)| *surface == SurfaceIndex::main())
+        })
+        .map(|(_, node, _)| node);
+
+    if let Some(bottom_node) = bottom_node_main {
+        let [_bottom, editor_node] = dock_state.main_surface_mut().split_above(
+            bottom_node,
+            0.75_f32,
+            vec![IdeTab::Editor(doc_id)],
+        );
+        dock_state.set_focused_node_and_surface((SurfaceIndex::main(), editor_node));
+        return;
+    }
+
+    if let Some((surface, tree_node, _)) = dock_state.find_tab(&IdeTab::ProjectTree) {
+        if surface == SurfaceIndex::main() {
+            let [_left, editor_node] = dock_state.main_surface_mut().split_right(
+                tree_node,
+                0.22_f32,
+                vec![IdeTab::Editor(doc_id)],
+            );
+            dock_state.set_focused_node_and_surface((SurfaceIndex::main(), editor_node));
+            return;
+        }
+    }
+
+    dock_state.push_to_focused_leaf(IdeTab::Editor(doc_id));
 }
 
 pub struct IdeTabViewer<'a> {
@@ -304,6 +369,83 @@ impl TabViewer for IdeTabViewer<'_> {
                         }
                     });
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{create_default_layout, insert_editor_tab, IdeTab};
+    use egui_dock::{Node, SurfaceIndex};
+
+    #[test]
+    fn reopening_editor_after_closing_last_tab_splits_above_terminal() {
+        let mut dock = create_default_layout(Some(1));
+        let editor_loc = dock
+            .find_tab(&IdeTab::Editor(1))
+            .expect("initial editor tab should exist");
+        dock.remove_tab(editor_loc);
+
+        assert!(dock.find_tab(&IdeTab::Editor(1)).is_none());
+
+        insert_editor_tab(&mut dock, 2, std::iter::empty());
+
+        let (proj_surface, proj_node, _) = dock
+            .find_tab(&IdeTab::ProjectTree)
+            .expect("project tree should exist");
+        let (ed_surface, ed_node, _) = dock
+            .find_tab(&IdeTab::Editor(2))
+            .expect("new editor tab should exist");
+        let (term_surface, term_node, _) = dock
+            .find_tab(&IdeTab::Terminal)
+            .expect("terminal tab should exist");
+
+        assert_eq!(proj_surface, SurfaceIndex::main());
+        assert_eq!(ed_surface, SurfaceIndex::main());
+        assert_eq!(term_surface, SurfaceIndex::main());
+
+        // Editor and Terminal must share the same parent vertical split, with Editor on top (left)
+        // receiving 75% height and Terminal on bottom (right) receiving 25% height.
+        let ed_parent = ed_node.parent().expect("editor must have parent split");
+        assert_eq!(Some(ed_parent), term_node.parent());
+        assert_eq!(ed_node, ed_parent.left());
+        assert_eq!(term_node, ed_parent.right());
+        match dock.main_surface()[ed_parent] {
+            Node::Vertical { fraction, .. } => {
+                assert!((fraction - 0.75_f32).abs() < f32::EPSILON);
+            }
+            ref other => panic!("expected vertical split above terminal, got {other:?}"),
+        }
+
+        // ProjectTree must remain directly on the left of the root horizontal split (22% width).
+        let proj_parent = proj_node.parent().expect("project tree must have parent");
+        assert_eq!(proj_parent, ed_parent.parent().expect("vertical split must sit under root"));
+        assert_eq!(proj_node, proj_parent.left());
+        assert_eq!(ed_parent, proj_parent.right());
+        match dock.main_surface()[proj_parent] {
+            Node::Horizontal { fraction, .. } => {
+                assert!((fraction - 0.22_f32).abs() < f32::EPSILON);
+            }
+            ref other => panic!("expected root horizontal split, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn default_layout_without_editor_inserts_first_editor_above_terminal() {
+        let mut dock = create_default_layout(None);
+        insert_editor_tab(&mut dock, 7, std::iter::empty());
+
+        let (_, ed_node, _) = dock.find_tab(&IdeTab::Editor(7)).unwrap();
+        let (_, term_node, _) = dock.find_tab(&IdeTab::Terminal).unwrap();
+        let parent = ed_node.parent().unwrap();
+        assert_eq!(Some(parent), term_node.parent());
+        assert_eq!(ed_node, parent.left());
+        assert_eq!(term_node, parent.right());
+        match dock.main_surface()[parent] {
+            Node::Vertical { fraction, .. } => {
+                assert!((fraction - 0.75_f32).abs() < f32::EPSILON);
+            }
+            ref other => panic!("expected vertical split, got {other:?}"),
         }
     }
 }

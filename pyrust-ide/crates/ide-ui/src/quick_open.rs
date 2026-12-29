@@ -136,11 +136,12 @@ pub fn parse_palette_input(raw: &str) -> (PaletteMode, &str) {
 
 fn should_close_on_backdrop_click(
     just_opened: bool,
-    raw_backdrop_clicked: bool,
+    popup_open: bool,
+    primary_pressed: bool,
     interact_pos: Option<Pos2>,
     card_rect: Option<Rect>,
 ) -> bool {
-    if just_opened || !raw_backdrop_clicked {
+    if just_opened || popup_open || !primary_pressed {
         return false;
     }
     match (interact_pos, card_rect) {
@@ -166,10 +167,11 @@ pub fn show_quick_open(
     }
     state.was_window_focused = window_focused;
 
+    let popup_open = ctx.memory(|m| m.any_popup_open());
     // Consume palette navigation keys BEFORE rendering TextEdit so no keystrokes leak or steal focus.
     let (escape, up, down, enter) = ctx.input_mut(|i| {
         (
-            i.consume_key(egui::Modifiers::NONE, Key::Escape),
+            !popup_open && i.consume_key(egui::Modifiers::NONE, Key::Escape),
             i.consume_key(egui::Modifiers::NONE, Key::ArrowUp),
             i.consume_key(egui::Modifiers::NONE, Key::ArrowDown),
             i.consume_key(egui::Modifiers::NONE, Key::Enter),
@@ -179,26 +181,12 @@ pub fn show_quick_open(
         return QuickOpenAction::Close;
     }
 
-    // Place backdrop strictly below `Order::Foreground` so clicking it can never promote it over the modal.
-    let mut raw_backdrop_clicked = false;
-    let backdrop_resp = egui::Area::new(Id::new("pyrust_quick_open_backdrop"))
-        .order(Order::Middle)
-        .fixed_pos(screen.min)
-        .show(ctx, |ui| {
-            let (rect, resp) = ui.allocate_exact_size(screen.size(), Sense::click_and_drag());
-            ui.painter().rect_filled(
-                rect,
-                Rounding::ZERO,
-                Color32::from_rgba_unmultiplied(10, 12, 16, 130),
-            );
-            raw_backdrop_clicked = resp.clicked();
-        });
-    let _ = backdrop_resp;
-
+    let primary_pressed = ctx.input(|i| i.pointer.primary_pressed());
     let interact_pos = ctx.input(|i| i.pointer.interact_pos());
     if should_close_on_backdrop_click(
         state.just_opened,
-        raw_backdrop_clicked,
+        popup_open,
+        primary_pressed,
         interact_pos,
         state.last_card_rect,
     ) {
@@ -251,22 +239,50 @@ pub fn show_quick_open(
         }
     }
 
-    let modal_area_resp = egui::Area::new(Id::new("pyrust_quick_open_modal"))
+    // Single fullscreen `Order::Foreground` area paints the backdrop behind the card so
+    // the backdrop can never cover the modal and no `move_to_top` call is needed.
+    let mut rendered_card_rect = None;
+    egui::Area::new(Id::new("pyrust_quick_open_modal"))
         .order(Order::Foreground)
-        .fixed_pos(Pos2::new(modal_x, modal_y))
+        .fixed_pos(screen.min)
+        .interactable(true)
         .show(ctx, |ui| {
-            egui::Frame::none()
-                .fill(MODAL_BG)
-                .stroke(Stroke::new(1.0_f32, MODAL_BORDER))
-                .rounding(Rounding::same(6.0_f32))
-                .shadow(egui::epaint::Shadow {
-                    offset: egui::vec2(0.0_f32, 10.0_f32),
-                    blur: 24.0_f32,
-                    spread: 0.0_f32,
-                    color: Color32::from_rgba_unmultiplied(0, 0, 0, 140),
-                })
-                .inner_margin(Margin::same(10.0_f32))
-                .show(ui, |ui| {
+            ui.set_min_size(screen.size());
+            ui.set_max_size(screen.size());
+            ui.painter().rect_filled(
+                screen,
+                Rounding::ZERO,
+                Color32::from_rgba_unmultiplied(10, 12, 16, 130),
+            );
+            ui.interact(
+                screen,
+                Id::new("pyrust_quick_open_backdrop_sink"),
+                Sense::click_and_drag(),
+            );
+
+            let card_bounds = Rect::from_min_max(
+                Pos2::new(modal_x, modal_y),
+                Pos2::new(modal_x + modal_width, (screen.bottom() - 16.0_f32).max(modal_y + 120.0_f32)),
+            );
+            let mut card_ui = ui.new_child(
+                egui::UiBuilder::new()
+                    .max_rect(card_bounds)
+                    .layout(egui::Layout::top_down(egui::Align::Min)),
+            );
+
+            rendered_card_rect = Some(
+                egui::Frame::none()
+                    .fill(MODAL_BG)
+                    .stroke(Stroke::new(1.0_f32, MODAL_BORDER))
+                    .rounding(Rounding::same(6.0_f32))
+                    .shadow(egui::epaint::Shadow {
+                        offset: egui::vec2(0.0_f32, 10.0_f32),
+                        blur: 24.0_f32,
+                        spread: 0.0_f32,
+                        color: Color32::from_rgba_unmultiplied(0, 0, 0, 140),
+                    })
+                    .inner_margin(Margin::same(10.0_f32))
+                    .show(&mut card_ui, |ui| {
                     ui.set_width(modal_width - 20.0_f32);
                     ui.spacing_mut().item_spacing.y = 8.0_f32;
 
@@ -479,14 +495,13 @@ pub fn show_quick_open(
                                 state.scroll_to_selected = false;
                             });
                     }
-                })
-                .response
-                .rect
+                    })
+                    .response
+                    .rect,
+            );
         });
 
-    // Always force the modal card strictly to the top of `Order::Foreground`.
-    ctx.move_to_top(modal_area_resp.response.layer_id);
-    state.last_card_rect = Some(modal_area_resp.inner);
+    state.last_card_rect = rendered_card_rect;
     state.just_opened = false;
 
     if let Some(mode) = switch_to_mode {
@@ -749,11 +764,20 @@ mod tests {
 
         assert!(!should_close_on_backdrop_click(
             true,
+            false,
             true,
             Some(outside),
             Some(card)
         ));
         assert!(!should_close_on_backdrop_click(
+            false,
+            true,
+            true,
+            Some(outside),
+            Some(card)
+        ));
+        assert!(!should_close_on_backdrop_click(
+            false,
             false,
             true,
             Some(inside),
@@ -762,16 +786,19 @@ mod tests {
         assert!(!should_close_on_backdrop_click(
             false,
             false,
+            false,
             Some(outside),
             Some(card)
         ));
         assert!(!should_close_on_backdrop_click(
+            false,
             false,
             true,
             Some(outside),
             None
         ));
         assert!(should_close_on_backdrop_click(
+            false,
             false,
             true,
             Some(outside),
