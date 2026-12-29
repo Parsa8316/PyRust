@@ -13,7 +13,6 @@ members = [
 version = "0.1.0"
 edition = "2021"
 
-
 [workspace.dependencies]
 # لایه UI (نسخه‌ها باید دقیقاً هم‌تراز بمانند)
 eframe = { version = "0.29", default-features = false, features = [
