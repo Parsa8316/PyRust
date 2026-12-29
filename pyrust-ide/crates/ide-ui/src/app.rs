@@ -11,6 +11,10 @@ use crate::new_project::{show_new_project_modal, EnvMode, NewProjectAction, NewP
 use crate::notebook_view::NotebookAction;
 use crate::project_tree::{GitTreeDecorations, ProjectTree, ProjectTreeAction};
 use crate::quick_open::{show_quick_open, PaletteMode, QuickOpenAction, QuickOpenState};
+use crate::search_view::{
+    show_replace_all_confirm_modal, ReplaceAllConfirmState, ReplaceConfirmAction,
+    SearchPanelState, SearchViewAction,
+};
 use crate::terminal_view::TerminalManager;
 use crate::tree_dialog::{show_tree_dialog, TreeDialogAction, TreeDialogState};
 use crossbeam_channel::{Receiver, Sender};
@@ -35,6 +39,9 @@ use ide_runtime::{
     probe_interpreter_env_async, InterpreterKind, KernelOutput, NotebookKernel, ProjectTemplate,
     PythonInterpreter, RepaintFn, RunConfig, RuntimeEvent, ScriptRunner, ScriptTarget,
     TerminalLineKind,
+};
+use ide_search::{
+    replace_in_text, replace_single_range, SearchCommand, SearchEvent, SearchOptions, SearchWorker,
 };
 use ide_terminal::TerminalEnvConfig;
 use std::collections::{HashMap, HashSet};
@@ -65,6 +72,10 @@ pub struct PyRustApp {
     git_panel_state: GitPanelState,
     git_publish: Option<GitPublishState>,
     git_tree_decorations: GitTreeDecorations,
+    search_worker: SearchWorker,
+    search_state: SearchPanelState,
+    replace_confirm: Option<ReplaceAllConfirmState>,
+    pending_replace_open_totals: Option<(usize, usize)>,
     autocomplete: Option<AutocompletePopupState>,
     find_bar: Option<FindBarState>,
     quick_open: Option<QuickOpenState>,
@@ -137,6 +148,7 @@ impl PyRustApp {
 
         let git_worker = GitWorker::spawn(Arc::clone(&repaint));
         git_worker.send(GitCommand::SetWorkspace(initial_dir.clone()));
+        let search_worker = SearchWorker::spawn(Arc::clone(&repaint));
 
         Self {
             dock_state: create_default_layout(Some(1)),
@@ -152,6 +164,10 @@ impl PyRustApp {
             git_panel_state: GitPanelState::default(),
             git_publish: None,
             git_tree_decorations: GitTreeDecorations::default(),
+            search_worker,
+            search_state: SearchPanelState::default(),
+            replace_confirm: None,
+            pending_replace_open_totals: None,
             autocomplete: None,
             find_bar: None,
             quick_open: None,
@@ -443,6 +459,9 @@ impl PyRustApp {
             self.close_quick_open(true);
             self.git_publish = None;
             self.tree_dialog = None;
+            self.replace_confirm = None;
+            self.search_worker.send(SearchCommand::Cancel);
+            self.search_state.reset_for_workspace();
             self.dismiss_autocomplete(None);
             let open_paths: HashSet<PathBuf> = self
                 .documents
@@ -1246,6 +1265,9 @@ impl PyRustApp {
                         self.git_panel_state.reset_for_workspace();
                         self.git_publish = None;
                         self.tree_dialog = None;
+                        self.replace_confirm = None;
+                        self.search_worker.send(SearchCommand::Cancel);
+                        self.search_state.reset_for_workspace();
                         self.autocomplete = None;
                         self.find_bar = None;
                         self.quick_open = None;
@@ -1431,6 +1453,58 @@ impl PyRustApp {
                 }
             }
         }
+
+        while let Ok(event) = self.search_worker.try_recv() {
+            match event {
+                SearchEvent::Searching { request_id } => {
+                    if request_id == self.search_state.latest_request_id {
+                        self.search_state.searching = true;
+                    }
+                }
+                SearchEvent::Results(summary) => {
+                    self.search_state.apply_summary(summary);
+                }
+                SearchEvent::ReplaceFinished {
+                    files_changed,
+                    replacements,
+                    errors,
+                } => {
+                    let (open_files, open_reps) =
+                        self.pending_replace_open_totals.take().unwrap_or((0, 0));
+                    let total_files = open_files + files_changed;
+                    let total_reps = open_reps + replacements;
+                    let msg = if errors.is_empty() {
+                        format!(
+                            "Replaced {total_reps} occurrence{} in {total_files} file{}",
+                            if total_reps == 1 { "" } else { "s" },
+                            if total_files == 1 { "" } else { "s" }
+                        )
+                    } else {
+                        for err in &errors {
+                            self.push_terminal(
+                                TerminalLineKind::Stderr,
+                                format!("[search] {err}"),
+                            );
+                        }
+                        format!(
+                            "Replaced {total_reps} occurrence(s) in {total_files} file(s) ({} error(s))",
+                            errors.len()
+                        )
+                    };
+                    self.search_state.last_feedback = Some((errors.is_empty(), msg.clone()));
+                    self.status_text = msg;
+                    if files_changed > 0 || open_files > 0 {
+                        let _ = self
+                            .cmd_tx
+                            .send(BackendCommand::OpenWorkspace(self.workspace_root.clone()));
+                        self.git_worker.send(GitCommand::Refresh);
+                    }
+                    if !self.search_state.options.query.is_empty() {
+                        self.trigger_project_search();
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -1442,6 +1516,7 @@ impl eframe::App for PyRustApp {
         if self.new_project.is_none()
             && self.git_publish.is_none()
             && self.tree_dialog.is_none()
+            && self.replace_confirm.is_none()
             && ctx.input_mut(|i| {
                 i.consume_key(
                     egui::Modifiers::COMMAND | egui::Modifiers::ALT,
@@ -1453,9 +1528,27 @@ impl eframe::App for PyRustApp {
         }
 
         // میانبرهای سراسری Quick Open & Navigation (only when other modals are closed)
-        if self.new_project.is_none() && self.git_publish.is_none() && self.tree_dialog.is_none() {
+        if self.new_project.is_none()
+            && self.git_publish.is_none()
+            && self.tree_dialog.is_none()
+            && self.replace_confirm.is_none()
+        {
             if ctx.input_mut(|i| i.consume_key(egui::Modifiers::ALT, egui::Key::F12)) {
                 self.open_interactive_terminal();
+            } else if ctx.input_mut(|i| {
+                i.consume_key(
+                    egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
+                    egui::Key::F,
+                )
+            }) {
+                self.open_search_panel(false);
+            } else if ctx.input_mut(|i| {
+                i.consume_key(
+                    egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
+                    egui::Key::R,
+                )
+            }) {
+                self.open_search_panel(true);
             } else if ctx.input_mut(|i| {
                 i.consume_key(egui::Modifiers::COMMAND, egui::Key::P)
                     || i.consume_key(
@@ -1483,7 +1576,8 @@ impl eframe::App for PyRustApp {
         let modal_open = self.quick_open.is_some()
             || self.new_project.is_some()
             || self.git_publish.is_some()
-            || self.tree_dialog.is_some();
+            || self.tree_dialog.is_some()
+            || self.replace_confirm.is_some();
 
         // میانبرهای سراسری
         if !modal_open {
@@ -1760,6 +1854,26 @@ impl eframe::App for PyRustApp {
             }
         }
 
+        // Render Replace All confirmation modal BEFORE DockArea with strict single-area z-order.
+        if let Some(mut rc_state) = self.replace_confirm.take() {
+            match show_replace_all_confirm_modal(ctx, &mut rc_state) {
+                ReplaceConfirmAction::None => {
+                    self.replace_confirm = Some(rc_state);
+                }
+                ReplaceConfirmAction::Cancel => {
+                    ctx.request_repaint();
+                }
+                ReplaceConfirmAction::Confirm {
+                    target_files,
+                    options,
+                    replacement,
+                } => {
+                    self.execute_replace_targets(target_files, options, replacement);
+                    ctx.request_repaint();
+                }
+            }
+        }
+
         let script_running = self.script_runner.is_running();
 
         // ۱. نوار منو و نوار ابزار اجرا (شبیه PyCharm)
@@ -1837,6 +1951,15 @@ impl eframe::App for PyRustApp {
                     if ui.button("File Structure... (Ctrl+F12)").clicked() {
                         ui.close_menu();
                         self.open_quick_open(PaletteMode::DocumentSymbols);
+                    }
+                    ui.separator();
+                    if ui.button("Find in Files... (Ctrl+Shift+F)").clicked() {
+                        ui.close_menu();
+                        self.open_search_panel(false);
+                    }
+                    if ui.button("Replace in Files... (Ctrl+Shift+R)").clicked() {
+                        ui.close_menu();
+                        self.open_search_panel(true);
                     }
                     ui.separator();
                     if ui.button("Go to Line... (Ctrl+G)").clicked() {
@@ -2065,6 +2188,7 @@ impl eframe::App for PyRustApp {
                     git_state: &mut self.git_panel_state,
                     git_snapshot: self.git_snapshot.as_ref(),
                     git_tree_decorations: &self.git_tree_decorations,
+                    search_state: &mut self.search_state,
                     autocomplete: self.autocomplete.as_ref(),
                     find_bar: &mut self.find_bar,
                     editor_font_size: self.editor_font_size,
@@ -2295,6 +2419,9 @@ impl eframe::App for PyRustApp {
                 }
             }
         }
+        if let Some(search_action) = actions.search_action {
+            self.handle_search_action(search_action);
+        }
         for tree_action in actions.tree_actions {
             self.handle_tree_action(ctx, tree_action);
         }
@@ -2309,6 +2436,7 @@ impl eframe::App for PyRustApp {
             kernel.shutdown();
         }
         self.terminal_manager.kill_all();
+        self.search_worker.send(SearchCommand::Shutdown);
         self.git_worker.send(GitCommand::Shutdown);
         let _ = self.cmd_tx.send(BackendCommand::Shutdown);
     }
@@ -2601,6 +2729,315 @@ impl PyRustApp {
             .send(BackendCommand::OpenWorkspace(self.workspace_root.clone()));
         self.git_worker.send(GitCommand::Refresh);
         self.refresh_run_configs(None);
+    }
+
+    fn open_search_panel(&mut self, replace_mode: bool) {
+        if let Some(loc) = self.dock_state.find_tab(&IdeTab::Search) {
+            self.dock_state.set_active_tab(loc);
+        }
+        self.search_state.replace_expanded = replace_mode;
+        self.search_state.focus_query_input = true;
+
+        let selected_query = self
+            .active_doc_id
+            .and_then(|id| self.documents.get(&id))
+            .and_then(|doc| match doc {
+                OpenDocument::Text(t) => t.selected_text(),
+                OpenDocument::Notebook(_) => None,
+            })
+            .filter(|s| !s.is_empty() && !s.contains('\n') && !s.contains('\r'));
+        if let Some(sel) = selected_query {
+            self.search_state.options.query = sel;
+            self.trigger_project_search();
+        }
+    }
+
+    fn collect_open_text_buffers(&self) -> HashMap<PathBuf, String> {
+        let mut buffers = HashMap::new();
+        for doc in self.documents.values() {
+            if let OpenDocument::Text(text_doc) = doc {
+                if let Some(path) = text_doc.path.as_ref() {
+                    buffers.insert(normalize_path(path), text_doc.to_string_content());
+                }
+            }
+        }
+        buffers
+    }
+
+    fn trigger_project_search(&mut self) {
+        if self.search_state.options.query.is_empty() {
+            self.search_worker.send(SearchCommand::Cancel);
+            self.search_state.searching = false;
+            self.search_state.summary = None;
+            self.search_state.selected_match = None;
+            return;
+        }
+        let req_id = self.next_request_id;
+        self.next_request_id += 1;
+        self.search_state.latest_request_id = req_id;
+        self.search_state.searching = true;
+        self.search_worker.send(SearchCommand::Search {
+            request_id: req_id,
+            workspace: self.workspace_root.clone(),
+            options: self.search_state.options.clone(),
+            open_buffers: self.collect_open_text_buffers(),
+        });
+    }
+
+    fn handle_search_action(&mut self, action: SearchViewAction) {
+        match action {
+            SearchViewAction::None => {}
+            SearchViewAction::RunSearch => {
+                self.trigger_project_search();
+            }
+            SearchViewAction::OpenMatch {
+                path,
+                line,
+                col_char,
+                match_len_chars,
+            } => {
+                if let Some(doc_id) = self.open_file(path) {
+                    if let Some(OpenDocument::Text(text_doc)) = self.documents.get_mut(&doc_id) {
+                        text_doc.set_cursor_line_col(line, col_char, false);
+                        if match_len_chars > 0 {
+                            text_doc.set_cursor_line_col(line, col_char + match_len_chars, true);
+                        }
+                        self.pending_focus_scroll = Some(doc_id);
+                        self.pending_focus_doc = Some(doc_id);
+                        self.autocomplete = None;
+                    }
+                }
+            }
+            SearchViewAction::ReplaceSingle { path, byte_range } => {
+                self.execute_replace_single(&path, byte_range);
+            }
+            SearchViewAction::ReplaceFile { path } => {
+                let opts = self.search_state.options.clone();
+                let replacement = self.search_state.replacement.clone();
+                self.execute_replace_targets(vec![path], opts, replacement);
+            }
+            SearchViewAction::RequestReplaceAll => {
+                if let Some(ref summary) = self.search_state.summary {
+                    if summary.error.is_none() && summary.total_matches > 0 {
+                        self.replace_confirm = Some(ReplaceAllConfirmState::from_summary(
+                            summary,
+                            self.search_state.options.clone(),
+                            self.search_state.replacement.clone(),
+                        ));
+                    }
+                }
+            }
+            SearchViewAction::FocusEditor => {
+                self.pending_focus_doc = self.active_doc_id;
+            }
+        }
+    }
+
+    fn execute_replace_single(&mut self, path: &Path, byte_range: (usize, usize)) {
+        let norm_path = normalize_path(path);
+        let opts = self.search_state.options.clone();
+        let replacement = self.search_state.replacement.clone();
+
+        let open_id = self.documents.iter().find_map(|(&id, doc)| {
+            doc.path()
+                .is_some_and(|p| normalize_path(p) == norm_path)
+                .then_some(id)
+        });
+
+        if let Some(doc_id) = open_id {
+            let sync_payload = if let Some(OpenDocument::Text(text_doc)) = self.documents.get_mut(&doc_id) {
+                if text_doc.read_only {
+                    self.search_state.last_feedback =
+                        Some((false, "Cannot replace inside a read-only file.".to_owned()));
+                    return;
+                }
+                let current = text_doc.to_string_content();
+                match replace_single_range(&current, byte_range, &opts, &replacement) {
+                    Ok(updated) => {
+                        if text_doc.replace_full_text(&updated) {
+                            Some((
+                                text_doc.path.clone(),
+                                text_doc.version,
+                                text_doc.is_python(),
+                                text_doc.to_string_content(),
+                            ))
+                        } else {
+                            None
+                        }
+                    }
+                    Err(err) => {
+                        self.search_state.last_feedback = Some((false, err.clone()));
+                        self.status_text = err;
+                        return;
+                    }
+                }
+            } else {
+                self.search_state.last_feedback =
+                    Some((false, "Cannot replace inside a notebook tab.".to_owned()));
+                return;
+            };
+
+            if let Some((path_opt, version, is_python, content)) = sync_payload {
+                if is_python {
+                    let _ = self.cmd_tx.send(BackendCommand::DocumentChanged {
+                        doc_id,
+                        path: path_opt.clone(),
+                        version,
+                        content: Arc::from(content.as_str()),
+                    });
+                }
+                if let Some(p) = path_opt {
+                    self.git_worker.send(GitCommand::ComputeGutterDiff {
+                        doc_id,
+                        version,
+                        path: p,
+                        content,
+                    });
+                }
+                self.search_state.last_feedback =
+                    Some((true, "Replaced 1 occurrence (undoable with Ctrl+Z).".to_owned()));
+                self.status_text = "Replaced 1 occurrence".to_owned();
+                self.trigger_project_search();
+            }
+            return;
+        }
+
+        // Closed file on disk: perform targeted single-range replacement.
+        let bytes = match std::fs::read(&norm_path) {
+            Ok(b) => b,
+            Err(e) => {
+                let err = format!("Cannot read '{}': {e}", norm_path.display());
+                self.search_state.last_feedback = Some((false, err.clone()));
+                self.status_text = err;
+                return;
+            }
+        };
+        if bytes.contains(&0) {
+            self.search_state.last_feedback =
+                Some((false, "Skipped binary file.".to_owned()));
+            return;
+        }
+        let Ok(text) = String::from_utf8(bytes) else {
+            self.search_state.last_feedback =
+                Some((false, "File is not valid UTF-8.".to_owned()));
+            return;
+        };
+        match replace_single_range(&text, byte_range, &opts, &replacement) {
+            Ok(updated) => match std::fs::write(&norm_path, updated.as_bytes()) {
+                Ok(()) => {
+                    self.search_state.last_feedback =
+                        Some((true, "Replaced 1 occurrence on disk.".to_owned()));
+                    self.status_text = "Replaced 1 occurrence".to_owned();
+                    let _ = self
+                        .cmd_tx
+                        .send(BackendCommand::OpenWorkspace(self.workspace_root.clone()));
+                    self.git_worker.send(GitCommand::Refresh);
+                    self.trigger_project_search();
+                }
+                Err(e) => {
+                    let err = format!("Cannot write '{}': {e}", norm_path.display());
+                    self.search_state.last_feedback = Some((false, err.clone()));
+                    self.status_text = err;
+                }
+            },
+            Err(err) => {
+                self.search_state.last_feedback = Some((false, err.clone()));
+                self.status_text = err;
+            }
+        }
+    }
+
+    fn execute_replace_targets(
+        &mut self,
+        target_files: Vec<PathBuf>,
+        opts: SearchOptions,
+        replacement: String,
+    ) {
+        let mut skip_open_paths = HashSet::new();
+        let mut open_files_changed = 0usize;
+        let mut open_replacements = 0usize;
+        let mut doc_syncs = Vec::new();
+        let target_norm: HashSet<PathBuf> = target_files.iter().map(|p| normalize_path(p)).collect();
+
+        // Update matching open editable text documents directly in memory (single undo step).
+        for (&doc_id, doc) in &mut self.documents {
+            let Some(p) = doc.path() else {
+                continue;
+            };
+            let norm = normalize_path(p);
+            if !target_norm.contains(&norm) {
+                continue;
+            }
+            skip_open_paths.insert(norm.clone());
+            let OpenDocument::Text(text_doc) = doc else {
+                continue;
+            };
+            if text_doc.read_only {
+                continue;
+            }
+            let current = text_doc.to_string_content();
+            if let Ok((updated, count)) = replace_in_text(&current, &opts, &replacement) {
+                if count > 0 && text_doc.replace_full_text(&updated) {
+                    open_files_changed += 1;
+                    open_replacements += count;
+                    doc_syncs.push((
+                        doc_id,
+                        text_doc.path.clone(),
+                        text_doc.version,
+                        text_doc.is_python(),
+                        text_doc.to_string_content(),
+                    ));
+                }
+            }
+        }
+
+        for (doc_id, path_opt, version, is_python, content) in doc_syncs {
+            if is_python {
+                let _ = self.cmd_tx.send(BackendCommand::DocumentChanged {
+                    doc_id,
+                    path: path_opt.clone(),
+                    version,
+                    content: Arc::from(content.as_str()),
+                });
+            }
+            if let Some(p) = path_opt {
+                self.git_worker.send(GitCommand::ComputeGutterDiff {
+                    doc_id,
+                    version,
+                    path: p,
+                    content,
+                });
+            }
+        }
+
+        let closed_targets: Vec<PathBuf> = target_files
+            .into_iter()
+            .filter(|p| !skip_open_paths.contains(&normalize_path(p)))
+            .collect();
+
+        if closed_targets.is_empty() {
+            let msg = format!(
+                "Replaced {open_replacements} occurrence{} in {open_files_changed} open file{} (Ctrl+Z to undo)",
+                if open_replacements == 1 { "" } else { "s" },
+                if open_files_changed == 1 { "" } else { "s" }
+            );
+            self.search_state.last_feedback = Some((true, msg.clone()));
+            self.status_text = msg;
+            if open_files_changed > 0 {
+                self.git_worker.send(GitCommand::Refresh);
+            }
+            self.trigger_project_search();
+            return;
+        }
+
+        self.pending_replace_open_totals = Some((open_files_changed, open_replacements));
+        self.search_worker.send(SearchCommand::ReplaceOnDisk {
+            workspace: self.workspace_root.clone(),
+            target_files: closed_targets,
+            options: opts,
+            replacement,
+            skip_open_paths,
+        });
     }
 }
 

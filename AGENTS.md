@@ -24,13 +24,14 @@ pyrust-ide/
     ├── ide-editor/             # Document (ropey + tree-sitter-python), NotebookDocument (.ipynb), OpenDocument, binary guard
     ├── ide-git/                # Pure-Rust Git read/status/diff/log engine (gix) + safe Windows-hidden git CLI actions + GitWorker
     ├── ide-runtime/            # Python interpreter discovery, async .venv creation, ScriptRunner, NotebookKernel
+    ├── ide-search/             # Pure-Rust project-wide search & replace engine (ignore + grep-*) + SearchWorker
     ├── ide-terminal/           # Embedded interactive PTY terminal (portable-pty + vt100)
     ├── ide-index/              # Disk-backed symbol index (rkyv + memmap2)
     ├── ide-python/             # Native Python analyzer (tree-sitter + incremental workspace/cold queries)
     └── ide-ui/                 # Binary crate: eframe + egui + egui_dock UI shell
 
 Strict Dependency Rules
-UI Isolation: ide-core, ide-editor, ide-git, ide-runtime, ide-terminal, ide-index, and ide-python MUST NEVER depend on egui, eframe, egui_dock, or rfd. Keep all UI logic inside crates/ide-ui.
+UI Isolation: ide-core, ide-editor, ide-git, ide-runtime, ide-search, ide-terminal, ide-index, and ide-python MUST NEVER depend on egui, eframe, egui_dock, or rfd. Keep all UI logic inside crates/ide-ui.
 
 Single UI Entry Point: ide-ui coordinates user actions, forwards work over crossbeam-channel, and receives lightweight events + repaint triggers (RepaintFn).
 

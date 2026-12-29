@@ -7,6 +7,7 @@ members = [
     "crates/ide-index",
     "crates/ide-python",
     "crates/ide-runtime",
+    "crates/ide-search",
     "crates/ide-terminal",
     "crates/ide-ui",
 ]
@@ -57,6 +58,12 @@ gix = { version = "0.91", default-features = false, features = [
 portable-pty = "0.9"
 vt100 = "0.15"
 
+# جست‌وجوی سراسری سریع (pure-Rust ripgrep crates; no external rg binary)
+ignore = "0.4"
+grep-searcher = "0.1"
+grep-regex = "0.1"
+grep-matcher = "0.1"
+
 # کرِیت‌های داخلی Workspace
 ide-core = { path = "crates/ide-core" }
 ide-editor = { path = "crates/ide-editor" }
@@ -64,6 +71,7 @@ ide-git = { path = "crates/ide-git" }
 ide-index = { path = "crates/ide-index" }
 ide-python = { path = "crates/ide-python" }
 ide-runtime = { path = "crates/ide-runtime" }
+ide-search = { path = "crates/ide-search" }
 ide-terminal = { path = "crates/ide-terminal" }
 
 # ترفند مهم برای توسعه: کد خودمان سریع کامپایل شود، اما وابستگی‌های گرافیکی سریع اجرا شوند

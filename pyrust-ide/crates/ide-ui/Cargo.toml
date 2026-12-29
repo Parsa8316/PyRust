@@ -15,4 +15,5 @@ ide-git.workspace = true
 ide-index.workspace = true
 ide-python.workspace = true
 ide-runtime.workspace = true
+ide-search.workspace = true
 ide-terminal.workspace = true

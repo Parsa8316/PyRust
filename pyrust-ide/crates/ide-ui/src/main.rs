@@ -7,6 +7,7 @@ mod new_project;
 mod notebook_view;
 mod project_tree;
 mod quick_open;
+mod search_view;
 mod terminal_view;
 mod tree_dialog;
 

@@ -789,6 +789,36 @@ impl Document {
         matches.len()
     }
 
+    /// Replaces the entire buffer with `new_text` as a single undoable edit covering only
+    /// the minimal changed span. Returns `true` if the buffer changed.
+    pub fn replace_full_text(&mut self, new_text: &str) -> bool {
+        if self.read_only {
+            return false;
+        }
+        let normalized = new_text.replace("\r\n", "\n");
+        let current = self.rope.to_string();
+        if current == normalized {
+            return false;
+        }
+        let old_chars: Vec<char> = current.chars().collect();
+        let new_chars: Vec<char> = normalized.chars().collect();
+        let mut prefix = 0usize;
+        let max_prefix = old_chars.len().min(new_chars.len());
+        while prefix < max_prefix && old_chars[prefix] == new_chars[prefix] {
+            prefix += 1;
+        }
+        let mut old_end = old_chars.len();
+        let mut new_end = new_chars.len();
+        while old_end > prefix && new_end > prefix && old_chars[old_end - 1] == new_chars[new_end - 1]
+        {
+            old_end -= 1;
+            new_end -= 1;
+        }
+        let replacement: String = new_chars[prefix..new_end].iter().collect();
+        self.record_and_apply_edit(prefix..old_end, replacement);
+        true
+    }
+
     pub fn identifier_at_cursor(&self) -> Option<(String, Range<usize>)> {
         if self.rope.len_chars() == 0 {
             return None;
@@ -1717,5 +1747,15 @@ mod tests {
         assert!(doc.relocate_path(Path::new("/ws/app/mod.py"), Path::new("/ws/app/mod.md")));
         assert!(!doc.is_python());
         assert_eq!(doc.title, "mod.md");
+    }
+
+    #[test]
+    fn replace_full_text_is_single_undo_step() {
+        let mut doc = Document::from_text("a.py", "foo = 1\nbar = foo + 2\n");
+        assert!(doc.replace_full_text("baz = 1\nbar = baz + 2\n"));
+        assert_eq!(doc.to_string_content(), "baz = 1\nbar = baz + 2\n");
+        assert!(!doc.replace_full_text("baz = 1\nbar = baz + 2\n"));
+        assert!(doc.undo());
+        assert_eq!(doc.to_string_content(), "foo = 1\nbar = foo + 2\n");
     }
 }

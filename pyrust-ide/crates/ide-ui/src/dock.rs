@@ -4,6 +4,7 @@ use crate::editor_view::{
 use crate::git_view::{show_git_view, GitPanelState, GitViewAction};
 use crate::notebook_view::{show_notebook_editor, NotebookAction};
 use crate::project_tree::{GitTreeDecorations, ProjectTree, ProjectTreeAction};
+use crate::search_view::{show_search_view, SearchPanelState, SearchViewAction};
 use crate::terminal_view::TerminalManager;
 use egui::{Color32, RichText};
 use egui_dock::{DockState, NodeIndex, SurfaceIndex, TabViewer};
@@ -24,6 +25,7 @@ pub enum IdeTab {
     Run,
     Terminal,
     Problems,
+    Search,
     Git,
 }
 
@@ -58,6 +60,7 @@ pub struct DockActions {
     pub jump_to_location: Option<DefinitionLocation>,
     pub new_editor_font_size: Option<f32>,
     pub git_action: Option<GitViewAction>,
+    pub search_action: Option<SearchViewAction>,
 }
 
 pub fn create_default_layout(initial_doc_id: Option<u64>) -> DockState<IdeTab> {
@@ -72,7 +75,13 @@ pub fn create_default_layout(initial_doc_id: Option<u64>) -> DockState<IdeTab> {
             let [_center, _bottom] = surface.split_below(
                 center,
                 0.75_f32,
-                vec![IdeTab::Run, IdeTab::Terminal, IdeTab::Problems, IdeTab::Git],
+                vec![
+                    IdeTab::Run,
+                    IdeTab::Terminal,
+                    IdeTab::Problems,
+                    IdeTab::Search,
+                    IdeTab::Git,
+                ],
             );
 
             dock_state
@@ -82,6 +91,7 @@ pub fn create_default_layout(initial_doc_id: Option<u64>) -> DockState<IdeTab> {
                 IdeTab::Run,
                 IdeTab::Terminal,
                 IdeTab::Problems,
+                IdeTab::Search,
                 IdeTab::Git,
             ]);
             let surface = dock_state.main_surface_mut();
@@ -131,6 +141,11 @@ pub fn insert_editor_tab(
         })
         .or_else(|| {
             dock_state
+                .find_tab(&IdeTab::Search)
+                .filter(|(surface, _, _)| *surface == SurfaceIndex::main())
+        })
+        .or_else(|| {
+            dock_state
                 .find_tab(&IdeTab::Git)
                 .filter(|(surface, _, _)| *surface == SurfaceIndex::main())
         })
@@ -174,6 +189,7 @@ pub struct IdeTabViewer<'a> {
     pub git_state: &'a mut GitPanelState,
     pub git_snapshot: Option<&'a GitSnapshot>,
     pub git_tree_decorations: &'a GitTreeDecorations,
+    pub search_state: &'a mut SearchPanelState,
     pub autocomplete: Option<&'a AutocompletePopupState>,
     pub find_bar: &'a mut Option<FindBarState>,
     pub editor_font_size: f32,
@@ -195,6 +211,7 @@ impl TabViewer for IdeTabViewer<'_> {
             IdeTab::Run => egui::Id::new("ide_tab_run"),
             IdeTab::Terminal => egui::Id::new("ide_tab_terminal"),
             IdeTab::Problems => egui::Id::new("ide_tab_problems"),
+            IdeTab::Search => egui::Id::new("ide_tab_search"),
             IdeTab::Git => egui::Id::new("ide_tab_git"),
         }
     }
@@ -216,6 +233,14 @@ impl TabViewer for IdeTabViewer<'_> {
                     format!("Problems ({count})").into()
                 } else {
                     "Problems".into()
+                }
+            }
+            IdeTab::Search => {
+                let count = self.search_state.active_match_count();
+                if count > 0 {
+                    format!("Find ({count})").into()
+                } else {
+                    "Find".into()
                 }
             }
             IdeTab::Git => {
@@ -454,6 +479,12 @@ impl TabViewer for IdeTabViewer<'_> {
                         }
                     });
             }
+            IdeTab::Search => {
+                let act = show_search_view(ui, self.search_state, self.modal_open);
+                if !matches!(act, SearchViewAction::None) {
+                    self.actions.search_action = Some(act);
+                }
+            }
             IdeTab::Git => {
                 let act = show_git_view(ui, self.git_state, self.git_snapshot);
                 if !matches!(act, GitViewAction::None) {
@@ -469,6 +500,7 @@ mod tests {
     use super::{create_default_layout, insert_editor_tab, IdeTab, IdeTabViewer};
     use crate::git_view::GitPanelState;
     use crate::project_tree::{GitTreeDecorations, ProjectTree};
+    use crate::search_view::SearchPanelState;
     use crate::terminal_view::TerminalManager;
     use egui_dock::{Node, SurfaceIndex, TabViewer};
     use ide_editor::{Document, OpenDocument};
@@ -487,6 +519,7 @@ mod tests {
         let marks = HashMap::new();
         let mut git_state = GitPanelState::default();
         let git_deco = GitTreeDecorations::default();
+        let mut search_state = SearchPanelState::default();
         let mut find_bar = None;
         let kernels = HashSet::new();
         let mut actions = super::DockActions::default();
@@ -511,6 +544,7 @@ mod tests {
                 git_state: &mut git_state,
                 git_snapshot: None,
                 git_tree_decorations: &git_deco,
+                search_state: &mut search_state,
                 autocomplete: None,
                 find_bar: &mut find_bar,
                 editor_font_size: 14.5,
@@ -548,6 +582,7 @@ mod tests {
                 git_state: &mut git_state,
                 git_snapshot: None,
                 git_tree_decorations: &git_deco,
+                search_state: &mut search_state,
                 autocomplete: None,
                 find_bar: &mut find_bar,
                 editor_font_size: 14.5,
