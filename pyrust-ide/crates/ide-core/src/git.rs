@@ -38,6 +38,21 @@ pub struct GitRepoSummary {
     pub head_short_id: Option<String>,
     pub is_detached: bool,
     pub local_branches: Vec<String>,
+    pub remote_name: Option<String>,
+    pub remote_url: Option<String>,
+    pub github_web_url: Option<String>,
+    pub upstream_branch: Option<String>,
+    pub ahead: usize,
+    pub behind: usize,
+    pub has_commits: bool,
+    pub stash_count: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GhAuthStatus {
+    Authenticated { username: Option<String> },
+    NotLoggedIn(String),
+    NotInstalled,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -66,6 +81,10 @@ impl GitSnapshot {
 
     pub fn has_staged_changes(&self) -> bool {
         self.statuses.iter().any(|s| s.staged.is_some())
+    }
+
+    pub fn has_unstaged_changes(&self) -> bool {
+        self.statuses.iter().any(|s| s.unstaged.is_some())
     }
 }
 
@@ -136,7 +155,33 @@ pub enum GitCommand {
         rel_path: String,
         is_untracked: bool,
     },
-    Commit(String),
+    Commit {
+        message: String,
+        amend: bool,
+        stage_all: bool,
+    },
+    CommitAndPush {
+        message: String,
+        amend: bool,
+        stage_all: bool,
+    },
+    Fetch,
+    Pull,
+    Push,
+    Sync,
+    StashPush(Option<String>),
+    StashPop,
+    AddRemote {
+        name: String,
+        url: String,
+    },
+    CheckGhStatus,
+    PublishToGitHub {
+        repo_name: String,
+        description: String,
+        is_private: bool,
+        initial_commit_if_empty: bool,
+    },
     SwitchBranch(String),
     CreateBranch(String),
     InitRepo,
@@ -157,9 +202,13 @@ pub enum GitEvent {
         staged: bool,
         diff: FileDiff,
     },
+    ActionStarted(String),
+    GhStatusChecked(GhAuthStatus),
     ActionResult {
         ok: bool,
         message: String,
+        detail: Option<String>,
         discarded_path: Option<PathBuf>,
+        working_tree_changed: bool,
     },
 }

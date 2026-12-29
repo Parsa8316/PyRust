@@ -5,6 +5,7 @@ use crate::editor_view::{
     AutocompleteAction, AutocompletePopupState, FindBarState, DEFAULT_EDITOR_FONT_SIZE,
     MAX_EDITOR_FONT_SIZE, MIN_EDITOR_FONT_SIZE,
 };
+use crate::git_publish::{show_git_publish_modal, GitPublishAction, GitPublishState, GitPublishTab};
 use crate::git_view::{GitPanelState, GitViewAction};
 use crate::new_project::{show_new_project_modal, EnvMode, NewProjectAction, NewProjectState};
 use crate::notebook_view::NotebookAction;
@@ -18,7 +19,7 @@ use ide_core::{
     GitEvent, GitSnapshot, GutterDiffMark, InterpreterEnv, QuickOpenMode,
 };
 use ide_editor::{CellKind, CellOutput, OpenDocument};
-use ide_git::GitWorker;
+use ide_git::{open_url_in_browser, GitWorker};
 use ide_index::{
     default_cold_cache_dir, discover_installed_packages, load_or_build_package_shard,
     load_or_build_stdlib_shard, normalize_root_string, MappedShard, PackageKey,
@@ -57,6 +58,7 @@ pub struct PyRustApp {
     git_worker: GitWorker,
     git_snapshot: Option<GitSnapshot>,
     git_panel_state: GitPanelState,
+    git_publish: Option<GitPublishState>,
     git_tree_decorations: GitTreeDecorations,
     autocomplete: Option<AutocompletePopupState>,
     find_bar: Option<FindBarState>,
@@ -141,6 +143,7 @@ impl PyRustApp {
             git_worker,
             git_snapshot: None,
             git_panel_state: GitPanelState::default(),
+            git_publish: None,
             git_tree_decorations: GitTreeDecorations::default(),
             autocomplete: None,
             find_bar: None,
@@ -196,6 +199,69 @@ impl PyRustApp {
         if let Some(loc) = self.dock_state.find_tab(&IdeTab::Terminal) {
             self.dock_state.set_active_tab(loc);
         }
+    }
+
+    fn open_git_publish_modal(&mut self, tab: GitPublishTab) {
+        self.close_quick_open(false);
+        self.dismiss_autocomplete(None);
+        let folder_name = self
+            .workspace_root
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "project".to_owned());
+        let (rname, rurl) = self
+            .git_snapshot
+            .as_ref()
+            .map(|s| {
+                (
+                    s.summary.remote_name.as_deref(),
+                    s.summary.remote_url.as_deref(),
+                )
+            })
+            .unwrap_or((None, None));
+        self.git_publish = Some(GitPublishState::open(tab, &folder_name, rname, rurl));
+        if tab == GitPublishTab::GitHubCli {
+            self.git_worker.send(GitCommand::CheckGhStatus);
+        }
+    }
+
+    fn reload_clean_open_documents(&mut self) {
+        let targets: Vec<(u64, PathBuf)> = self
+            .documents
+            .iter()
+            .filter_map(|(&id, doc)| {
+                if doc.is_dirty() {
+                    return None;
+                }
+                doc.path().map(|p| (id, normalize_path(p)))
+            })
+            .collect();
+
+        for (doc_id, path) in targets {
+            if !path.exists() {
+                continue;
+            }
+            if let Ok(reloaded) = OpenDocument::from_file(path.clone()) {
+                if let OpenDocument::Text(ref text_doc) = reloaded {
+                    if text_doc.is_python() {
+                        let _ = self.cmd_tx.send(BackendCommand::OpenDocument {
+                            doc_id,
+                            path: text_doc.path.clone(),
+                            version: text_doc.version,
+                            content: Arc::from(text_doc.to_string_content()),
+                        });
+                    }
+                    self.git_worker.send(GitCommand::ComputeGutterDiff {
+                        doc_id,
+                        version: text_doc.version,
+                        path,
+                        content: text_doc.to_string_content(),
+                    });
+                }
+                self.documents.insert(doc_id, reloaded);
+            }
+        }
+        self.project_tree.refresh();
     }
 
     fn focus_git_tab(&mut self) {
@@ -329,6 +395,7 @@ impl PyRustApp {
             self.workspace_root = norm_folder.clone();
             self.project_tree.set_root(norm_folder.clone());
             self.close_quick_open(true);
+            self.git_publish = None;
             self.dismiss_autocomplete(None);
             let open_paths: HashSet<PathBuf> = self
                 .documents
@@ -1130,6 +1197,7 @@ impl PyRustApp {
                         self.diagnostics_by_doc.clear();
                         self.gutter_marks_by_doc.clear();
                         self.git_panel_state.reset_for_workspace();
+                        self.git_publish = None;
                         self.autocomplete = None;
                         self.find_bar = None;
                         self.quick_open = None;
@@ -1255,18 +1323,62 @@ impl PyRustApp {
                 } => {
                     self.git_panel_state.apply_diff(rel_path, staged, diff);
                 }
+                GitEvent::ActionStarted(msg) => {
+                    self.git_panel_state.busy_status = Some(msg.clone());
+                    self.status_text = msg.clone();
+                    if let Some(gp) = self.git_publish.as_mut() {
+                        gp.busy = true;
+                        gp.status_text = msg;
+                    }
+                }
+                GitEvent::GhStatusChecked(status) => {
+                    if let Some(gp) = self.git_publish.as_mut() {
+                        gp.checking_gh = false;
+                        gp.gh_status = Some(status);
+                    }
+                }
                 GitEvent::ActionResult {
                     ok,
                     message,
+                    detail,
                     discarded_path,
+                    working_tree_changed,
                 } => {
-                    if ok && message == "Commit created." {
+                    self.git_panel_state.busy_status = None;
+                    if ok
+                        && (message.starts_with("Commit created.")
+                            || message.starts_with("Commit amended."))
+                    {
                         self.git_panel_state.commit_message.clear();
+                        self.git_panel_state.amend = false;
+                    }
+                    if let Some(gp) = self.git_publish.as_mut() {
+                        gp.busy = false;
+                        if ok
+                            && (message.starts_with("Published")
+                                || message.starts_with("Added remote")
+                                || message.starts_with("Updated remote"))
+                        {
+                            self.git_publish = None;
+                        } else if !ok {
+                            gp.error_text = Some(message.clone());
+                        }
+                    }
+                    if !ok || detail.is_some() {
+                        let kind = if ok {
+                            TerminalLineKind::System
+                        } else {
+                            TerminalLineKind::Stderr
+                        };
+                        let log_text = detail.as_deref().unwrap_or(message.as_str());
+                        self.push_terminal(kind, format!("[git] {log_text}"));
                     }
                     self.git_panel_state.last_feedback = Some((ok, message.clone()));
                     self.status_text = message;
                     if let Some(path) = discarded_path {
                         self.handle_discarded_file(&path);
+                    } else if ok && working_tree_changed {
+                        self.reload_clean_open_documents();
                     }
                 }
             }
@@ -1280,6 +1392,7 @@ impl eframe::App for PyRustApp {
 
         // میانبر New Project (`Ctrl+Alt+N`)
         if self.new_project.is_none()
+            && self.git_publish.is_none()
             && ctx.input_mut(|i| {
                 i.consume_key(
                     egui::Modifiers::COMMAND | egui::Modifiers::ALT,
@@ -1290,8 +1403,8 @@ impl eframe::App for PyRustApp {
             self.open_new_project_modal();
         }
 
-        // میانبرهای سراسری Quick Open & Navigation (only when New Project modal is closed)
-        if self.new_project.is_none() {
+        // میانبرهای سراسری Quick Open & Navigation (only when New Project / Git Publish modal is closed)
+        if self.new_project.is_none() && self.git_publish.is_none() {
             if ctx.input_mut(|i| {
                 i.consume_key(egui::Modifiers::COMMAND, egui::Key::P)
                     || i.consume_key(
@@ -1316,7 +1429,8 @@ impl eframe::App for PyRustApp {
 
         // Snapshot modal state before rendering `DockArea` so editors cannot receive
         // keyboard or pointer events (or steal focus) even on the closing frame.
-        let modal_open = self.quick_open.is_some() || self.new_project.is_some();
+        let modal_open =
+            self.quick_open.is_some() || self.new_project.is_some() || self.git_publish.is_some();
 
         // میانبرهای سراسری
         if !modal_open {
@@ -1466,6 +1580,50 @@ impl eframe::App for PyRustApp {
                         Arc::clone(&self.repaint),
                     );
                     self.new_project = Some(np_state);
+                }
+            }
+        }
+
+        // Render Git Publish / Add Remote modal BEFORE DockArea with single-area z-order safety.
+        if let Some(mut gp_state) = self.git_publish.take() {
+            let has_commits = self
+                .git_snapshot
+                .as_ref()
+                .is_some_and(|s| s.summary.has_commits);
+            let gp_action = show_git_publish_modal(ctx, &mut gp_state, has_commits);
+            match gp_action {
+                GitPublishAction::None => {
+                    self.git_publish = Some(gp_state);
+                }
+                GitPublishAction::Close => {
+                    self.pending_focus_doc = self.active_doc_id;
+                    ctx.request_repaint();
+                }
+                GitPublishAction::RecheckGh => {
+                    self.git_worker.send(GitCommand::CheckGhStatus);
+                    self.git_publish = Some(gp_state);
+                }
+                GitPublishAction::Publish {
+                    repo_name,
+                    description,
+                    is_private,
+                    initial_commit_if_empty,
+                } => {
+                    gp_state.busy = true;
+                    gp_state.status_text = "Publishing to GitHub...".to_owned();
+                    self.git_worker.send(GitCommand::PublishToGitHub {
+                        repo_name,
+                        description,
+                        is_private,
+                        initial_commit_if_empty,
+                    });
+                    self.git_publish = Some(gp_state);
+                }
+                GitPublishAction::AddRemote { name, url } => {
+                    gp_state.busy = true;
+                    gp_state.status_text = format!("Adding remote '{name}'...");
+                    self.git_worker.send(GitCommand::AddRemote { name, url });
+                    self.git_publish = Some(gp_state);
                 }
             }
         }
@@ -1681,6 +1839,20 @@ impl eframe::App for PyRustApp {
                         .as_deref()
                         .unwrap_or("HEAD");
                     let dirty_mark = if snap.is_dirty() { "*" } else { "" };
+                    let sync_badge = if snap.summary.remote_url.is_none() {
+                        " (local)".to_owned()
+                    } else if snap.summary.ahead > 0 || snap.summary.behind > 0 {
+                        let mut parts = Vec::new();
+                        if snap.summary.ahead > 0 {
+                            parts.push(format!("↑{}", snap.summary.ahead));
+                        }
+                        if snap.summary.behind > 0 {
+                            parts.push(format!("↓{}", snap.summary.behind));
+                        }
+                        format!(" {}", parts.join(" "))
+                    } else {
+                        String::new()
+                    };
                     let color = if snap.is_dirty() {
                         Color32::from_rgb(106, 171, 115)
                     } else {
@@ -1689,7 +1861,7 @@ impl eframe::App for PyRustApp {
                     if ui
                         .add(
                             egui::Button::new(
-                                RichText::new(format!("git: {branch}{dirty_mark}"))
+                                RichText::new(format!("git: {branch}{sync_badge}{dirty_mark}"))
                                     .small()
                                     .monospace()
                                     .color(color),
@@ -1932,7 +2104,42 @@ impl eframe::App for PyRustApp {
                     rel_path,
                     is_untracked,
                 }),
-                GitViewAction::Commit(msg) => self.git_worker.send(GitCommand::Commit(msg)),
+                GitViewAction::Commit {
+                    message,
+                    amend,
+                    stage_all,
+                } => self.git_worker.send(GitCommand::Commit {
+                    message,
+                    amend,
+                    stage_all,
+                }),
+                GitViewAction::CommitAndPush {
+                    message,
+                    amend,
+                    stage_all,
+                } => self.git_worker.send(GitCommand::CommitAndPush {
+                    message,
+                    amend,
+                    stage_all,
+                }),
+                GitViewAction::Fetch => self.git_worker.send(GitCommand::Fetch),
+                GitViewAction::Pull => self.git_worker.send(GitCommand::Pull),
+                GitViewAction::Push => self.git_worker.send(GitCommand::Push),
+                GitViewAction::Sync => self.git_worker.send(GitCommand::Sync),
+                GitViewAction::StashPush => self.git_worker.send(GitCommand::StashPush(None)),
+                GitViewAction::StashPop => self.git_worker.send(GitCommand::StashPop),
+                GitViewAction::OpenPublishModal => {
+                    self.open_git_publish_modal(GitPublishTab::GitHubCli);
+                }
+                GitViewAction::OpenAddRemoteModal => {
+                    self.open_git_publish_modal(GitPublishTab::ManualRemote);
+                }
+                GitViewAction::OpenInBrowser(url) => {
+                    if let Err(err) = open_url_in_browser(&url) {
+                        self.status_text = err.clone();
+                        self.push_terminal(TerminalLineKind::Stderr, err);
+                    }
+                }
                 GitViewAction::SwitchBranch(b) => {
                     self.git_worker.send(GitCommand::SwitchBranch(b));
                 }

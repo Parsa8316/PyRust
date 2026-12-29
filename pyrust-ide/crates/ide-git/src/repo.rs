@@ -51,11 +51,45 @@ pub fn rel_path_in_repo(repo_root: &Path, abs_path: &Path) -> Option<String> {
     (!rel_str.is_empty()).then_some(rel_str)
 }
 
+pub fn parse_github_web_url(remote_url: &str) -> Option<String> {
+    let trimmed = remote_url.trim().trim_end_matches('/');
+    let path = if let Some(rest) = trimmed
+        .strip_prefix("https://github.com/")
+        .or_else(|| trimmed.strip_prefix("http://github.com/"))
+    {
+        rest
+    } else if let Some(rest) = trimmed.strip_prefix("git@github.com:") {
+        rest
+    } else if let Some(rest) = trimmed
+        .strip_prefix("ssh://git@github.com/")
+        .or_else(|| trimmed.strip_prefix("ssh://git@github.com:22/"))
+    {
+        rest
+    } else {
+        return None;
+    };
+
+    let clean = path.strip_suffix(".git").unwrap_or(path);
+    let mut parts = clean.split('/');
+    let owner = parts.next()?;
+    let repo = parts.next()?;
+    if parts.next().is_some()
+        || owner.is_empty()
+        || repo.is_empty()
+        || owner.chars().any(char::is_whitespace)
+        || repo.chars().any(char::is_whitespace)
+    {
+        return None;
+    }
+    Some(format!("https://github.com/{owner}/{repo}"))
+}
+
 pub fn load_snapshot(repo_root: &Path, commit_limit: usize) -> Option<GitSnapshot> {
     let repo = gix::discover(repo_root).ok()?;
     let workdir = normalize_path(repo.workdir()?);
 
     let head_id_obj = repo.head_id().ok();
+    let has_commits = head_id_obj.is_some();
     let head_short_id = head_id_obj
         .as_ref()
         .map(|id| shorten_hex(&id.to_hex().to_string()));
@@ -77,6 +111,41 @@ pub fn load_snapshot(repo_root: &Path, commit_limit: usize) -> Option<GitSnapsho
         }
     }
     local_branches.sort();
+
+    // Remote metadata (prefer "origin", otherwise first configured remote).
+    let mut remote_names: Vec<String> = repo
+        .remote_names()
+        .into_iter()
+        .map(|n| n.to_string())
+        .collect();
+    remote_names.sort();
+    let remote_name = remote_names
+        .iter()
+        .find(|n| n.as_str() == "origin")
+        .or_else(|| remote_names.first())
+        .cloned();
+    let remote_url = remote_name.as_deref().and_then(|name| {
+        let remote = repo.try_find_remote(name.as_bytes().as_bstr())?.ok()?;
+        let url = remote
+            .url(gix::remote::Direction::Fetch)
+            .or_else(|| remote.url(gix::remote::Direction::Push))?;
+        Some(url.to_bstring().to_str_lossy().into_owned())
+    });
+    let github_web_url = remote_url.as_deref().and_then(parse_github_web_url);
+
+    // Upstream tracking branch + zero-network local ahead/behind count via gix rev-walk.
+    let (upstream_branch, ahead, behind) = if !is_detached {
+        if let Some(local_branch) = branch_name.as_deref() {
+            resolve_upstream_and_divergence(&repo, local_branch, head_id_obj.as_ref().map(|id| id.detach()))
+        } else {
+            (None, 0, 0)
+        }
+    } else {
+        (None, 0, 0)
+    };
+
+    // Lightweight local stash count via refs/stash reflog.
+    let stash_count = count_stashes(&repo);
 
     let mut map: BTreeMap<String, GitFileStatus> = BTreeMap::new();
     if let Ok(platform) = repo.status(gix::progress::Discard) {
@@ -145,10 +214,92 @@ pub fn load_snapshot(repo_root: &Path, commit_limit: usize) -> Option<GitSnapsho
             head_short_id,
             is_detached,
             local_branches,
+            remote_name,
+            remote_url,
+            github_web_url,
+            upstream_branch,
+            ahead,
+            behind,
+            has_commits,
+            stash_count,
         },
         statuses: map.into_values().collect(),
         recent_commits,
     })
+}
+
+fn resolve_upstream_and_divergence(
+    repo: &gix::Repository,
+    local_branch: &str,
+    head_oid: Option<gix::ObjectId>,
+) -> (Option<String>, usize, usize) {
+    let cfg = repo.config_snapshot();
+    let remote_key = format!("branch.{local_branch}.remote");
+    let merge_key = format!("branch.{local_branch}.merge");
+    let (Some(remote_val), Some(merge_val)) =
+        (cfg.string(remote_key.as_str()), cfg.string(merge_key.as_str()))
+    else {
+        return (None, 0, 0);
+    };
+    let remote_str = remote_val.to_str_lossy();
+    let merge_str = merge_val.to_str_lossy();
+    let merge_short = merge_str
+        .strip_prefix("refs/heads/")
+        .unwrap_or(merge_str.as_ref());
+    if remote_str.is_empty() || merge_short.is_empty() {
+        return (None, 0, 0);
+    }
+
+    let (display_name, full_ref) = if remote_str == "." {
+        (merge_short.to_owned(), format!("refs/heads/{merge_short}"))
+    } else {
+        (
+            format!("{remote_str}/{merge_short}"),
+            format!("refs/remotes/{remote_str}/{merge_short}"),
+        )
+    };
+
+    let Some(head_id) = head_oid else {
+        return (Some(display_name), 0, 0);
+    };
+    let upstream_oid = repo
+        .try_find_reference(full_ref.as_str())
+        .ok()
+        .flatten()
+        .and_then(|mut r| r.peel_to_id().ok())
+        .map(|id| id.detach());
+
+    let Some(up_id) = upstream_oid else {
+        return (Some(display_name), 0, 0);
+    };
+    if head_id == up_id {
+        return (Some(display_name), 0, 0);
+    }
+
+    let ahead = repo
+        .rev_walk([head_id])
+        .with_hidden([up_id])
+        .all()
+        .map(|iter| iter.take(10_000).count())
+        .unwrap_or(0);
+    let behind = repo
+        .rev_walk([up_id])
+        .with_hidden([head_id])
+        .all()
+        .map(|iter| iter.take(10_000).count())
+        .unwrap_or(0);
+
+    (Some(display_name), ahead, behind)
+}
+
+fn count_stashes(repo: &gix::Repository) -> usize {
+    let Ok(Some(stash_ref)) = repo.try_find_reference("refs/stash") else {
+        return 0;
+    };
+    match stash_ref.log_iter().rev() {
+        Ok(Some(iter)) => iter.flatten().count(),
+        _ => 1,
+    }
 }
 
 pub enum BlobRead {
