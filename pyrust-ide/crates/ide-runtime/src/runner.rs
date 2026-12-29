@@ -11,6 +11,7 @@ use std::time::Duration;
 pub enum ScriptTarget {
     File(PathBuf),
     InlineCode { label: String, code: String },
+    ModuleArgs { args: Vec<String>, label: String },
 }
 
 pub struct ScriptRunner {
@@ -40,6 +41,16 @@ impl ScriptRunner {
     pub fn stop(&self) {
         if let Ok(mut guard) = self.active_child.lock() {
             if let Some(child) = guard.as_mut() {
+                #[cfg(windows)]
+                {
+                    let pid = child.id();
+                    let _ = hidden_command("taskkill")
+                        .args(["/PID", &pid.to_string(), "/T", "/F"])
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .status();
+                }
                 let _ = child.kill();
             }
         }
@@ -65,6 +76,16 @@ impl ScriptRunner {
             ScriptTarget::InlineCode { label, code } => {
                 cmd.arg("-c").arg(code);
                 format!("$ \"{}\" <{label}>", python.display())
+            }
+            ScriptTarget::ModuleArgs { args, label } => {
+                for arg in args {
+                    cmd.arg(arg);
+                }
+                format!(
+                    "$ \"{}\" -u {}  ({label})",
+                    python.display(),
+                    args.join(" ")
+                )
             }
         };
 

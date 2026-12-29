@@ -1,6 +1,7 @@
 mod app;
 mod dock;
 mod editor_view;
+mod new_project;
 mod notebook_view;
 mod project_tree;
 mod quick_open;

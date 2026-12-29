@@ -3,6 +3,7 @@ use crate::editor_view::{
     AutocompleteAction, AutocompletePopupState, FindBarState, DEFAULT_EDITOR_FONT_SIZE,
     MAX_EDITOR_FONT_SIZE, MIN_EDITOR_FONT_SIZE,
 };
+use crate::new_project::{show_new_project_modal, EnvMode, NewProjectAction, NewProjectState};
 use crate::notebook_view::NotebookAction;
 use crate::project_tree::ProjectTree;
 use crate::quick_open::{show_quick_open, PaletteMode, QuickOpenAction, QuickOpenState};
@@ -14,14 +15,16 @@ use ide_core::{
 };
 use ide_editor::{CellKind, CellOutput, OpenDocument};
 use ide_index::{
-    load_or_build_package_shard, load_or_build_stdlib_shard, normalize_root_string,
-    default_cold_cache_dir, discover_installed_packages, MappedShard, PackageKey,
+    default_cold_cache_dir, discover_installed_packages, load_or_build_package_shard,
+    load_or_build_stdlib_shard, normalize_root_string, MappedShard, PackageKey,
 };
 use ide_python::{extract_cold_file_symbols, scan_workspace_imported_packages, AnalysisHost};
 use ide_runtime::{
-    create_venv_async, discover_interpreters_async, inspect_interpreter,
-    probe_interpreter_env_async, InterpreterKind, KernelOutput, NotebookKernel, PythonInterpreter,
-    RepaintFn, RuntimeEvent, ScriptRunner, ScriptTarget, TerminalLineKind,
+    base_interpreters, create_project_async, create_venv_async, detect_run_configs,
+    detect_uv_executable, discover_interpreters_async, inspect_interpreter,
+    probe_interpreter_env_async, InterpreterKind, KernelOutput, NotebookKernel, ProjectTemplate,
+    PythonInterpreter, RepaintFn, RunConfig, RuntimeEvent, ScriptRunner, ScriptTarget,
+    TerminalLineKind,
 };
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -43,11 +46,12 @@ pub struct PyRustApp {
     next_doc_id: u64,
     active_doc_id: Option<u64>,
 
-    // Diagnostics, autocomplete, quick open & go-to-definition state
+    // Diagnostics, autocomplete, quick open, new project & go-to-definition state
     diagnostics_by_doc: HashMap<u64, Vec<Diagnostic>>,
     autocomplete: Option<AutocompletePopupState>,
     find_bar: Option<FindBarState>,
     quick_open: Option<QuickOpenState>,
+    new_project: Option<NewProjectState>,
     recent_files: Vec<PathBuf>,
     editor_font_size: f32,
     next_request_id: u64,
@@ -62,6 +66,9 @@ pub struct PyRustApp {
     selected_interpreter: Option<usize>,
     active_env: Option<InterpreterEnv>,
     cold_index_status: Option<String>,
+    uv_available: bool,
+    run_configs: Vec<RunConfig>,
+    selected_run_config: usize,
     creating_venv: bool,
     script_runner: ScriptRunner,
     kernels: HashMap<u64, NotebookKernel>,
@@ -88,6 +95,8 @@ impl PyRustApp {
         spawn_backend_worker(cmd_rx, event_tx, cc.egui_ctx.clone());
 
         let initial_dir = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        let initial_run_configs = detect_run_configs(&initial_dir);
+        let uv_available = detect_uv_executable().is_some();
         discover_interpreters_async(
             initial_dir.clone(),
             runtime_tx.clone(),
@@ -118,6 +127,7 @@ impl PyRustApp {
             autocomplete: None,
             find_bar: None,
             quick_open: None,
+            new_project: None,
             recent_files: Vec::new(),
             editor_font_size: DEFAULT_EDITOR_FONT_SIZE,
             next_request_id: 1,
@@ -130,6 +140,9 @@ impl PyRustApp {
             selected_interpreter: None,
             active_env: None,
             cold_index_status: None,
+            uv_available,
+            run_configs: initial_run_configs,
+            selected_run_config: 0,
             creating_venv: false,
             script_runner: ScriptRunner::new(),
             kernels: HashMap::new(),
@@ -167,6 +180,39 @@ impl PyRustApp {
         }
     }
 
+    fn open_new_project_modal(&mut self) {
+        self.close_quick_open(false);
+        self.dismiss_autocomplete(None);
+        let default_parent = self
+            .workspace_root
+            .parent()
+            .map(PathBuf::from)
+            .unwrap_or_else(|| self.workspace_root.clone());
+        self.new_project = Some(NewProjectState::new(default_parent, self.uv_available));
+    }
+
+    fn refresh_run_configs(&mut self, prefer_template: Option<ProjectTemplate>) {
+        self.run_configs = detect_run_configs(&self.workspace_root);
+        self.selected_run_config = match prefer_template {
+            Some(ProjectTemplate::Django { .. }) => self
+                .run_configs
+                .iter()
+                .position(|c| matches!(c, RunConfig::DjangoServer { .. }))
+                .unwrap_or(0),
+            Some(ProjectTemplate::FastApi) => self
+                .run_configs
+                .iter()
+                .position(|c| matches!(c, RunConfig::FastApiServer { .. }))
+                .unwrap_or(0),
+            Some(ProjectTemplate::Flask) => self
+                .run_configs
+                .iter()
+                .position(|c| matches!(c, RunConfig::FlaskServer { .. }))
+                .unwrap_or(0),
+            _ => self.selected_run_config.min(self.run_configs.len().saturating_sub(1)),
+        };
+    }
+
     fn open_folder_dialog(&mut self) {
         if let Some(folder) = rfd::FileDialog::new().pick_folder() {
             let norm_folder = normalize_path(&folder);
@@ -181,6 +227,7 @@ impl PyRustApp {
                 .collect();
             self.recent_files
                 .retain(|p| p.starts_with(&norm_folder) || open_paths.contains(p));
+            self.refresh_run_configs(None);
             self.status_text = format!("Opened workspace: {}", norm_folder.display());
             let _ = self
                 .cmd_tx
@@ -222,11 +269,9 @@ impl PyRustApp {
         if self.creating_venv {
             return;
         }
-        // انتخاب مفسر پایه (ترجیحاً مفسر سیستم، یا مفسر فعلی)
-        let base = self
-            .interpreters
-            .iter()
-            .find(|i| i.kind == InterpreterKind::System)
+        let bases = base_interpreters(&self.interpreters);
+        let base = bases
+            .first()
             .or_else(|| self.current_interpreter())
             .map(|i| i.path.clone());
 
@@ -239,17 +284,121 @@ impl PyRustApp {
         };
 
         self.creating_venv = true;
-        self.status_text = "Creating .venv virtual environment...".to_owned();
+        self.status_text = if self.uv_available {
+            "Creating .venv virtual environment (uv)...".to_owned()
+        } else {
+            "Creating .venv virtual environment...".to_owned()
+        };
         self.focus_terminal_tab();
         create_venv_async(
             base_python,
             self.workspace_root.clone(),
+            self.uv_available,
             self.runtime_tx.clone(),
             Arc::clone(&self.repaint),
         );
     }
 
     fn run_active(&mut self) {
+        let Some(python) = self.current_interpreter().map(|i| i.path.clone()) else {
+            self.status_text = "No Python interpreter selected!".to_owned();
+            self.push_terminal(
+                TerminalLineKind::Stderr,
+                "Please select or browse a Python interpreter first.",
+            );
+            self.focus_terminal_tab();
+            return;
+        };
+
+        let active_cfg = self
+            .run_configs
+            .get(self.selected_run_config)
+            .cloned()
+            .unwrap_or(RunConfig::CurrentFile);
+
+        match active_cfg {
+            RunConfig::DjangoServer {
+                manage_py,
+                host_port,
+            } => {
+                let cwd = manage_py
+                    .parent()
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| self.workspace_root.clone());
+                let target = ScriptTarget::ModuleArgs {
+                    args: vec![
+                        manage_py.to_string_lossy().into_owned(),
+                        "runserver".to_owned(),
+                        host_port.clone(),
+                    ],
+                    label: format!("Django runserver ({host_port})"),
+                };
+                self.status_text = format!("Running Django server on http://{host_port}/");
+                self.focus_terminal_tab();
+                self.script_runner.run(
+                    python,
+                    target,
+                    cwd,
+                    self.runtime_tx.clone(),
+                    Arc::clone(&self.repaint),
+                );
+                return;
+            }
+            RunConfig::FastApiServer { module_app, cwd } => {
+                let target = ScriptTarget::ModuleArgs {
+                    args: vec![
+                        "-m".to_owned(),
+                        "uvicorn".to_owned(),
+                        module_app.clone(),
+                        "--reload".to_owned(),
+                    ],
+                    label: format!("FastAPI uvicorn ({module_app})"),
+                };
+                self.status_text = format!("Running FastAPI ({module_app})...");
+                self.focus_terminal_tab();
+                self.script_runner.run(
+                    python,
+                    target,
+                    cwd,
+                    self.runtime_tx.clone(),
+                    Arc::clone(&self.repaint),
+                );
+                return;
+            }
+            RunConfig::FlaskServer { app_file } => {
+                let cwd = app_file
+                    .parent()
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| self.workspace_root.clone());
+                let app_name = app_file
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "app.py".to_owned());
+                let target = ScriptTarget::ModuleArgs {
+                    args: vec![
+                        "-m".to_owned(),
+                        "flask".to_owned(),
+                        "--app".to_owned(),
+                        app_name,
+                        "run".to_owned(),
+                        "--debug".to_owned(),
+                    ],
+                    label: "Flask dev server".to_owned(),
+                };
+                self.status_text = "Running Flask dev server...".to_owned();
+                self.focus_terminal_tab();
+                self.script_runner.run(
+                    python,
+                    target,
+                    cwd,
+                    self.runtime_tx.clone(),
+                    Arc::clone(&self.repaint),
+                );
+                return;
+            }
+            RunConfig::CurrentFile => {}
+        }
+
         let Some(doc_id) = self.active_doc_id else {
             return;
         };
@@ -261,16 +410,6 @@ impl PyRustApp {
             }
             return;
         }
-
-        let Some(python) = self.current_interpreter().map(|i| i.path.clone()) else {
-            self.status_text = "No Python interpreter selected!".to_owned();
-            self.push_terminal(
-                TerminalLineKind::Stderr,
-                "Please select or browse a Python interpreter first.",
-            );
-            self.focus_terminal_tab();
-            return;
-        };
 
         // ذخیره خودکار فایل در صورت تغییر پیش از اجرا
         // ذخیره خودکار فایل در صورت تغییر پیش از اجرا
@@ -857,6 +996,75 @@ impl PyRustApp {
                         }
                     }
                 }
+                RuntimeEvent::ProjectCreationStep(step) => {
+                    self.status_text = step.clone();
+                    if let Some(np) = self.new_project.as_mut() {
+                        np.step_text = step;
+                    }
+                }
+                RuntimeEvent::ProjectCreated(res) => match res {
+                    Ok(created) => {
+                        self.new_project = None;
+                        self.script_runner.stop();
+                        for (_, kernel) in self.kernels.drain() {
+                            kernel.shutdown();
+                        }
+                        for old_id in self.documents.keys().copied().collect::<Vec<_>>() {
+                            let _ = self
+                                .cmd_tx
+                                .send(BackendCommand::DocumentClosed { doc_id: old_id });
+                        }
+                        self.documents.clear();
+                        self.diagnostics_by_doc.clear();
+                        self.autocomplete = None;
+                        self.find_bar = None;
+                        self.quick_open = None;
+                        self.recent_files.clear();
+                        self.active_doc_id = None;
+                        self.dock_state = create_default_layout(None);
+
+                        let norm_root = normalize_path(&created.project_dir);
+                        self.workspace_root = norm_root.clone();
+                        self.project_tree.set_root(norm_root.clone());
+                        self.refresh_run_configs(Some(created.template));
+                        let _ = self
+                            .cmd_tx
+                            .send(BackendCommand::OpenWorkspace(norm_root.clone()));
+
+                        if let Some(interp) = created.interpreter {
+                            self.interpreters.retain(|i| i.path != interp.path);
+                            self.interpreters.insert(0, interp);
+                            self.selected_interpreter = Some(0);
+                            self.active_env = None;
+                            self.trigger_probe_current_interpreter();
+                        }
+                        discover_interpreters_async(
+                            norm_root.clone(),
+                            self.runtime_tx.clone(),
+                            Arc::clone(&self.repaint),
+                        );
+
+                        if let Some(entry) = created.entry_file {
+                            if let Some(doc_id) = self.open_file(entry) {
+                                self.pending_focus_doc = Some(doc_id);
+                            }
+                        }
+                        self.status_text = format!(
+                            "Created project: {}",
+                            norm_root
+                                .file_name()
+                                .map(|n| n.to_string_lossy().into_owned())
+                                .unwrap_or_else(|| norm_root.display().to_string())
+                        );
+                    }
+                    Err(err) => {
+                        self.status_text = format!("New project failed: {err}");
+                        if let Some(np) = self.new_project.as_mut() {
+                            np.creating = false;
+                            np.error_text = Some(err);
+                        }
+                    }
+                },
                 RuntimeEvent::TerminalLine { kind, text } => {
                     self.push_terminal(kind, text);
                 }
@@ -895,31 +1103,45 @@ impl eframe::App for PyRustApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_events();
 
-        // میانبرهای سراسری Quick Open & Navigation
-        if ctx.input_mut(|i| {
-            i.consume_key(egui::Modifiers::COMMAND, egui::Key::P)
-                || i.consume_key(
-                    egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
+        // میانبر New Project (`Ctrl+Alt+N`)
+        if self.new_project.is_none()
+            && ctx.input_mut(|i| {
+                i.consume_key(
+                    egui::Modifiers::COMMAND | egui::Modifiers::ALT,
                     egui::Key::N,
                 )
-        }) {
-            self.open_quick_open(PaletteMode::Files);
-        } else if ctx.input_mut(|i| {
-            i.consume_key(
-                egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
-                egui::Key::O,
-            )
-        }) {
-            self.open_quick_open(PaletteMode::WorkspaceSymbols);
-        } else if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::F12)) {
-            self.open_quick_open(PaletteMode::DocumentSymbols);
-        } else if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::G)) {
-            self.open_quick_open(PaletteMode::GoToLine);
+            })
+        {
+            self.open_new_project_modal();
+        }
+
+        // میانبرهای سراسری Quick Open & Navigation (only when New Project modal is closed)
+        if self.new_project.is_none() {
+            if ctx.input_mut(|i| {
+                i.consume_key(egui::Modifiers::COMMAND, egui::Key::P)
+                    || i.consume_key(
+                        egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
+                        egui::Key::N,
+                    )
+            }) {
+                self.open_quick_open(PaletteMode::Files);
+            } else if ctx.input_mut(|i| {
+                i.consume_key(
+                    egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
+                    egui::Key::O,
+                )
+            }) {
+                self.open_quick_open(PaletteMode::WorkspaceSymbols);
+            } else if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::F12)) {
+                self.open_quick_open(PaletteMode::DocumentSymbols);
+            } else if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::G)) {
+                self.open_quick_open(PaletteMode::GoToLine);
+            }
         }
 
         // Snapshot modal state before rendering `DockArea` so editors cannot receive
         // keyboard or pointer events (or steal focus) even on the closing frame.
-        let modal_open = self.quick_open.is_some();
+        let modal_open = self.quick_open.is_some() || self.new_project.is_some();
 
         // میانبرهای سراسری
         if !modal_open {
@@ -1003,12 +1225,86 @@ impl eframe::App for PyRustApp {
             }
         }
 
+        // Render New Project modal BEFORE DockArea with strict z-order and input isolation.
+        if let Some(mut np_state) = self.new_project.take() {
+            let np_action =
+                show_new_project_modal(ctx, &mut np_state, &self.interpreters, self.uv_available);
+            match np_action {
+                NewProjectAction::None => {
+                    self.new_project = Some(np_state);
+                }
+                NewProjectAction::Close => {
+                    self.pending_focus_doc = self.active_doc_id;
+                    ctx.request_repaint();
+                }
+                NewProjectAction::BrowseLocation => {
+                    if let Some(folder) = rfd::FileDialog::new().pick_folder() {
+                        np_state.location = folder.display().to_string();
+                    }
+                    self.new_project = Some(np_state);
+                }
+                NewProjectAction::BrowseInterpreter => {
+                    let mut dialog = rfd::FileDialog::new().set_title("Select Python Interpreter");
+                    #[cfg(windows)]
+                    {
+                        dialog = dialog.add_filter("Python Executable", &["exe"]);
+                    }
+                    if let Some(path) = dialog.pick_file() {
+                        if let Some(info) = inspect_interpreter(path.clone(), InterpreterKind::Custom)
+                        {
+                            let existing_pos = self
+                                .interpreters
+                                .iter()
+                                .position(|i| i.path == info.path);
+                            let idx = if let Some(pos) = existing_pos {
+                                pos
+                            } else {
+                                self.interpreters.push(info.clone());
+                                self.interpreters.len() - 1
+                            };
+                            match np_state.env_mode {
+                                EnvMode::Existing => np_state.selected_existing_idx = idx,
+                                EnvMode::NewVenv => {
+                                    let bases = base_interpreters(&self.interpreters);
+                                    if let Some(bpos) =
+                                        bases.iter().position(|b| b.path == info.path)
+                                    {
+                                        np_state.selected_base_idx = bpos;
+                                    }
+                                }
+                            }
+                        } else {
+                            np_state.error_text =
+                                Some(format!("Not a valid Python interpreter: {}", path.display()));
+                        }
+                    }
+                    self.new_project = Some(np_state);
+                }
+                NewProjectAction::Create(cfg) => {
+                    np_state.creating = true;
+                    np_state.error_text = None;
+                    np_state.step_text = "Starting project creation...".to_owned();
+                    self.focus_terminal_tab();
+                    create_project_async(
+                        cfg,
+                        self.runtime_tx.clone(),
+                        Arc::clone(&self.repaint),
+                    );
+                    self.new_project = Some(np_state);
+                }
+            }
+        }
+
         let script_running = self.script_runner.is_running();
 
         // ۱. نوار منو و نوار ابزار اجرا (شبیه PyCharm)
         egui::TopBottomPanel::top("top_bar").show(ctx, |ui| {
             egui::menu::bar(ui, |ui| {
                 ui.menu_button("File", |ui| {
+                    if ui.button("New Project... (Ctrl+Alt+N)").clicked() {
+                        ui.close_menu();
+                        self.open_new_project_modal();
+                    }
                     if ui.button("Open Folder...").clicked() {
                         ui.close_menu();
                         self.open_folder_dialog();
@@ -1091,10 +1387,30 @@ impl eframe::App for PyRustApp {
                         }
                     } else if ui
                         .button(RichText::new("▶ Run").color(Color32::from_rgb(106, 200, 120)))
-                        .on_hover_text("Run active file or cell (F5)")
+                        .on_hover_text("Run selected configuration (F5)")
                         .clicked()
                     {
                         self.run_active();
+                    }
+
+                    if self.run_configs.len() > 1 {
+                        let cur_label = self
+                            .run_configs
+                            .get(self.selected_run_config)
+                            .map(RunConfig::label)
+                            .unwrap_or_else(|| "Current File".to_owned());
+                        egui::ComboBox::from_id_salt("run_config_selector")
+                            .selected_text(cur_label)
+                            .width(165.0)
+                            .show_ui(ui, |ui| {
+                                for (idx, cfg) in self.run_configs.iter().enumerate() {
+                                    ui.selectable_value(
+                                        &mut self.selected_run_config,
+                                        idx,
+                                        cfg.label(),
+                                    );
+                                }
+                            });
                     }
 
                     ui.separator();

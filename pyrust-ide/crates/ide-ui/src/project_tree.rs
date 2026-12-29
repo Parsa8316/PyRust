@@ -163,7 +163,10 @@ impl ProjectTree {
 
 fn should_ignore(name: &str, path: &Path, is_dir: bool) -> bool {
     if is_dir {
-        if IGNORED_DIRS.contains(&name) || name.ends_with(".egg-info") {
+        if IGNORED_DIRS.contains(&name)
+            || name.ends_with(".egg-info")
+            || path.join("pyvenv.cfg").is_file()
+        {
             return true;
         }
     } else if let Some(ext) = path.extension().and_then(|e| e.to_str()) {

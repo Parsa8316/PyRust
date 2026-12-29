@@ -145,6 +145,10 @@ pub fn should_ignore_dir(name: &str) -> bool {
     IGNORED_DIRS.contains(&name)
 }
 
+pub fn should_ignore_dir_path(dir: &Path, name: &str) -> bool {
+    should_ignore_dir(name) || dir.join("pyvenv.cfg").is_file()
+}
+
 pub fn is_python_path(path: &Path) -> bool {
     path.extension()
         .and_then(|ext| ext.to_str())
@@ -194,7 +198,7 @@ pub fn scan_workspace(root: &Path) -> WorkspaceScan {
             }
             if file_type.is_dir() {
                 let name = entry.file_name();
-                if !should_ignore_dir(&name.to_string_lossy()) {
+                if !should_ignore_dir_path(&path, &name.to_string_lossy()) {
                     stack.push(path);
                 }
                 continue;
