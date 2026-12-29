@@ -245,6 +245,39 @@ pub(crate) fn search_workspace_symbols(host: &AnalysisHost, query: &str) -> Vec<
         });
     }
 
+    // 4. Only spill into Cold World external symbols when query is specific and workspace hits are sparse.
+    if query.len() >= 3 && scored.len() < 20 {
+        if let Some(store) = &host.cold_store {
+            store.visit_symbol_candidates(|pkg_key, name, kind, file_path, parent_name, sig_preview, line, col| {
+                let Some(m) = fuzzy_match(query, name) else {
+                    return;
+                };
+                let label = pkg_key.display_name();
+                let subtitle = format_workspace_symbol_subtitle(parent_name, sig_preview, label, line);
+                let title = name.to_owned();
+                let title_len = title.len();
+                let sort_sub = subtitle.clone();
+                // Keep external symbols strictly ranked below workspace matches.
+                let score = m.score + kind_priority_bonus(kind) - 120;
+                scored.push((
+                    score,
+                    title_len,
+                    sort_sub,
+                    QuickOpenItem {
+                        title,
+                        subtitle,
+                        kind: map_symbol_kind(kind),
+                        path: Some(file_path.to_path_buf()),
+                        doc_id: None,
+                        line: Some(line as usize),
+                        col: Some(col as usize),
+                        match_indices: m.match_indices,
+                    },
+                ));
+            });
+        }
+    }
+
     scored.sort_by(|a, b| {
         b.0.cmp(&a.0)
             .then_with(|| a.1.cmp(&b.1))

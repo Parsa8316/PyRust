@@ -66,6 +66,16 @@ pub struct DefinitionLocation {
     pub line: u32,
     /// 0-based char column
     pub col: u32,
+    pub is_external_library: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InterpreterEnv {
+    pub python_path: PathBuf,
+    pub version: String,
+    pub is_venv: bool,
+    pub stdlib_dir: Option<PathBuf>,
+    pub site_packages_dirs: Vec<PathBuf>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -106,6 +116,7 @@ pub struct QuickOpenItem {
 #[derive(Debug)]
 pub enum BackendCommand {
     OpenWorkspace(PathBuf),
+    SetInterpreter(InterpreterEnv),
     OpenDocument {
         doc_id: u64,
         path: Option<PathBuf>,
@@ -157,6 +168,11 @@ pub enum BackendEvent {
     IndexingProgress {
         done: usize,
         total: usize,
+    },
+    ColdIndexingProgress {
+        done: usize,
+        total: usize,
+        current_pkg: String,
     },
     DiagnosticsUpdated {
         doc_id: u64,

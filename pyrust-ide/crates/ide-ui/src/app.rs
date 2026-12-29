@@ -6,25 +6,33 @@ use crate::editor_view::{
 use crate::notebook_view::NotebookAction;
 use crate::project_tree::ProjectTree;
 use crate::quick_open::{show_quick_open, PaletteMode, QuickOpenAction, QuickOpenState};
-use crossbeam_channel::{Receiver, RecvTimeoutError, Sender};
+use crossbeam_channel::{Receiver, Sender};
 use egui::{Color32, RichText};
 use egui_dock::{DockArea, DockState, Style, SurfaceIndex};
-use ide_core::{BackendCommand, BackendEvent, DefinitionLocation, Diagnostic, QuickOpenMode};
+use ide_core::{
+    BackendCommand, BackendEvent, DefinitionLocation, Diagnostic, InterpreterEnv, QuickOpenMode,
+};
 use ide_editor::{CellKind, CellOutput, OpenDocument};
-use ide_python::AnalysisHost;
+use ide_index::{
+    load_or_build_package_shard, load_or_build_stdlib_shard, normalize_root_string,
+    default_cold_cache_dir, discover_installed_packages, MappedShard, PackageKey,
+};
+use ide_python::{extract_cold_file_symbols, scan_workspace_imported_packages, AnalysisHost};
 use ide_runtime::{
-    create_venv_async, discover_interpreters_async, inspect_interpreter, InterpreterKind,
-    KernelOutput, NotebookKernel, PythonInterpreter, RepaintFn, RuntimeEvent, ScriptRunner,
-    ScriptTarget, TerminalLineKind,
+    create_venv_async, discover_interpreters_async, inspect_interpreter,
+    probe_interpreter_env_async, InterpreterKind, KernelOutput, NotebookKernel, PythonInterpreter,
+    RepaintFn, RuntimeEvent, ScriptRunner, ScriptTarget, TerminalLineKind,
 };
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
 const MAX_TERMINAL_LINES: usize = 5_000;
 const MAX_RECENT_FILES: usize = 32;
+const MAX_VENV_TIER2_PACKAGES: usize = 150;
 const EDIT_DEBOUNCE_MS: u64 = 180;
 
 pub struct PyRustApp {
@@ -52,6 +60,8 @@ pub struct PyRustApp {
     // وضعیت مفسر، اجرای اسکریپت و کرنل نوت‌بوک‌ها
     interpreters: Vec<PythonInterpreter>,
     selected_interpreter: Option<usize>,
+    active_env: Option<InterpreterEnv>,
+    cold_index_status: Option<String>,
     creating_venv: bool,
     script_runner: ScriptRunner,
     kernels: HashMap<u64, NotebookKernel>,
@@ -118,6 +128,8 @@ impl PyRustApp {
             pending_focus_doc: None,
             interpreters: Vec::new(),
             selected_interpreter: None,
+            active_env: None,
+            cold_index_status: None,
             creating_venv: false,
             script_runner: ScriptRunner::new(),
             kernels: HashMap::new(),
@@ -197,6 +209,7 @@ impl PyRustApp {
                     self.selected_interpreter = Some(self.interpreters.len() - 1);
                 }
                 self.status_text = format!("Selected interpreter: {}", info.short_label());
+                self.trigger_probe_current_interpreter();
             } else {
                 let msg = format!("Not a valid Python interpreter: {}", path.display());
                 self.status_text = msg.clone();
@@ -451,12 +464,54 @@ impl PyRustApp {
         }
     }
 
+    fn trigger_probe_current_interpreter(&mut self) {
+        if let Some(interp) = self.current_interpreter().cloned() {
+            let already_probed = self
+                .active_env
+                .as_ref()
+                .is_some_and(|env| normalize_path(&env.python_path) == normalize_path(&interp.path));
+            if !already_probed {
+                probe_interpreter_env_async(
+                    interp,
+                    self.runtime_tx.clone(),
+                    Arc::clone(&self.repaint),
+                );
+            }
+        }
+    }
+
+    fn is_library_path(&self, path: &Path) -> bool {
+        let Some(env) = self.active_env.as_ref() else {
+            return false;
+        };
+        let norm = normalize_root_string(path);
+        let matches_root = |root: &Path| {
+            let nr = normalize_root_string(root);
+            norm == nr
+                || norm
+                    .strip_prefix(nr.as_str())
+                    .is_some_and(|rest| rest.starts_with('/'))
+        };
+        env.stdlib_dir.as_deref().is_some_and(matches_root)
+            || env.site_packages_dirs.iter().any(|p| matches_root(p))
+    }
+
     fn open_file(&mut self, path: PathBuf) -> Option<u64> {
+        self.open_file_with_mode(path, false)
+    }
+
+    fn open_file_with_mode(&mut self, path: PathBuf, force_read_only: bool) -> Option<u64> {
         let path = normalize_path(&path);
+        let read_only = force_read_only || self.is_library_path(&path);
         if let Some((&existing_id, _)) = self.documents.iter().find(|(_, doc)| {
             doc.path()
                 .is_some_and(|open_path| normalize_path(open_path) == path)
         }) {
+            if read_only {
+                if let Some(OpenDocument::Text(text_doc)) = self.documents.get_mut(&existing_id) {
+                    text_doc.read_only = true;
+                }
+            }
             if let Some(location) = self.dock_state.find_tab(&IdeTab::Editor(existing_id)) {
                 self.dock_state.set_active_tab(location);
             } else {
@@ -468,11 +523,11 @@ impl PyRustApp {
         }
 
         match OpenDocument::from_file(path.clone()) {
-            Ok(doc) => {
+            Ok(mut doc) => {
                 let doc_id = self.next_doc_id;
                 self.next_doc_id += 1;
-                self.status_text = format!("Opened {}", doc.title());
-                if let OpenDocument::Text(ref text_doc) = doc {
+                if let OpenDocument::Text(ref mut text_doc) = doc {
+                    text_doc.read_only = read_only;
                     if text_doc.is_python() {
                         let _ = self.cmd_tx.send(BackendCommand::OpenDocument {
                             doc_id,
@@ -482,6 +537,7 @@ impl PyRustApp {
                         });
                     }
                 }
+                self.status_text = format!("Opened {}", doc.title());
                 self.documents.insert(doc_id, doc);
                 self.push_editor_tab(doc_id);
                 self.active_doc_id = Some(doc_id);
@@ -500,6 +556,11 @@ impl PyRustApp {
     fn jump_to_location(&mut self, loc: DefinitionLocation) {
         let target_doc_id =
             if let Some(id) = loc.doc_id.filter(|id| self.documents.contains_key(id)) {
+                if loc.is_external_library {
+                    if let Some(OpenDocument::Text(text_doc)) = self.documents.get_mut(&id) {
+                        text_doc.read_only = true;
+                    }
+                }
                 if let Some(tab_loc) = self.dock_state.find_tab(&IdeTab::Editor(id)) {
                     self.dock_state.set_active_tab(tab_loc);
                 }
@@ -509,7 +570,7 @@ impl PyRustApp {
                 }
                 Some(id)
             } else if let Some(path) = loc.path {
-                self.open_file(path)
+                self.open_file_with_mode(path, loc.is_external_library)
             } else {
                 None
             };
@@ -607,6 +668,10 @@ impl PyRustApp {
             let Some(doc) = self.documents.get_mut(&doc_id) else {
                 return;
             };
+            if doc.is_read_only() {
+                self.status_text = "Read-only library file cannot be saved.".to_owned();
+                return;
+            }
 
             let default_name = doc.title().to_owned();
             let result = if doc.path().is_some() {
@@ -661,6 +726,19 @@ impl PyRustApp {
                 }
                 BackendEvent::IndexingProgress { done, total } => {
                     self.status_text = format!("Indexing workspace: {done}/{total}");
+                }
+                BackendEvent::ColdIndexingProgress {
+                    done,
+                    total,
+                    current_pkg,
+                } => {
+                    if total > 0 && done < total {
+                        self.cold_index_status = Some(format!(
+                            "Indexing stdlib & packages: {done}/{total} ({current_pkg})..."
+                        ));
+                    } else {
+                        self.cold_index_status = None;
+                    }
                 }
                 BackendEvent::DiagnosticsUpdated {
                     doc_id,
@@ -754,6 +832,13 @@ impl PyRustApp {
                         Some(py) => format!("Interpreter: {}", py.short_label()),
                         None => "No Python interpreter found".to_owned(),
                     };
+                    self.trigger_probe_current_interpreter();
+                }
+                RuntimeEvent::InterpreterEnvReady(env_opt) => {
+                    if let Some(env) = env_opt {
+                        self.active_env = Some(env.clone());
+                        let _ = self.cmd_tx.send(BackendCommand::SetInterpreter(env));
+                    }
                 }
                 RuntimeEvent::VenvCreated(res) => {
                     self.creating_venv = false;
@@ -764,6 +849,8 @@ impl PyRustApp {
                             self.selected_interpreter = Some(0);
                             self.project_tree.refresh();
                             self.status_text = format!("Active: {}", info.short_label());
+                            self.active_env = None;
+                            self.trigger_probe_current_interpreter();
                         }
                         Err(err) => {
                             self.status_text = format!("venv error: {err}");
@@ -904,6 +991,7 @@ impl eframe::App for PyRustApp {
                             path: item.path,
                             line: item.line.unwrap_or(0) as u32,
                             col: item.col.unwrap_or(0) as u32,
+                            is_external_library: false,
                         });
                     } else if let Some(path) = item.path {
                         if let Some(opened_id) = self.open_file(path) {
@@ -1038,6 +1126,7 @@ impl eframe::App for PyRustApp {
 
                     let mut browse_clicked = false;
                     let mut rescan_clicked = false;
+                    let mut interp_changed = false;
 
                     egui::ComboBox::from_id_salt("interpreter_selector")
                         .selected_text(selected_label)
@@ -1049,6 +1138,7 @@ impl eframe::App for PyRustApp {
                                     self.selected_interpreter = Some(idx);
                                     self.status_text =
                                         format!("Interpreter: {}", interp.short_label());
+                                    interp_changed = !is_sel;
                                 }
                             }
                             if !self.interpreters.is_empty() {
@@ -1061,6 +1151,10 @@ impl eframe::App for PyRustApp {
                                 rescan_clicked = true;
                             }
                         });
+
+                    if interp_changed {
+                        self.trigger_probe_current_interpreter();
+                    }
 
                     if browse_clicked {
                         self.browse_custom_interpreter();
@@ -1080,6 +1174,14 @@ impl eframe::App for PyRustApp {
         egui::TopBottomPanel::bottom("status_bar").show(ctx, |ui| {
             ui.horizontal(|ui| {
                 ui.label(&self.status_text);
+                if let Some(cold_msg) = &self.cold_index_status {
+                    ui.separator();
+                    ui.label(
+                        RichText::new(cold_msg)
+                            .small()
+                            .color(Color32::from_rgb(138, 178, 232)),
+                    );
+                }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let interp_text = self
                         .current_interpreter()
@@ -1090,8 +1192,13 @@ impl eframe::App for PyRustApp {
                         let cursor_info = doc.status_cursor_info();
                         let lang = doc.language_label();
                         let dirty = if doc.is_dirty() { " [Modified]" } else { "" };
+                        let ro = if doc.is_read_only() {
+                            " [Library · Read-Only]"
+                        } else {
+                            ""
+                        };
                         ui.label(format!(
-                            "{cursor_info} | {lang}{dirty} | {interp_text} | UTF-8"
+                            "{cursor_info} | {lang}{dirty}{ro} | {interp_text} | UTF-8"
                         ));
                     } else {
                         ui.label(format!("No active file | {interp_text} | UTF-8"));
@@ -1448,6 +1555,201 @@ struct PendingEdit {
     deadline: Instant,
 }
 
+enum ColdWorkerMsg {
+    ShardReady {
+        generation: u64,
+        key: PackageKey,
+        shard: MappedShard,
+    },
+    Progress {
+        generation: u64,
+        done: usize,
+        total: usize,
+        current_pkg: String,
+    },
+    Finished {
+        generation: u64,
+        count: usize,
+        is_venv: bool,
+    },
+}
+
+enum ColdRequest {
+    Package(String),
+}
+
+enum WorkerEvent {
+    Cmd(BackendCommand),
+    Cold(ColdWorkerMsg),
+    FlushDue,
+    Closed,
+}
+
+fn spawn_cold_indexer(
+    generation: u64,
+    cancel: Arc<AtomicBool>,
+    env: InterpreterEnv,
+    workspace_root: Option<PathBuf>,
+    initial_imports: Vec<String>,
+    cold_tx: Sender<ColdWorkerMsg>,
+    cold_req_rx: Receiver<ColdRequest>,
+) {
+    thread::Builder::new()
+        .name("ide-cold-index".into())
+        .spawn(move || {
+            let cache_dir = default_cold_cache_dir();
+            let installed = discover_installed_packages(&env.site_packages_dirs);
+            let mut tier1_pkgs: Vec<String> = Vec::new();
+            let mut seen: HashSet<String> = HashSet::new();
+
+            for imp in initial_imports {
+                if installed.contains_key(&imp) && seen.insert(imp.clone()) {
+                    tier1_pkgs.push(imp);
+                }
+            }
+            if let Some(ref ws_root) = workspace_root {
+                for imp in scan_workspace_imported_packages(ws_root) {
+                    if installed.contains_key(&imp) && seen.insert(imp.clone()) {
+                        tier1_pkgs.push(imp);
+                    }
+                }
+            }
+            tier1_pkgs.sort();
+
+            let mut tier2_pkgs: Vec<String> = Vec::new();
+            if env.is_venv {
+                let mut rest: Vec<String> = installed
+                    .keys()
+                    .filter(|name| !seen.contains(*name))
+                    .cloned()
+                    .collect();
+                rest.sort();
+                rest.truncate(MAX_VENV_TIER2_PACKAGES);
+                tier2_pkgs = rest;
+            }
+
+            let has_stdlib = env.stdlib_dir.is_some();
+            let total = usize::from(has_stdlib) + tier1_pkgs.len() + tier2_pkgs.len();
+            let mut done = 0usize;
+            let mut indexed_pkgs = 0usize;
+            let mut loaded_pkgs: HashSet<String> = HashSet::new();
+
+            // Tier 1a: stdlib first.
+            if let Some(ref stdlib_dir) = env.stdlib_dir {
+                if cancel.load(Ordering::Relaxed) {
+                    return;
+                }
+                let _ = cold_tx.send(ColdWorkerMsg::Progress {
+                    generation,
+                    done,
+                    total,
+                    current_pkg: "stdlib".to_owned(),
+                });
+                if let Ok(Some(shard)) = load_or_build_stdlib_shard(
+                    &cache_dir,
+                    &env.version,
+                    stdlib_dir,
+                    extract_cold_file_symbols,
+                    &cancel,
+                ) {
+                    if !cancel.load(Ordering::Relaxed) {
+                        let _ = cold_tx.send(ColdWorkerMsg::ShardReady {
+                            generation,
+                            key: PackageKey::Stdlib,
+                            shard,
+                        });
+                    }
+                }
+                done += 1;
+            }
+
+            // Tier 1b: workspace-imported packages immediately.
+            // Tier 2: remaining `.venv` packages (capped at `MAX_VENV_TIER2_PACKAGES`).
+            for pkg in tier1_pkgs.into_iter().chain(tier2_pkgs.into_iter()) {
+                if cancel.load(Ordering::Relaxed) {
+                    return;
+                }
+                let Some(spec) = installed.get(&pkg) else {
+                    done += 1;
+                    continue;
+                };
+                let _ = cold_tx.send(ColdWorkerMsg::Progress {
+                    generation,
+                    done,
+                    total,
+                    current_pkg: pkg.clone(),
+                });
+                if let Ok(Some(shard)) = load_or_build_package_shard(
+                    &cache_dir,
+                    spec,
+                    extract_cold_file_symbols,
+                    &cancel,
+                ) {
+                    if !cancel.load(Ordering::Relaxed) {
+                        loaded_pkgs.insert(pkg.clone());
+                        indexed_pkgs += 1;
+                        let _ = cold_tx.send(ColdWorkerMsg::ShardReady {
+                            generation,
+                            key: PackageKey::Package(pkg),
+                            shard,
+                        });
+                    }
+                }
+                done += 1;
+            }
+
+            if !cancel.load(Ordering::Relaxed) {
+                let _ = cold_tx.send(ColdWorkerMsg::Finished {
+                    generation,
+                    count: indexed_pkgs,
+                    is_venv: env.is_venv,
+                });
+            }
+
+            // Idle on blocking `recv()` until a new on-demand import request arrives or cancelled.
+            while let Ok(req) = cold_req_rx.recv() {
+                if cancel.load(Ordering::Relaxed) {
+                    break;
+                }
+                let ColdRequest::Package(pkg) = req;
+                if loaded_pkgs.contains(&pkg) {
+                    continue;
+                }
+                let Some(spec) = installed.get(&pkg) else {
+                    continue;
+                };
+                let _ = cold_tx.send(ColdWorkerMsg::Progress {
+                    generation,
+                    done: 0,
+                    total: 1,
+                    current_pkg: pkg.clone(),
+                });
+                if let Ok(Some(shard)) = load_or_build_package_shard(
+                    &cache_dir,
+                    spec,
+                    extract_cold_file_symbols,
+                    &cancel,
+                ) {
+                    if !cancel.load(Ordering::Relaxed) {
+                        loaded_pkgs.insert(pkg.clone());
+                        let _ = cold_tx.send(ColdWorkerMsg::ShardReady {
+                            generation,
+                            key: PackageKey::Package(pkg),
+                            shard,
+                        });
+                    }
+                }
+                let _ = cold_tx.send(ColdWorkerMsg::Progress {
+                    generation,
+                    done: 1,
+                    total: 1,
+                    current_pkg: String::new(),
+                });
+            }
+        })
+        .ok();
+}
+
 fn spawn_backend_worker(
     cmd_rx: Receiver<BackendCommand>,
     event_tx: Sender<BackendEvent>,
@@ -1459,6 +1761,28 @@ fn spawn_backend_worker(
             let mut host = AnalysisHost::new();
             let mut pending_edits: HashMap<u64, PendingEdit> = HashMap::new();
             let debounce = Duration::from_millis(EDIT_DEBOUNCE_MS);
+
+            let (cold_tx, cold_rx) = crossbeam_channel::unbounded::<ColdWorkerMsg>();
+            let cold_gen = Arc::new(AtomicU64::new(0));
+            let mut cold_cancel = Arc::new(AtomicBool::new(false));
+            let mut cold_req_tx: Option<Sender<ColdRequest>> = None;
+            let mut cold_queued_pkgs: HashSet<String> = HashSet::new();
+            let mut active_env: Option<InterpreterEnv> = None;
+
+            let queue_new_imports = |host: &AnalysisHost,
+                                     req_tx: &Option<Sender<ColdRequest>>,
+                                     queued: &mut HashSet<String>| {
+                let Some(tx) = req_tx.as_ref() else {
+                    return;
+                };
+                for pkg in host.imported_packages_in_open_docs() {
+                    let installed = host.has_cold_package_installed(&pkg);
+                    let loaded = host.has_cold_package_loaded(&pkg);
+                    if installed && !loaded && queued.insert(pkg.clone()) {
+                        let _ = tx.send(ColdRequest::Package(pkg));
+                    }
+                }
+            };
 
             let flush_doc =
                 |doc_id: u64, pending: &mut HashMap<u64, PendingEdit>, host: &mut AnalysisHost| {
@@ -1474,36 +1798,126 @@ fn spawn_backend_worker(
                     }
                 };
 
-            loop {
-                // When no debounced edits are queued, sleep on `recv()` with zero CPU usage.
-                let next_cmd =
-                    if let Some(earliest) = pending_edits.values().map(|e| e.deadline).min() {
-                        let wait = earliest.saturating_duration_since(Instant::now());
-                        match cmd_rx.recv_timeout(wait) {
-                            Ok(cmd) => Some(cmd),
-                            Err(RecvTimeoutError::Timeout) => {
-                                let now = Instant::now();
-                                let due: Vec<u64> = pending_edits
-                                    .iter()
-                                    .filter(|(_, e)| e.deadline <= now)
-                                    .map(|(&id, _)| id)
-                                    .collect();
-                                for doc_id in due {
-                                    flush_doc(doc_id, &mut pending_edits, &mut host);
-                                }
-                                continue;
-                            }
-                            Err(RecvTimeoutError::Disconnected) => break,
-                        }
-                    } else {
-                        match cmd_rx.recv() {
-                            Ok(cmd) => Some(cmd),
-                            Err(_) => break,
-                        }
-                    };
+            let restart_cold_indexer = |env: InterpreterEnv,
+                                        host: &mut AnalysisHost,
+                                        cold_gen: &Arc<AtomicU64>,
+                                        cold_cancel: &mut Arc<AtomicBool>,
+                                        cold_req_tx: &mut Option<Sender<ColdRequest>>,
+                                        cold_queued_pkgs: &mut HashSet<String>| {
+                cold_cancel.store(true, Ordering::Release);
+                *cold_req_tx = None;
+                let next_gen = cold_gen.fetch_add(1, Ordering::AcqRel) + 1;
+                let next_cancel = Arc::new(AtomicBool::new(false));
+                *cold_cancel = Arc::clone(&next_cancel);
+                cold_queued_pkgs.clear();
 
-                let Some(cmd) = next_cmd else {
-                    continue;
+                let initial_imports = host.imported_packages_in_open_docs();
+                let ws_root = host.workspace_root().map(Path::to_path_buf);
+                host.set_interpreter(env.clone());
+
+                let (req_tx, req_rx) = crossbeam_channel::unbounded::<ColdRequest>();
+                *cold_req_tx = Some(req_tx);
+                spawn_cold_indexer(
+                    next_gen,
+                    next_cancel,
+                    env,
+                    ws_root,
+                    initial_imports,
+                    cold_tx.clone(),
+                    req_rx,
+                );
+            };
+
+            loop {
+                // Sleep with zero CPU usage when no debounced edits are queued.
+                let next_event = if let Some(earliest) =
+                    pending_edits.values().map(|e| e.deadline).min()
+                {
+                    let wait = earliest.saturating_duration_since(Instant::now());
+                    crossbeam_channel::select! {
+                        recv(cmd_rx) -> msg => match msg {
+                            Ok(cmd) => WorkerEvent::Cmd(cmd),
+                            Err(_) => WorkerEvent::Closed,
+                        },
+                        recv(cold_rx) -> msg => match msg {
+                            Ok(ev) => WorkerEvent::Cold(ev),
+                            Err(_) => WorkerEvent::FlushDue,
+                        },
+                        default(wait) => WorkerEvent::FlushDue,
+                    }
+                } else {
+                    crossbeam_channel::select! {
+                        recv(cmd_rx) -> msg => match msg {
+                            Ok(cmd) => WorkerEvent::Cmd(cmd),
+                            Err(_) => WorkerEvent::Closed,
+                        },
+                        recv(cold_rx) -> msg => match msg {
+                            Ok(ev) => WorkerEvent::Cold(ev),
+                            Err(_) => continue,
+                        },
+                    }
+                };
+
+                let cmd = match next_event {
+                    WorkerEvent::Closed => break,
+                    WorkerEvent::FlushDue => {
+                        let now = Instant::now();
+                        let due: Vec<u64> = pending_edits
+                            .iter()
+                            .filter(|(_, e)| e.deadline <= now)
+                            .map(|(&id, _)| id)
+                            .collect();
+                        for doc_id in due {
+                            flush_doc(doc_id, &mut pending_edits, &mut host);
+                        }
+                        queue_new_imports(&host, &cold_req_tx, &mut cold_queued_pkgs);
+                        continue;
+                    }
+                    WorkerEvent::Cold(msg) => {
+                        let cur_gen = cold_gen.load(Ordering::Acquire);
+                        match msg {
+                            ColdWorkerMsg::ShardReady {
+                                generation,
+                                key,
+                                shard,
+                            } if generation == cur_gen => {
+                                host.install_cold_shard(key, shard);
+                                egui_ctx.request_repaint();
+                            }
+                            ColdWorkerMsg::Progress {
+                                generation,
+                                done,
+                                total,
+                                current_pkg,
+                            } if generation == cur_gen => {
+                                let _ = event_tx.send(BackendEvent::ColdIndexingProgress {
+                                    done,
+                                    total,
+                                    current_pkg,
+                                });
+                                egui_ctx.request_repaint();
+                            }
+                            ColdWorkerMsg::Finished {
+                                generation,
+                                count,
+                                is_venv,
+                            } if generation == cur_gen => {
+                                let _ = event_tx.send(BackendEvent::ColdIndexingProgress {
+                                    done: count,
+                                    total: count,
+                                    current_pkg: String::new(),
+                                });
+                                let mode = if is_venv { ".venv" } else { "imported" };
+                                let _ = event_tx.send(BackendEvent::StatusMessage(format!(
+                                    "Indexed {count} packages ({mode})"
+                                )));
+                                egui_ctx.request_repaint();
+                            }
+                            _ => {}
+                        }
+                        continue;
+                    }
+                    WorkerEvent::Cmd(cmd) => cmd,
                 };
 
                 match cmd {
@@ -1531,6 +1945,28 @@ fn spawn_backend_worker(
                                 )));
                             }
                         }
+                        if let Some(env) = active_env.clone() {
+                            restart_cold_indexer(
+                                env,
+                                &mut host,
+                                &cold_gen,
+                                &mut cold_cancel,
+                                &mut cold_req_tx,
+                                &mut cold_queued_pkgs,
+                            );
+                        }
+                        egui_ctx.request_repaint();
+                    }
+                    BackendCommand::SetInterpreter(env) => {
+                        active_env = Some(env.clone());
+                        restart_cold_indexer(
+                            env,
+                            &mut host,
+                            &cold_gen,
+                            &mut cold_cancel,
+                            &mut cold_req_tx,
+                            &mut cold_queued_pkgs,
+                        );
                         egui_ctx.request_repaint();
                     }
                     BackendCommand::OpenDocument {
@@ -1546,6 +1982,7 @@ fn spawn_backend_worker(
                             version,
                             diagnostics,
                         });
+                        queue_new_imports(&host, &cold_req_tx, &mut cold_queued_pkgs);
                         egui_ctx.request_repaint();
                     }
                     BackendCommand::DocumentChanged {
@@ -1582,6 +2019,7 @@ fn spawn_backend_worker(
                             "Synced on disk: {}",
                             path.display()
                         )));
+                        queue_new_imports(&host, &cold_req_tx, &mut cold_queued_pkgs);
                         egui_ctx.request_repaint();
                     }
                     BackendCommand::DocumentClosed { doc_id } => {
@@ -1596,6 +2034,7 @@ fn spawn_backend_worker(
                         manual,
                     } => {
                         flush_doc(doc_id, &mut pending_edits, &mut host);
+                        queue_new_imports(&host, &cold_req_tx, &mut cold_queued_pkgs);
                         let list =
                             host.completions(doc_id, version, request_id, cursor_byte, manual);
                         let _ = event_tx.send(BackendEvent::CompletionsReady(list));
@@ -1646,7 +2085,11 @@ fn spawn_backend_worker(
                         });
                         egui_ctx.request_repaint();
                     }
-                    BackendCommand::Shutdown => break,
+                    BackendCommand::Shutdown => {
+                        cold_cancel.store(true, Ordering::Release);
+                        drop(cold_req_tx);
+                        break;
+                    }
                 }
             }
         })

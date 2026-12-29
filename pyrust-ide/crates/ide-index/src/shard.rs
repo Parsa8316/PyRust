@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const SHARD_MAGIC: [u8; 8] = *b"PYRSTIDX";
-pub const SHARD_SCHEMA_VERSION: u32 = 1;
+pub const SHARD_SCHEMA_VERSION: u32 = 2;
 /// Multiple of 16 bytes so the archived root directly follows an OS page-aligned mmap safely.
 pub const HEADER_SIZE: usize = 64;
 
@@ -130,6 +130,8 @@ impl MappedShard {
 
         if archived.strings.offsets.is_empty()
             || archived.file_symbol_ranges.len() != archived.files.len()
+            || archived.file_reexport_ranges.len() != archived.files.len()
+            || archived.file_all_ranges.len() != archived.files.len()
         {
             return Err(ShardError::CorruptLayout);
         }
@@ -157,6 +159,16 @@ impl MappedShard {
 
 /// Serializes `shard` into a new versioned filename in `cache_dir` (never overwriting in place).
 pub fn write_shard(cache_dir: &Path, ws_hash: u64, shard: &IndexShard) -> io::Result<PathBuf> {
+    let prefix = format!("shard-{ws_hash:016x}-");
+    write_named_shard(cache_dir, &prefix, shard)
+}
+
+/// Serializes `shard` under `cache_dir` with a unique versioned filename starting with `prefix`.
+pub fn write_named_shard(
+    cache_dir: &Path,
+    prefix: &str,
+    shard: &IndexShard,
+) -> io::Result<PathBuf> {
     fs::create_dir_all(cache_dir)?;
 
     let payload = rkyv::to_bytes::<rkyv::rancor::Error>(shard)
@@ -177,7 +189,7 @@ pub fn write_shard(cache_dir: &Path, ws_hash: u64, shard: &IndexShard) -> io::Re
         .unwrap_or(0);
     let seq = SHARD_SEQ.fetch_add(1, Ordering::Relaxed);
 
-    let stem = format!("shard-{ws_hash:016x}-{nanos:016x}-{seq:06x}");
+    let stem = format!("{prefix}{nanos:016x}-{seq:06x}");
     let tmp_path = cache_dir.join(format!("{stem}.{TMP_EXT}"));
     let final_path = cache_dir.join(format!("{stem}.{SHARD_EXT}"));
 
@@ -194,9 +206,8 @@ pub fn write_shard(cache_dir: &Path, ws_hash: u64, shard: &IndexShard) -> io::Re
     Ok(final_path)
 }
 
-/// Lists cached shard paths for `ws_hash` sorted newest-first by filename generation key.
-pub fn list_workspace_shards(cache_dir: &Path, ws_hash: u64) -> Vec<PathBuf> {
-    let prefix = format!("shard-{ws_hash:016x}-");
+/// Lists cached shard paths matching `prefix` sorted newest-first by filename generation key.
+pub fn list_named_shards(cache_dir: &Path, prefix: &str) -> Vec<PathBuf> {
     let Ok(entries) = fs::read_dir(cache_dir) else {
         return Vec::new();
     };
@@ -204,7 +215,7 @@ pub fn list_workspace_shards(cache_dir: &Path, ws_hash: u64) -> Vec<PathBuf> {
         .flatten()
         .filter_map(|e| {
             let name = e.file_name().to_string_lossy().into_owned();
-            if name.starts_with(&prefix) && name.ends_with(&format!(".{SHARD_EXT}")) {
+            if name.starts_with(prefix) && name.ends_with(&format!(".{SHARD_EXT}")) {
                 Some(e.path())
             } else {
                 None
@@ -215,15 +226,20 @@ pub fn list_workspace_shards(cache_dir: &Path, ws_hash: u64) -> Vec<PathBuf> {
     paths
 }
 
-/// Removes old shard generations and leftover `.tmp` files for `ws_hash` after unmapping.
-pub fn cleanup_old_shards(cache_dir: &Path, ws_hash: u64, keep_path: Option<&Path>) {
+/// Lists cached shard paths for `ws_hash` sorted newest-first by filename generation key.
+pub fn list_workspace_shards(cache_dir: &Path, ws_hash: u64) -> Vec<PathBuf> {
     let prefix = format!("shard-{ws_hash:016x}-");
+    list_named_shards(cache_dir, &prefix)
+}
+
+/// Removes old shard generations and leftover `.tmp` files matching `prefix` after unmapping.
+pub fn cleanup_named_shards(cache_dir: &Path, prefix: &str, keep_path: Option<&Path>) {
     let Ok(entries) = fs::read_dir(cache_dir) else {
         return;
     };
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
-        if !name.starts_with(&prefix) {
+        if !name.starts_with(prefix) {
             continue;
         }
         let path = entry.path();
@@ -234,6 +250,12 @@ pub fn cleanup_old_shards(cache_dir: &Path, ws_hash: u64, keep_path: Option<&Pat
             let _ = fs::remove_file(path);
         }
     }
+}
+
+/// Removes old shard generations and leftover `.tmp` files for `ws_hash` after unmapping.
+pub fn cleanup_old_shards(cache_dir: &Path, ws_hash: u64, keep_path: Option<&Path>) {
+    let prefix = format!("shard-{ws_hash:016x}-");
+    cleanup_named_shards(cache_dir, &prefix, keep_path);
 }
 
 pub fn normalize_root_string(root: &Path) -> String {
@@ -275,4 +297,36 @@ pub fn default_cache_dir() -> PathBuf {
         }
     }
     std::env::temp_dir().join("pyrust-ide-index")
+}
+
+/// Shared user-level cache directory for Cold World (`stdlib` + per-package) shards.
+pub fn default_cold_cache_dir() -> PathBuf {
+    #[cfg(windows)]
+    if let Some(base) = std::env::var_os("LOCALAPPDATA") {
+        return PathBuf::from(base)
+            .join("PyRustIDE")
+            .join("cache")
+            .join("cold");
+    }
+    #[cfg(target_os = "macos")]
+    if let Some(home) = std::env::var_os("HOME") {
+        return PathBuf::from(home)
+            .join("Library")
+            .join("Caches")
+            .join("pyrust-ide")
+            .join("cold");
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        if let Some(xdg) = std::env::var_os("XDG_CACHE_HOME") {
+            return PathBuf::from(xdg).join("pyrust-ide").join("cold");
+        }
+        if let Some(home) = std::env::var_os("HOME") {
+            return PathBuf::from(home)
+                .join(".cache")
+                .join("pyrust-ide")
+                .join("cold");
+        }
+    }
+    std::env::temp_dir().join("pyrust-ide-cold")
 }

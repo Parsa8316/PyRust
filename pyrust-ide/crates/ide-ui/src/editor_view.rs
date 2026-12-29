@@ -550,12 +550,30 @@ fn handle_editor_input(
                     out.modified |= doc.version != old_version;
                     out.cursor_moved |= doc.cursor != old_cursor;
 
-                    if doc.is_python() {
+                    if doc.is_python() && !doc.read_only {
+                        let line_idx = doc.cursor_line_col().0;
+                        let line_col = doc.cursor_line_col().1;
+                        let line_cow = doc.line_cow(line_idx);
+                        let prefix_on_line: String = line_cow.chars().take(line_col).collect();
+                        let trimmed_line = prefix_on_line.trim_start();
+                        let in_import_stmt = trimmed_line.starts_with("import ")
+                            || trimmed_line.starts_with("from ");
+
                         if clean == "." {
+                            out.trigger_completion = Some((doc.cursor_byte(), false));
+                        } else if clean == " "
+                            && (trimmed_line == "import "
+                                || trimmed_line == "from "
+                                || (in_import_stmt && trimmed_line.ends_with(" import ")))
+                        {
                             out.trigger_completion = Some((doc.cursor_byte(), false));
                         } else if clean.chars().all(|c| c.is_alphanumeric() || c == '_') {
                             let (prefix, after_dot) = doc.identifier_prefix_at_cursor();
-                            if prefix.len() >= 2 || after_dot || popup_open {
+                            if prefix.len() >= 2
+                                || after_dot
+                                || popup_open
+                                || (in_import_stmt && !prefix.is_empty())
+                            {
                                 out.trigger_completion = Some((doc.cursor_byte(), false));
                             }
                         } else if popup_open {

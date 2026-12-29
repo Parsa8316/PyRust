@@ -11,5 +11,6 @@ crossbeam-channel.workspace = true
 rfd.workspace = true
 ide-core.workspace = true
 ide-editor.workspace = true
+ide-index.workspace = true
 ide-python.workspace = true
 ide-runtime.workspace = true

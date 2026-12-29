@@ -298,6 +298,7 @@ impl TabViewer for IdeTabViewer<'_> {
                                     path: diag.path.clone(),
                                     line: diag.line,
                                     col: diag.col,
+                                    is_external_library: false,
                                 });
                             }
                         }

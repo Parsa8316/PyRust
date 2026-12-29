@@ -1,14 +1,20 @@
+mod cold;
 mod schema;
 mod shard;
 mod walk;
 
+pub use cold::{
+    discover_installed_packages, load_or_build_package_shard, load_or_build_stdlib_shard,
+    ColdIndexStore, ColdSymbolView, InstalledPackageSpec, ModuleExports, PackageKey, ReexportView,
+};
 pub use schema::{
-    FileEntry, FileId, IndexShard, NameId, RawSymbol, StringTable, StringTableBuilder, SymbolId,
-    SymbolKind, SymbolRecord, SymbolView,
+    ClassBaseRecord, FileEntry, FileId, IndexShard, NameId, RawFileExtraction, RawReexport,
+    RawSymbol, ReexportRecord, StringTable, StringTableBuilder, SymbolId, SymbolKind,
+    SymbolRecord, SymbolView,
 };
 pub use shard::{
-    default_cache_dir, normalize_root_string, workspace_cache_hash, MappedShard, ShardError,
-    HEADER_SIZE, SHARD_MAGIC, SHARD_SCHEMA_VERSION,
+    default_cache_dir, default_cold_cache_dir, normalize_root_string, workspace_cache_hash,
+    MappedShard, ShardError, HEADER_SIZE, SHARD_MAGIC, SHARD_SCHEMA_VERSION,
 };
 pub use walk::{
     collect_project_files, collect_python_files, is_project_file_path, is_python_path,
@@ -562,6 +568,9 @@ where
     module_files
         .sort_by(|(na, fa), (nb, fb)| get_str(*na).cmp(get_str(*nb)).then_with(|| fa.cmp(fb)));
 
+    let file_reexport_ranges = vec![(0u32, 0u32); file_entries.len()];
+    let file_all_ranges = vec![(0u32, 0u32); file_entries.len()];
+
     IndexShard {
         root_path: normalized_root.to_owned(),
         strings: table,
@@ -570,6 +579,11 @@ where
         file_symbol_ranges,
         name_sorted_symbols,
         module_files,
+        reexports: Vec::new(),
+        file_reexport_ranges,
+        class_bases: Vec::new(),
+        all_exports: Vec::new(),
+        file_all_ranges,
     }
 }
 
@@ -917,6 +931,146 @@ mod tests {
 
         drop(rebuilt3);
         let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&cache);
+    }
+
+    #[test]
+    fn cold_store_prefers_pyi_skips_noise_reuses_cache_and_recovers_corruption() {
+        let site_pkgs = make_temp_dir("cold_site");
+        let cache = make_temp_dir("cold_cache");
+        let pkg = site_pkgs.join("mypkg");
+        fs::create_dir_all(pkg.join("tests")).unwrap();
+        fs::create_dir_all(pkg.join("__pycache__")).unwrap();
+        fs::create_dir_all(site_pkgs.join("mypkg-1.0.dist-info")).unwrap();
+        fs::write(
+            site_pkgs.join("mypkg-1.0.dist-info/METADATA"),
+            "Name: mypkg\nVersion: 1.0\n",
+        )
+        .unwrap();
+
+        // Both `.py` and `.pyi` exist -> only `.pyi` should be indexed!
+        fs::write(pkg.join("__init__.py"), "def wrong_py(): pass\n").unwrap();
+        fs::write(
+            pkg.join("__init__.pyi"),
+            "from .core import Widget\n",
+        )
+        .unwrap();
+        fs::write(pkg.join("core.py"), "class Widget:\n    pass\n").unwrap();
+        fs::write(pkg.join("tests/test_core.py"), "def test_skip(): pass\n").unwrap();
+        fs::write(pkg.join("__pycache__/core.py"), "def cache_skip(): pass\n").unwrap();
+
+        // PEP 561 `-stubs` package for another package.
+        let stub_pkg = site_pkgs.join("demo-stubs");
+        fs::create_dir_all(&stub_pkg).unwrap();
+        fs::write(stub_pkg.join("__init__.pyi"), "class StubThing:\n    pass\n").unwrap();
+
+        let cold_extractor = |path: &Path, mod_name: &str, source: &str| {
+            let mut ext = RawFileExtraction::default();
+            ext.symbols.push(RawSymbol {
+                name: mod_name.to_owned(),
+                kind: SymbolKind::Module,
+                parent_local_idx: None,
+                line: 0,
+                col: 0,
+                name_span: (0, 0),
+                sig_preview: None,
+                doc_span: None,
+            });
+            for (line_idx, line) in source.lines().enumerate() {
+                let t = line.trim();
+                if let Some(rest) = t.strip_prefix("from .core import ") {
+                    ext.reexports.push(RawReexport {
+                        exported_name: rest.trim().to_owned(),
+                        target_module: "mypkg.core".to_owned(),
+                        target_name: Some(rest.trim().to_owned()),
+                        is_from: true,
+                    });
+                } else if let Some(rest) = t.strip_prefix("class ") {
+                    if let Some(name) = rest.split(&[':', '('][..]).next() {
+                        ext.symbols.push(RawSymbol {
+                            name: name.trim().to_owned(),
+                            kind: SymbolKind::Class,
+                            parent_local_idx: None,
+                            line: line_idx as u32,
+                            col: 6,
+                            name_span: (0, name.len() as u32),
+                            sig_preview: None,
+                            doc_span: None,
+                        });
+                    }
+                } else if let Some(rest) = t.strip_prefix("def ") {
+                    if let Some(name) = rest.split('(').next() {
+                        ext.symbols.push(RawSymbol {
+                            name: name.trim().to_owned(),
+                            kind: SymbolKind::Function,
+                            parent_local_idx: None,
+                            line: line_idx as u32,
+                            col: 4,
+                            name_span: (0, name.len() as u32),
+                            sig_preview: None,
+                            doc_span: None,
+                        });
+                    }
+                }
+            }
+            let _ = path;
+            ext
+        };
+
+        let mut store = ColdIndexStore::new(
+            cache.clone(),
+            "3.12".to_owned(),
+            None,
+            vec![site_pkgs.clone()],
+        );
+        assert!(store.has_installed_package("mypkg"));
+        assert!(store.has_installed_package("demo"));
+        assert!(store.ensure_package_indexed("mypkg", cold_extractor).unwrap());
+        assert!(store.ensure_package_indexed("demo", cold_extractor).unwrap());
+
+        let exports = store.module_exports("mypkg").unwrap();
+        assert!(exports.file_path.ends_with("__init__.pyi"));
+        assert!(exports.reexports.iter().any(|r| r.exported_name == "Widget"));
+        assert!(store.lookup_symbol_prefix("wrong_py", 10).is_empty());
+        assert!(store.lookup_symbol_prefix("test_skip", 10).is_empty());
+        assert!(store.lookup_symbol_prefix("cache_skip", 10).is_empty());
+        assert!(store.resolve_module("demo").is_some());
+        assert!(!store
+            .lookup_symbol_prefix("StubThing", 10)
+            .is_empty());
+
+        // Reopen hits cached shard without invoking extractor.
+        drop(store);
+        let mut store2 = ColdIndexStore::new(
+            cache.clone(),
+            "3.12".to_owned(),
+            None,
+            vec![site_pkgs.clone()],
+        );
+        assert!(store2
+            .ensure_package_indexed("mypkg", |_, _, _| panic!("should hit cold cache"))
+            .unwrap());
+
+        // Corrupt the shard -> clean recovery on reopen.
+        let pkgs_dir = cache.join("pkgs");
+        let mypkg_shard = shard::list_named_shards(&pkgs_dir, "mypkg-")[0].clone();
+        drop(store2);
+        let mut bytes = fs::read(&mypkg_shard).unwrap();
+        let last = bytes.len() - 1;
+        bytes[last] ^= 0xAA;
+        fs::write(&mypkg_shard, &bytes).unwrap();
+
+        let mut store3 = ColdIndexStore::new(
+            cache.clone(),
+            "3.12".to_owned(),
+            None,
+            vec![site_pkgs.clone()],
+        );
+        assert!(store3.ensure_package_indexed("mypkg", cold_extractor).unwrap());
+        assert!(store3.module_exports("mypkg").is_some());
+
+        drop(store3);
+        let _ = fs::remove_dir_all(&site_pkgs);
         let _ = fs::remove_dir_all(&cache);
     }
 }

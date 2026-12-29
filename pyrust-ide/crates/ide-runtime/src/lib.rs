@@ -4,7 +4,8 @@ mod runner;
 
 pub use env::{
     create_venv_async, discover_interpreters, discover_interpreters_async, inspect_interpreter,
-    venv_python_path, InterpreterKind, PythonInterpreter,
+    probe_interpreter_env, probe_interpreter_env_async, venv_python_path, InterpreterKind,
+    PythonInterpreter,
 };
 pub use kernel::NotebookKernel;
 pub use runner::{ScriptRunner, ScriptTarget};
@@ -37,6 +38,7 @@ pub enum KernelOutput {
 #[derive(Debug)]
 pub enum RuntimeEvent {
     InterpretersDiscovered(Vec<PythonInterpreter>),
+    InterpreterEnvReady(Option<ide_core::InterpreterEnv>),
     VenvCreated(Result<PythonInterpreter, String>),
     TerminalLine {
         kind: TerminalLineKind,

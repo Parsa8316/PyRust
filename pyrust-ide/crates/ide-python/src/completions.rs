@@ -106,6 +106,33 @@ pub(crate) fn compute_completions(
     let source = doc_state.parsed.source();
     let clamped_cursor = snap_to_char_boundary(source, cursor_byte.min(source.len()));
 
+    // Handle `import ...` and `from ... import ...` completions first (including inside incomplete lines).
+    if let Some((replace_start, import_ctx)) = parse_import_context(source, clamped_cursor) {
+        let mut best: HashMap<String, RankedItem> = HashMap::new();
+        collect_import_completions(
+            host,
+            doc_state.path.as_deref(),
+            &import_ctx,
+            &mut best,
+        );
+        let mut ranked: Vec<RankedItem> = best.into_values().collect();
+        ranked.sort_by(|a, b| {
+            b.score
+                .cmp(&a.score)
+                .then_with(|| a.item.label.len().cmp(&b.item.label.len()))
+                .then_with(|| a.item.label.cmp(&b.item.label))
+        });
+        ranked.truncate(MAX_COMPLETIONS);
+        return CompletionList {
+            doc_id,
+            version,
+            request_id,
+            replace_start_byte: replace_start,
+            replace_end_byte: clamped_cursor,
+            items: ranked.into_iter().map(|r| r.item).collect(),
+        };
+    }
+
     if !manual && doc_state.parsed.is_in_comment_or_string(clamped_cursor) {
         return CompletionList {
             replace_start_byte: clamped_cursor,
@@ -256,9 +283,60 @@ fn collect_attribute_completions(
                 return;
             }
         }
+
+        // Cold World module alias / submodule exports (`pd.`, `model_selection.`, `sys.`).
+        if binding.relative_level == 0 {
+            let exports = host.collect_cold_exports(&target_module, 200);
+            if !exports.is_empty() {
+                for entry in exports {
+                    if let Some(score) = match_score(&entry.name, prefix, prefix_lower, 920) {
+                        insert_best(
+                            best,
+                            RankedItem {
+                                score,
+                                item: CompletionItem {
+                                    label: entry.name,
+                                    kind: symbol_kind_to_completion(entry.kind),
+                                    detail: entry.detail,
+                                },
+                            },
+                        );
+                    }
+                }
+                if !best.is_empty() {
+                    return;
+                }
+            }
+        }
     }
 
     // 3. Receiver has a type annotation / constructor assignment / is directly a class name.
+    if let Some((pkg_key, cls_sym)) = host.resolve_cold_class(extraction, scope_stack, receiver) {
+        if let Some(store) = host.cold_store.as_ref() {
+            for member in store.class_members(&pkg_key, &cls_sym.name) {
+                if member.name.starts_with('_') && !prefix.starts_with('_') {
+                    continue;
+                }
+                if let Some(score) = match_score(&member.name, prefix, prefix_lower, 910) {
+                    insert_best(
+                        best,
+                        RankedItem {
+                            score,
+                            item: CompletionItem {
+                                label: member.name,
+                                kind: symbol_kind_to_completion(member.kind),
+                                detail: member.sig_preview,
+                            },
+                        },
+                    );
+                }
+            }
+            if !best.is_empty() {
+                return;
+            }
+        }
+    }
+
     let class_name = resolve_receiver_class(extraction, scope_stack, receiver)
         .or_else(|| Some(receiver.to_owned()));
     if let Some(cls_name) = class_name {
@@ -609,6 +687,255 @@ fn collect_identifier_completions(
                     },
                 },
             );
+        }
+    }
+
+    // 6. Bounded Cold World fallback (strictly lower ranked than local & workspace symbols).
+    if prefix.len() >= 2 && best.len() < MAX_COMPLETIONS {
+        if let Some(store) = host.cold_store.as_ref() {
+            for sym in store.lookup_symbol_prefix(prefix, 20) {
+                if best.contains_key(&sym.name) {
+                    continue;
+                }
+                if let Some(score) = match_score(&sym.name, prefix, prefix_lower, 320) {
+                    let detail = sym
+                        .sig_preview
+                        .or_else(|| Some(sym.package_key.display_name().to_owned()));
+                    insert_best(
+                        best,
+                        RankedItem {
+                            score,
+                            item: CompletionItem {
+                                label: sym.name,
+                                kind: symbol_kind_to_completion(sym.kind),
+                                detail,
+                            },
+                        },
+                    );
+                }
+            }
+        }
+    }
+}
+
+enum ImportContext {
+    ImportModule {
+        parent: Option<String>,
+        prefix: String,
+    },
+    FromModule {
+        parent: Option<String>,
+        prefix: String,
+    },
+    FromImportSymbol {
+        module_path: String,
+        relative_level: usize,
+        prefix: String,
+    },
+}
+
+fn parse_import_context(source: &str, cursor_byte: usize) -> Option<(usize, ImportContext)> {
+    let line_start = source[..cursor_byte].rfind('\n').map_or(0, |i| i + 1);
+    let line_before = &source[line_start..cursor_byte];
+    let trimmed = line_before.trim_start();
+
+    if let Some(rest) = trimmed.strip_prefix("import ") {
+        let last_item = rest.rsplit(',').next().unwrap_or(rest);
+        if last_item.contains(" as ") {
+            return None;
+        }
+        let token = last_item.trim_start();
+        let (parent, prefix, prefix_len) = split_module_prefix(token);
+        return Some((
+            cursor_byte - prefix_len,
+            ImportContext::ImportModule { parent, prefix },
+        ));
+    }
+
+    if let Some(rest) = trimmed.strip_prefix("from ") {
+        if let Some((mod_part, sym_part)) = rest.split_once(" import ") {
+            let last_sym = sym_part.rsplit(',').next().unwrap_or(sym_part);
+            if last_sym.contains(" as ") {
+                return None;
+            }
+            let prefix = last_sym.trim_start().trim_start_matches('(').to_owned();
+            let raw_mod = mod_part.trim();
+            let relative_level = raw_mod.chars().take_while(|&c| c == '.').count();
+            let module_path = raw_mod[relative_level..].to_owned();
+            return Some((
+                cursor_byte - prefix.len(),
+                ImportContext::FromImportSymbol {
+                    module_path,
+                    relative_level,
+                    prefix,
+                },
+            ));
+        }
+        let token = rest.trim_start();
+        if token.contains(' ') {
+            return None;
+        }
+        let (parent, prefix, prefix_len) = split_module_prefix(token);
+        return Some((
+            cursor_byte - prefix_len,
+            ImportContext::FromModule { parent, prefix },
+        ));
+    }
+
+    None
+}
+
+fn split_module_prefix(token: &str) -> (Option<String>, String, usize) {
+    match token.rsplit_once('.') {
+        Some((parent, sub)) => {
+            let p = parent.trim_start_matches('.');
+            let parent_opt = (!p.is_empty()).then(|| p.to_owned());
+            (parent_opt, sub.to_owned(), sub.len())
+        }
+        None => (None, token.to_owned(), token.len()),
+    }
+}
+
+fn collect_import_completions(
+    host: &AnalysisHost,
+    current_path: Option<&Path>,
+    ctx: &ImportContext,
+    best: &mut HashMap<String, RankedItem>,
+) {
+    match ctx {
+        ImportContext::ImportModule { parent, prefix }
+        | ImportContext::FromModule { parent, prefix } => {
+            let lower = prefix.to_ascii_lowercase();
+            if let Some(parent_mod) = parent {
+                for sub in host.list_workspace_submodules(parent_mod, prefix) {
+                    if let Some(score) = match_score(&sub, prefix, &lower, 950) {
+                        insert_best(
+                            best,
+                            RankedItem {
+                                score,
+                                item: CompletionItem {
+                                    label: sub,
+                                    kind: CompletionKind::Module,
+                                    detail: Some("workspace".to_owned()),
+                                },
+                            },
+                        );
+                    }
+                }
+                if let Some(store) = host.cold_store.as_ref() {
+                    for sub in store.list_submodules(parent_mod, prefix) {
+                        if let Some(score) = match_score(&sub, prefix, &lower, 820) {
+                            insert_best(
+                                best,
+                                RankedItem {
+                                    score,
+                                    item: CompletionItem {
+                                        label: sub,
+                                        kind: CompletionKind::Module,
+                                        detail: Some("module".to_owned()),
+                                    },
+                                },
+                            );
+                        }
+                    }
+                }
+            } else {
+                for top in host.list_workspace_top_modules(prefix) {
+                    if let Some(score) = match_score(&top, prefix, &lower, 950) {
+                        insert_best(
+                            best,
+                            RankedItem {
+                                score,
+                                item: CompletionItem {
+                                    label: top,
+                                    kind: CompletionKind::Module,
+                                    detail: Some("workspace".to_owned()),
+                                },
+                            },
+                        );
+                    }
+                }
+                if let Some(store) = host.cold_store.as_ref() {
+                    for top in store.list_top_level_modules(prefix) {
+                        if let Some(score) = match_score(&top, prefix, &lower, 820) {
+                            insert_best(
+                                best,
+                                RankedItem {
+                                    score,
+                                    item: CompletionItem {
+                                        label: top,
+                                        kind: CompletionKind::Module,
+                                        detail: Some("package".to_owned()),
+                                    },
+                                },
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        ImportContext::FromImportSymbol {
+            module_path,
+            relative_level,
+            prefix,
+        } => {
+            let lower = prefix.to_ascii_lowercase();
+            // 1. Workspace module symbols & submodules.
+            if let Some(mod_path) =
+                host.resolve_module_file_path(current_path, module_path, *relative_level)
+            {
+                for sym in host.top_level_symbols_in_file(&mod_path) {
+                    if sym.kind == SymbolKind::Module {
+                        continue;
+                    }
+                    if let Some(score) = match_score(&sym.name, prefix, &lower, 960) {
+                        insert_best(
+                            best,
+                            RankedItem {
+                                score,
+                                item: CompletionItem {
+                                    label: sym.name,
+                                    kind: symbol_kind_to_completion(sym.kind),
+                                    detail: sym.sig_preview,
+                                },
+                            },
+                        );
+                    }
+                }
+            }
+            if *relative_level == 0 && !module_path.is_empty() {
+                for sub in host.list_workspace_submodules(module_path, prefix) {
+                    if let Some(score) = match_score(&sub, prefix, &lower, 930) {
+                        insert_best(
+                            best,
+                            RankedItem {
+                                score,
+                                item: CompletionItem {
+                                    label: sub,
+                                    kind: CompletionKind::Module,
+                                    detail: Some("submodule".to_owned()),
+                                },
+                            },
+                        );
+                    }
+                }
+                // 2. Cold World module exports & re-exports (depth 4).
+                for entry in host.collect_cold_exports(module_path, 250) {
+                    if let Some(score) = match_score(&entry.name, prefix, &lower, 900) {
+                        insert_best(
+                            best,
+                            RankedItem {
+                                score,
+                                item: CompletionItem {
+                                    label: entry.name,
+                                    kind: symbol_kind_to_completion(entry.kind),
+                                    detail: entry.detail,
+                                },
+                            },
+                        );
+                    }
+                }
+            }
         }
     }
 }

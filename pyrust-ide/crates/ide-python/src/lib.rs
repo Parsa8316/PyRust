@@ -5,19 +5,52 @@ mod goto_definition;
 mod parser;
 mod quick_open;
 
-use extract::{extract_file, FileExtraction};
-use ide_core::{CompletionList, DefinitionLocation, Diagnostic, QuickOpenItem};
-use ide_index::{module_name_from_rel_path, RawSymbol, SymbolId, SymbolKind, WorkspaceIndex};
+use extract::{extract_cold_file, extract_file, FileExtraction};
+use ide_core::{CompletionList, DefinitionLocation, Diagnostic, InterpreterEnv, QuickOpenItem};
+use ide_index::{
+    default_cold_cache_dir, module_name_from_rel_path, ColdIndexStore, ColdSymbolView,
+    MappedShard, PackageKey, RawFileExtraction, RawSymbol, SymbolId, SymbolKind, WorkspaceIndex,
+};
 use parser::{parse_ephemeral, ParsedDocument};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+pub(crate) const MAX_REEXPORT_DEPTH: usize = 4;
+
 /// Extracts compact symbol records for disk-backed indexing (`ide-index`).
 pub fn extract_file_symbols(_path: &Path, module_name: &str, source: &str) -> Vec<RawSymbol> {
     parse_ephemeral(source, |doc| extract_file(doc, module_name).symbols).unwrap_or_default()
+}
+
+/// Surface-only extractor for Cold World shards (`stdlib` and third-party packages).
+pub fn extract_cold_file_symbols(path: &Path, module_name: &str, source: &str) -> RawFileExtraction {
+    let is_pkg_init = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n == "__init__.py" || n == "__init__.pyi");
+    parse_ephemeral(source, |doc| extract_cold_file(doc, module_name, is_pkg_init))
+        .unwrap_or_default()
+}
+
+#[derive(Debug, Clone)]
+pub(crate) enum ColdTarget {
+    Module {
+        file_path: PathBuf,
+    },
+    Symbol {
+        pkg_key: PackageKey,
+        sym: ColdSymbolView,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct ColdExportEntry {
+    pub(crate) name: String,
+    pub(crate) kind: SymbolKind,
+    pub(crate) detail: Option<String>,
 }
 
 pub(crate) struct OpenDocState {
@@ -47,7 +80,9 @@ pub(crate) enum ClassLocator {
 pub struct AnalysisHost {
     workspace_root: Option<PathBuf>,
     cache_dir_override: Option<PathBuf>,
+    cold_cache_dir_override: Option<PathBuf>,
     pub(crate) index: Option<WorkspaceIndex>,
+    pub(crate) cold_store: Option<ColdIndexStore>,
     pub(crate) open_docs: HashMap<u64, OpenDocState>,
     pub(crate) path_to_open_doc: HashMap<PathBuf, u64>,
     pub(crate) saved_overrides: HashMap<PathBuf, FileExtraction>,
@@ -64,7 +99,9 @@ impl AnalysisHost {
         Self {
             workspace_root: None,
             cache_dir_override: None,
+            cold_cache_dir_override: None,
             index: None,
+            cold_store: None,
             open_docs: HashMap::new(),
             path_to_open_doc: HashMap::new(),
             saved_overrides: HashMap::new(),
@@ -74,9 +111,69 @@ impl AnalysisHost {
     #[cfg(test)]
     pub(crate) fn with_cache_dir(cache_dir: PathBuf) -> Self {
         Self {
-            cache_dir_override: Some(cache_dir),
+            cache_dir_override: Some(cache_dir.clone()),
+            cold_cache_dir_override: Some(cache_dir.join("cold")),
             ..Self::new()
         }
+    }
+
+    /// Configures the active Python interpreter environment for Cold World indexing.
+    /// Drops all previously mapped cold shards before initializing the new package catalog.
+    pub fn set_interpreter(&mut self, env: InterpreterEnv) {
+        if let Some(store) = self.cold_store.as_mut() {
+            store.unload_all();
+        }
+        let cache_dir = self
+            .cold_cache_dir_override
+            .clone()
+            .unwrap_or_else(default_cold_cache_dir);
+        self.cold_store = Some(ColdIndexStore::new(
+            cache_dir,
+            env.version,
+            env.stdlib_dir,
+            env.site_packages_dirs,
+        ));
+    }
+
+    /// Installs a background-built cold shard into the active `ColdIndexStore`.
+    pub fn install_cold_shard(&mut self, key: PackageKey, shard: MappedShard) {
+        if let Some(store) = self.cold_store.as_mut() {
+            store.install_shard(key, shard);
+        }
+    }
+
+    pub fn is_external_library_path(&self, path: &Path) -> bool {
+        self.cold_store
+            .as_ref()
+            .is_some_and(|store| store.is_external_library_path(path))
+    }
+
+    pub fn has_cold_package_installed(&self, pkg: &str) -> bool {
+        self.cold_store
+            .as_ref()
+            .is_some_and(|store| store.has_installed_package(pkg))
+    }
+
+    pub fn has_cold_package_loaded(&self, pkg: &str) -> bool {
+        self.cold_store
+            .as_ref()
+            .is_some_and(|store| store.has_package_loaded(pkg))
+    }
+
+    /// Returns unique top-level imported module names currently present in open/saved docs.
+    pub fn imported_packages_in_open_docs(&self) -> Vec<String> {
+        let mut pkgs = BTreeSet::new();
+        for state in self.open_docs.values() {
+            collect_top_imports_from_extraction(&state.extraction, &mut pkgs);
+        }
+        for ext in self.saved_overrides.values() {
+            collect_top_imports_from_extraction(ext, &mut pkgs);
+        }
+        pkgs.into_iter().collect()
+    }
+
+    pub fn workspace_root(&self) -> Option<&Path> {
+        self.workspace_root.as_deref()
     }
 
     /// Opens and indexes a workspace folder using `ide-index` (reusing valid cached shards).
@@ -242,12 +339,353 @@ impl AnalysisHost {
     ) -> DefinitionLocation {
         let path = normalize_path(&path);
         let doc_id = self.path_to_open_doc.get(&path).copied();
+        let is_external_library = self.is_external_library_path(&path);
         DefinitionLocation {
             doc_id,
             path: Some(path),
             line,
             col,
+            is_external_library,
         }
+    }
+
+    pub(crate) fn list_workspace_top_modules(&self, prefix: &str) -> Vec<String> {
+        let lower = prefix.to_ascii_lowercase();
+        let mut out = BTreeSet::new();
+        if let Some(idx) = &self.index {
+            for rel in idx.project_files() {
+                if !ide_index::is_python_path(Path::new(rel)) {
+                    continue;
+                }
+                let mod_name = module_name_from_rel_path(rel);
+                let top = mod_name.split('.').next().unwrap_or(&mod_name);
+                if !top.is_empty() && (lower.is_empty() || top.to_ascii_lowercase().starts_with(&lower)) {
+                    out.insert(top.to_owned());
+                }
+            }
+        }
+        out.into_iter().collect()
+    }
+
+    pub(crate) fn list_workspace_submodules(&self, parent: &str, prefix: &str) -> Vec<String> {
+        let parent_dot = format!("{parent}.");
+        let lower = prefix.to_ascii_lowercase();
+        let mut out = BTreeSet::new();
+        if let Some(idx) = &self.index {
+            for rel in idx.project_files() {
+                if !ide_index::is_python_path(Path::new(rel)) {
+                    continue;
+                }
+                let mod_name = module_name_from_rel_path(rel);
+                if let Some(rest) = mod_name.strip_prefix(&parent_dot) {
+                    let direct = rest.split('.').next().unwrap_or(rest);
+                    if !direct.is_empty()
+                        && (lower.is_empty() || direct.to_ascii_lowercase().starts_with(&lower))
+                    {
+                        out.insert(direct.to_owned());
+                    }
+                }
+            }
+        }
+        out.into_iter().collect()
+    }
+
+    pub(crate) fn resolve_cold_symbol(
+        &self,
+        dotted_module: &str,
+        name: &str,
+        max_depth: usize,
+    ) -> Option<ColdTarget> {
+        let mut visited = HashSet::new();
+        self.resolve_cold_symbol_inner(dotted_module, name, max_depth, &mut visited)
+    }
+
+    fn resolve_cold_symbol_inner(
+        &self,
+        dotted_module: &str,
+        name: &str,
+        depth_left: usize,
+        visited: &mut HashSet<(String, String)>,
+    ) -> Option<ColdTarget> {
+        let store = self.cold_store.as_ref()?;
+        if !visited.insert((dotted_module.to_owned(), name.to_owned())) {
+            return None;
+        }
+
+        // 1. Direct symbol definition inside `dotted_module` (prefer non-alias definitions).
+        if let Some(exports) = store.module_exports(dotted_module) {
+            if let Some(sym) = exports
+                .symbols
+                .iter()
+                .find(|s| s.name == name && s.kind != SymbolKind::ImportAlias)
+            {
+                return Some(ColdTarget::Symbol {
+                    pkg_key: exports.package_key,
+                    sym: sym.clone(),
+                });
+            }
+
+            if depth_left > 0 {
+                // 2. Explicit re-export (`from .core import DataFrame` or `import sub as s`).
+                for re in &exports.reexports {
+                    if re.exported_name == name {
+                        if let Some(target_name) = &re.target_name {
+                            if let Some(found) = self.resolve_cold_symbol_inner(
+                                &re.target_module,
+                                target_name,
+                                depth_left - 1,
+                                visited,
+                            ) {
+                                return Some(found);
+                            }
+                        } else if !re.is_from {
+                            if let Some((_, _, path)) = store.resolve_module(&re.target_module) {
+                                return Some(ColdTarget::Module { file_path: path });
+                            }
+                        }
+                    }
+                }
+
+                // 3. Star re-exports (`from ._api import *`).
+                for re in &exports.reexports {
+                    if re.exported_name == "*" {
+                        if let Some(found) = self.resolve_cold_symbol_inner(
+                            &re.target_module,
+                            name,
+                            depth_left - 1,
+                            visited,
+                        ) {
+                            return Some(found);
+                        }
+                    }
+                }
+            }
+        }
+
+        // 4. Submodule check (`from sklearn import model_selection`).
+        let sub_mod = format!("{dotted_module}.{name}");
+        if let Some((_, _, path)) = store.resolve_module(&sub_mod) {
+            return Some(ColdTarget::Module { file_path: path });
+        }
+
+        None
+    }
+
+    pub(crate) fn collect_cold_exports(
+        &self,
+        dotted_module: &str,
+        max_entries: usize,
+    ) -> Vec<ColdExportEntry> {
+        let mut out: HashMap<String, ColdExportEntry> = HashMap::new();
+        let mut visited_mods = HashSet::new();
+        self.collect_cold_exports_inner(
+            dotted_module,
+            MAX_REEXPORT_DEPTH,
+            max_entries,
+            &mut visited_mods,
+            &mut out,
+        );
+        out.into_values().collect()
+    }
+
+    fn collect_cold_exports_inner(
+        &self,
+        dotted_module: &str,
+        depth_left: usize,
+        max_entries: usize,
+        visited_mods: &mut HashSet<String>,
+        out: &mut HashMap<String, ColdExportEntry>,
+    ) {
+        let Some(store) = self.cold_store.as_ref() else {
+            return;
+        };
+        if out.len() >= max_entries || !visited_mods.insert(dotted_module.to_owned()) {
+            return;
+        }
+
+        // Direct submodules exposed under this package.
+        for sub in store.list_submodules(dotted_module, "") {
+            out.entry(sub.clone()).or_insert_with(|| ColdExportEntry {
+                name: sub,
+                kind: SymbolKind::Module,
+                detail: Some("module".to_owned()),
+            });
+            if out.len() >= max_entries {
+                return;
+            }
+        }
+
+        let Some(exports) = store.module_exports(dotted_module) else {
+            return;
+        };
+        for sym in exports.symbols {
+            if sym.name.starts_with('_') && sym.name != "__init__" && sym.name != "__version__" {
+                continue;
+            }
+            out.entry(sym.name.clone()).or_insert_with(|| ColdExportEntry {
+                name: sym.name,
+                kind: sym.kind,
+                detail: sym.sig_preview,
+            });
+            if out.len() >= max_entries {
+                return;
+            }
+        }
+
+        for re in &exports.reexports {
+            if out.len() >= max_entries {
+                return;
+            }
+            if re.exported_name == "*" {
+                if depth_left > 0 {
+                    self.collect_cold_exports_inner(
+                        &re.target_module,
+                        depth_left - 1,
+                        max_entries,
+                        visited_mods,
+                        out,
+                    );
+                }
+                continue;
+            }
+            if re.exported_name.starts_with('_') {
+                continue;
+            }
+            if out.contains_key(&re.exported_name) {
+                continue;
+            }
+            let (kind, detail) = if depth_left > 0 {
+                if let Some(target_name) = &re.target_name {
+                    match self.resolve_cold_symbol(&re.target_module, target_name, depth_left) {
+                        Some(ColdTarget::Symbol { sym, .. }) => (sym.kind, sym.sig_preview),
+                        Some(ColdTarget::Module { .. }) => {
+                            (SymbolKind::Module, Some("module".to_owned()))
+                        }
+                        None => (SymbolKind::ImportAlias, Some(re.target_module.clone())),
+                    }
+                } else {
+                    (SymbolKind::Module, Some(re.target_module.clone()))
+                }
+            } else {
+                (SymbolKind::ImportAlias, Some(re.target_module.clone()))
+            };
+            out.insert(
+                re.exported_name.clone(),
+                ColdExportEntry {
+                    name: re.exported_name.clone(),
+                    kind,
+                    detail,
+                },
+            );
+        }
+
+        for name in exports.all_exports {
+            if out.len() >= max_entries {
+                return;
+            }
+            out.entry(name.clone()).or_insert_with(|| ColdExportEntry {
+                name,
+                kind: SymbolKind::Variable,
+                detail: Some("export".to_owned()),
+            });
+        }
+    }
+
+    pub(crate) fn resolve_module_alias(
+        &self,
+        extraction: &FileExtraction,
+        expr: &str,
+    ) -> Option<(String, usize)> {
+        let head = expr.split('.').next().unwrap_or(expr);
+        let binding = extraction.imports.iter().find(|imp| imp.local_name == head)?;
+        let mut module_name = if binding.is_from {
+            let imported = binding.imported_name.as_deref()?;
+            if binding.module_path.is_empty() {
+                imported.to_owned()
+            } else {
+                format!("{}.{}", binding.module_path, imported)
+            }
+        } else {
+            binding.module_path.clone()
+        };
+        if let Some(rest) = expr.strip_prefix(head).and_then(|s| s.strip_prefix('.')) {
+            module_name.push('.');
+            module_name.push_str(rest);
+        }
+        Some((module_name, binding.relative_level))
+    }
+
+    /// Resolves a receiver (`df`, `pd.DataFrame`, `MyClass`) to a class inside a Cold World shard.
+    pub(crate) fn resolve_cold_class(
+        &self,
+        extraction: &FileExtraction,
+        scope_stack: &[usize],
+        receiver: &str,
+    ) -> Option<(PackageKey, ColdSymbolView)> {
+        let _store = self.cold_store.as_ref()?;
+
+        // 1. Check qualified hints on `receiver` (e.g. `df = pd.DataFrame()` or `df: pd.DataFrame`).
+        let qual_hint = scope_stack
+            .iter()
+            .find_map(|&s| {
+                extraction
+                    .qualified_type_hints
+                    .get(&(Some(s), receiver.to_owned()))
+            })
+            .or_else(|| {
+                extraction
+                    .qualified_type_hints
+                    .get(&(None, receiver.to_owned()))
+            });
+        if let Some((qual, cls_name)) = qual_hint {
+            if let Some((mod_name, _)) = self.resolve_module_alias(extraction, qual) {
+                if let Some(ColdTarget::Symbol { pkg_key, sym }) =
+                    self.resolve_cold_symbol(&mod_name, cls_name, MAX_REEXPORT_DEPTH)
+                {
+                    if sym.kind == SymbolKind::Class {
+                        return Some((pkg_key, sym));
+                    }
+                }
+            }
+        }
+
+        // 2. Check simple hints on `receiver` (e.g. `from pandas import DataFrame; df = DataFrame()`).
+        let simple_hint = scope_stack
+            .iter()
+            .find_map(|&s| extraction.type_hints.get(&(Some(s), receiver.to_owned())))
+            .or_else(|| extraction.type_hints.get(&(None, receiver.to_owned())))
+            .map(String::as_str)
+            .unwrap_or(receiver);
+
+        // Handle direct qualified class expression `pd.DataFrame.`.
+        if let Some((qual, cls_name)) = simple_hint.rsplit_once('.') {
+            if let Some((mod_name, _)) = self.resolve_module_alias(extraction, qual) {
+                if let Some(ColdTarget::Symbol { pkg_key, sym }) =
+                    self.resolve_cold_symbol(&mod_name, cls_name, MAX_REEXPORT_DEPTH)
+                {
+                    if sym.kind == SymbolKind::Class {
+                        return Some((pkg_key, sym));
+                    }
+                }
+            }
+        }
+
+        if let Some(binding) = extraction
+            .imports
+            .iter()
+            .find(|imp| imp.local_name == simple_hint && imp.is_from)
+        {
+            let target_name = binding.imported_name.as_deref().unwrap_or(simple_hint);
+            if let Some(ColdTarget::Symbol { pkg_key, sym }) =
+                self.resolve_cold_symbol(&binding.module_path, target_name, MAX_REEXPORT_DEPTH)
+            {
+                if sym.kind == SymbolKind::Class {
+                    return Some((pkg_key, sym));
+                }
+            }
+        }
+
+        None
     }
 
     pub(crate) fn resolve_module_file_path(
@@ -384,6 +822,10 @@ impl AnalysisHost {
                     path: state.path.clone(),
                     line: sym.line,
                     col: sym.col,
+                    is_external_library: state
+                        .path
+                        .as_deref()
+                        .is_some_and(|p| self.is_external_library_path(p)),
                 });
             }
         }
@@ -529,6 +971,67 @@ impl AnalysisHost {
                 .unwrap_or_default(),
         }
     }
+}
+
+fn collect_top_imports_from_extraction(ext: &FileExtraction, out: &mut BTreeSet<String>) {
+    for imp in &ext.imports {
+        if imp.relative_level > 0 {
+            continue;
+        }
+        let top = imp.module_path.split('.').next().unwrap_or("");
+        if !top.is_empty() {
+            out.insert(top.to_owned());
+        }
+    }
+}
+
+/// Fast lightweight import scan across Python files in `workspace_root` (no full AST parse).
+pub fn scan_workspace_imported_packages(workspace_root: &Path) -> Vec<String> {
+    let mut pkgs = BTreeSet::new();
+    for fp in ide_index::collect_python_files(workspace_root) {
+        let Some(text) = ide_index::read_text_if_non_binary(&fp.path) else {
+            continue;
+        };
+        for line in text.lines() {
+            let trimmed = line.trim_start();
+            if let Some(rest) = trimmed.strip_prefix("import ") {
+                for part in rest.split(',') {
+                    let mod_name = part
+                        .trim()
+                        .split_whitespace()
+                        .next()
+                        .unwrap_or("")
+                        .split('.')
+                        .next()
+                        .unwrap_or("");
+                    if is_valid_pkg_ident(mod_name) {
+                        pkgs.insert(mod_name.to_owned());
+                    }
+                }
+            } else if let Some(rest) = trimmed.strip_prefix("from ") {
+                if rest.starts_with('.') {
+                    continue;
+                }
+                let mod_name = rest
+                    .split_whitespace()
+                    .next()
+                    .unwrap_or("")
+                    .split('.')
+                    .next()
+                    .unwrap_or("");
+                if is_valid_pkg_ident(mod_name) {
+                    pkgs.insert(mod_name.to_owned());
+                }
+            }
+        }
+    }
+    pkgs.into_iter().collect()
+}
+
+fn is_valid_pkg_ident(s: &str) -> bool {
+    !s.is_empty()
+        && !s.starts_with('_')
+        && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
 fn normalize_path(path: &Path) -> PathBuf {
@@ -959,5 +1462,175 @@ def helper(x: int) -> int:
         drop(host);
         let _ = fs::remove_dir_all(&ws);
         let _ = fs::remove_dir_all(&cache);
+    }
+
+    #[test]
+    fn cold_world_supports_imports_aliases_reexports_class_members_and_goto_def() {
+        let ws = make_temp_dir("cold_py_ws");
+        let cache = make_temp_dir("cold_py_cache");
+        let stdlib = make_temp_dir("cold_py_stdlib");
+        let site = make_temp_dir("cold_py_site");
+
+        fs::write(stdlib.join("sys.py"), "executable: str = ''\nversion: str = ''\n").unwrap();
+
+        let pkg = site.join("fakepd");
+        fs::create_dir_all(pkg.join("core")).unwrap();
+        fs::write(
+            pkg.join("__init__.py"),
+            "from .core.frame import DataFrame\nfrom ._api import *\n",
+        )
+        .unwrap();
+        fs::write(pkg.join("_api.py"), "def read_csv(path: str):\n    return path\n").unwrap();
+        fs::create_dir_all(pkg.join("core")).unwrap();
+        fs::write(pkg.join("core/__init__.py"), "").unwrap();
+        fs::write(
+            pkg.join("core/frame.py"),
+            concat!(
+                "class NDFrame:\n",
+                "    def shift(self, periods: int = 1):\n",
+                "        return self\n",
+                "\n",
+                "class DataFrame(NDFrame):\n",
+                "    def __init__(self, data=None):\n",
+                "        self.columns = []\n",
+                "    def dropna(self):\n",
+                "        return self\n",
+                "    def head(self, n: int = 5):\n",
+                "        return self\n",
+            ),
+        )
+        .unwrap();
+
+        let mut host = AnalysisHost::with_cache_dir(cache.clone());
+        host.open_workspace(ws.clone(), |_, _| {}).unwrap();
+        host.set_interpreter(InterpreterEnv {
+            python_path: PathBuf::from("python"),
+            version: "3.12".to_owned(),
+            is_venv: true,
+            stdlib_dir: Some(stdlib.clone()),
+            site_packages_dirs: vec![site.clone()],
+        });
+
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let std_shard = ide_index::load_or_build_stdlib_shard(
+            &cache.join("cold"),
+            "3.12",
+            &stdlib,
+            extract_cold_file_symbols,
+            &cancel,
+        )
+        .unwrap()
+        .unwrap();
+        host.install_cold_shard(PackageKey::Stdlib, std_shard);
+        let pkg_spec = host
+            .cold_store
+            .as_ref()
+            .unwrap()
+            .package_spec("fakepd")
+            .unwrap()
+            .clone();
+        let pkg_shard = ide_index::load_or_build_package_shard(
+            &cache.join("cold"),
+            &pkg_spec,
+            extract_cold_file_symbols,
+            &cancel,
+        )
+        .unwrap()
+        .unwrap();
+        host.install_cold_shard(PackageKey::Package("fakepd".to_owned()), pkg_shard);
+
+        let code = concat!(
+            "import sys\n",
+            "import fakepd as pd\n",
+            "from fakepd import \n",
+            "import fa\n",
+            "df = pd.DataFrame()\n",
+            "pd.\n",
+            "df.\n",
+            "pd.DataFrame\n",
+            "df.dropna\n",
+            "sys.executable\n",
+        );
+        host.update_document(1, Some(ws.join("main.py")), 1, Arc::from(code));
+
+        // 1. `from fakepd import ` -> suggests re-exported DataFrame + star-reexported read_csv + core submodule.
+        let from_cursor = code.find("from fakepd import ").unwrap() + "from fakepd import ".len();
+        let from_items: Vec<String> = host
+            .completions(1, 1, 1, from_cursor, true)
+            .items
+            .into_iter()
+            .map(|i| i.label)
+            .collect();
+        assert!(from_items.contains(&"DataFrame".to_owned()));
+        assert!(from_items.contains(&"read_csv".to_owned()));
+        assert!(from_items.contains(&"core".to_owned()));
+
+        // 2. `import fa` -> suggests installed package `fakepd`.
+        let imp_cursor = code.find("import fa").unwrap() + "import fa".len();
+        let imp_items: Vec<String> = host
+            .completions(1, 1, 2, imp_cursor, true)
+            .items
+            .into_iter()
+            .map(|i| i.label)
+            .collect();
+        assert!(imp_items.contains(&"fakepd".to_owned()));
+
+        // 3. `pd.` alias member completions follow re-exports.
+        let pd_dot = code.find("pd.\n").unwrap() + "pd.".len();
+        let pd_items: Vec<String> = host
+            .completions(1, 1, 3, pd_dot, false)
+            .items
+            .into_iter()
+            .map(|i| i.label)
+            .collect();
+        assert!(pd_items.contains(&"DataFrame".to_owned()));
+        assert!(pd_items.contains(&"read_csv".to_owned()));
+
+        // 4. `df = pd.DataFrame(); df.` resolves class members + `__init__` attrs + base class `shift`.
+        let df_dot = code.find("df.\n").unwrap() + "df.".len();
+        let df_items: Vec<String> = host
+            .completions(1, 1, 4, df_dot, false)
+            .items
+            .into_iter()
+            .map(|i| i.label)
+            .collect();
+        assert!(df_items.contains(&"dropna".to_owned()));
+        assert!(df_items.contains(&"head".to_owned()));
+        assert!(df_items.contains(&"columns".to_owned()));
+        assert!(df_items.contains(&"shift".to_owned()));
+
+        // 5. Go to Definition through re-export chains & stdlib marks `is_external_library = true`.
+        let df_def_use = code.rfind("pd.DataFrame").unwrap() + "pd.Data".len();
+        let df_loc = host.goto_definition(1, df_def_use).unwrap();
+        assert!(df_loc.is_external_library);
+        assert!(df_loc
+            .path
+            .as_deref()
+            .is_some_and(|p| p.ends_with("frame.py")));
+
+        let dropna_use = code.rfind("df.dropna").unwrap() + "df.drop".len();
+        let dropna_loc = host.goto_definition(1, dropna_use).unwrap();
+        assert!(dropna_loc.is_external_library);
+        assert!(dropna_loc
+            .path
+            .as_deref()
+            .is_some_and(|p| p.ends_with("frame.py")));
+
+        let sys_use = code.rfind("sys.executable").unwrap() + "sys.exec".len();
+        let sys_loc = host.goto_definition(1, sys_use).unwrap();
+        assert!(sys_loc.is_external_library);
+        assert!(sys_loc
+            .path
+            .as_deref()
+            .is_some_and(|p| p.ends_with("sys.py")));
+
+        // 6. Quick Open `# Symbols` protects against flooding with cold symbols.
+        assert!(host.search_workspace_symbols("dr").is_empty());
+
+        drop(host);
+        let _ = fs::remove_dir_all(&ws);
+        let _ = fs::remove_dir_all(&cache);
+        let _ = fs::remove_dir_all(&stdlib);
+        let _ = fs::remove_dir_all(&site);
     }
 }

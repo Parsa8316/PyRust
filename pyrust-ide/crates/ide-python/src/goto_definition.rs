@@ -1,5 +1,5 @@
 use crate::extract::{enclosing_class, enclosing_scopes, FileExtraction};
-use crate::AnalysisHost;
+use crate::{AnalysisHost, ColdTarget, MAX_REEXPORT_DEPTH};
 use ide_core::DefinitionLocation;
 use ide_index::SymbolKind;
 use std::collections::HashSet;
@@ -26,6 +26,14 @@ pub(crate) fn resolve_goto_definition(
                     binding.relative_level,
                 ) {
                     return Some(host.location_for_path(target_path, 0, 0));
+                }
+                if binding.relative_level == 0 {
+                    if let Some(store) = host.cold_store.as_ref() {
+                        if let Some((_, _, target_path)) = store.resolve_module(&binding.module_path)
+                        {
+                            return Some(external_location(host, target_path, 0, 0));
+                        }
+                    }
                 }
             }
         }
@@ -101,6 +109,36 @@ pub(crate) fn resolve_goto_definition(
                     }
                     return Some(host.location_for_path(target_path, 0, 0));
                 }
+                if binding.relative_level == 0 {
+                    if let Some(target) =
+                        host.resolve_cold_symbol(&mod_name, &ident, MAX_REEXPORT_DEPTH)
+                    {
+                        return Some(cold_target_location(host, target));
+                    }
+                    if let Some(store) = host.cold_store.as_ref() {
+                        if let Some((_, _, target_path)) = store.resolve_module(&mod_name) {
+                            return Some(external_location(host, target_path, 0, 0));
+                        }
+                    }
+                }
+            }
+        }
+
+        // Typed/constructor receiver backed by a Cold World class (e.g. `df = pd.DataFrame(); df.dropna`).
+        if let Some((pkg_key, cls_sym)) = host.resolve_cold_class(extraction, &scope_stack, &recv) {
+            if let Some(store) = host.cold_store.as_ref() {
+                if let Some(member) = store
+                    .class_members(&pkg_key, &cls_sym.name)
+                    .into_iter()
+                    .find(|m| m.name == ident)
+                {
+                    return Some(external_location(
+                        host,
+                        member.file_path,
+                        member.line,
+                        member.col,
+                    ));
+                }
             }
         }
 
@@ -156,6 +194,10 @@ pub(crate) fn resolve_goto_definition(
                 path: doc_state.path.clone(),
                 line: sym.line,
                 col: sym.col,
+                is_external_library: doc_state
+                    .path
+                    .as_deref()
+                    .is_some_and(|p| host.is_external_library_path(p)),
             });
         }
     }
@@ -172,6 +214,10 @@ pub(crate) fn resolve_goto_definition(
             path: doc_state.path.clone(),
             line: sym.line,
             col: sym.col,
+            is_external_library: doc_state
+                .path
+                .as_deref()
+                .is_some_and(|p| host.is_external_library_path(p)),
         });
     }
 
@@ -197,14 +243,24 @@ pub(crate) fn resolve_goto_definition(
             binding.relative_level,
         ) {
             return Some(host.location_for_path(target_path, 0, 0));
+        } else if binding.relative_level == 0 {
+            if let Some(store) = host.cold_store.as_ref() {
+                if let Some((_, _, target_path)) = store.resolve_module(&binding.module_path) {
+                    return Some(external_location(host, target_path, 0, 0));
+                }
+            }
         }
 
-        // Fall back to the import statement itself if target module isn't in the workspace (e.g. stdlib).
+        // Fall back to the import statement itself if target module isn't found anywhere.
         return Some(DefinitionLocation {
             doc_id: Some(doc_id),
             path: doc_state.path.clone(),
             line: binding.line,
             col: binding.col,
+            is_external_library: doc_state
+                .path
+                .as_deref()
+                .is_some_and(|p| host.is_external_library_path(p)),
         });
     }
 
@@ -253,7 +309,40 @@ fn resolve_import_target(
         }
         return Some(host.location_for_path(target_path, 0, 0));
     }
+
+    // Finally resolve in Cold World (`stdlib` + installed packages), following re-export chains.
+    if relative_level == 0 {
+        if let Some(target) = host.resolve_cold_symbol(module_path, imported_name, MAX_REEXPORT_DEPTH)
+        {
+            return Some(cold_target_location(host, target));
+        }
+        if let Some(store) = host.cold_store.as_ref() {
+            if let Some((_, _, target_path)) = store.resolve_module(module_path) {
+                return Some(external_location(host, target_path, 0, 0));
+            }
+        }
+    }
     None
+}
+
+fn cold_target_location(host: &AnalysisHost, target: ColdTarget) -> DefinitionLocation {
+    match target {
+        ColdTarget::Module { file_path } => external_location(host, file_path, 0, 0),
+        ColdTarget::Symbol { sym, .. } => {
+            external_location(host, sym.file_path, sym.line, sym.col)
+        }
+    }
+}
+
+fn external_location(
+    host: &AnalysisHost,
+    path: std::path::PathBuf,
+    line: u32,
+    col: u32,
+) -> DefinitionLocation {
+    let mut loc = host.location_for_path(path, line, col);
+    loc.is_external_library = true;
+    loc
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -281,6 +370,7 @@ fn find_member_in_doc_class(
             path: current_path.map(Path::to_path_buf),
             line: sym.line,
             col: sym.col,
+            is_external_library: current_path.is_some_and(|p| host.is_external_library_path(p)),
         });
     }
 

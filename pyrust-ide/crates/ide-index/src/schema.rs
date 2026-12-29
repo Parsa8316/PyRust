@@ -162,7 +162,26 @@ pub struct SymbolRecord {
     pub doc_span: Option<(u32, u32)>,
 }
 
-/// Immutable per-workspace shard written with `rkyv` and read via `memmap2`.
+#[derive(Archive, Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct ReexportRecord {
+    pub file: FileId,
+    /// Local name exposed by this module (`"*"` for star imports).
+    pub exported_name: NameId,
+    /// Target dotted module path (already resolved relative to this file).
+    pub target_module: NameId,
+    /// Original symbol name in `target_module` (`None` for whole-module imports or `*`).
+    pub target_name: Option<NameId>,
+    /// `true` for `from mod import sym` / `from mod import *`, `false` for `import mod as alias`.
+    pub is_from: bool,
+}
+
+#[derive(Archive, Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct ClassBaseRecord {
+    pub class_id: SymbolId,
+    pub base_name: NameId,
+}
+
+/// Immutable per-workspace or cold-package shard written with `rkyv` and read via `memmap2`.
 #[derive(Archive, Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 pub struct IndexShard {
     pub root_path: String,
@@ -175,6 +194,35 @@ pub struct IndexShard {
     pub name_sorted_symbols: Vec<SymbolId>,
     /// `(module_name, FileId)` entries sorted by module name string.
     pub module_files: Vec<(NameId, FileId)>,
+    /// Re-exports and import aliases (populated for cold shards).
+    pub reexports: Vec<ReexportRecord>,
+    /// For each `FileId`, the `[start, end)` slice in `reexports`.
+    pub file_reexport_ranges: Vec<(u32, u32)>,
+    /// Class base-name records sorted by `class_id`.
+    pub class_bases: Vec<ClassBaseRecord>,
+    /// Interned `__all__` export names.
+    pub all_exports: Vec<NameId>,
+    /// For each `FileId`, the `[start, end)` slice in `all_exports`.
+    pub file_all_ranges: Vec<(u32, u32)>,
+}
+
+/// Re-export record produced by a cold surface extractor.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RawReexport {
+    pub exported_name: String,
+    pub target_module: String,
+    pub target_name: Option<String>,
+    pub is_from: bool,
+}
+
+/// Surface extraction payload produced by a cold parser extractor.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RawFileExtraction {
+    pub symbols: Vec<RawSymbol>,
+    pub reexports: Vec<RawReexport>,
+    /// `(symbol_local_idx, base_class_name)` pairs within `symbols`.
+    pub class_bases: Vec<(usize, String)>,
+    pub all_exports: Vec<String>,
 }
 
 /// Input symbol produced by a parser extractor when building a shard.

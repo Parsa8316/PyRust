@@ -109,6 +109,13 @@ impl OpenDocument {
         }
     }
 
+    pub fn is_read_only(&self) -> bool {
+        match self {
+            Self::Text(d) => d.read_only,
+            Self::Notebook(_) => false,
+        }
+    }
+
     pub fn version(&self) -> u64 {
         match self {
             Self::Text(d) => d.version,

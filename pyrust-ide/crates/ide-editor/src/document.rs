@@ -29,6 +29,7 @@ pub struct Document {
     pub title: String,
     pub path: Option<PathBuf>,
     pub version: u64,
+    pub read_only: bool,
     saved_version: u64,
     rope: Rope,
     pub cursor: CursorState,
@@ -59,6 +60,7 @@ impl Document {
             title: title.into(),
             path: None,
             version: 0,
+            read_only: false,
             saved_version: 0,
             rope,
             cursor: CursorState::default(),
@@ -97,6 +99,7 @@ impl Document {
             title,
             path: Some(path),
             version: 0,
+            read_only: false,
             saved_version: 0,
             rope,
             cursor: CursorState::default(),
@@ -125,6 +128,12 @@ impl Document {
     }
 
     pub fn save(&mut self) -> io::Result<PathBuf> {
+        if self.read_only {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "Cannot save read-only library file",
+            ));
+        }
         let Some(path) = self.path.clone() else {
             return Err(io::Error::new(
                 io::ErrorKind::NotFound,
@@ -135,6 +144,12 @@ impl Document {
     }
 
     pub fn save_as(&mut self, path: PathBuf) -> io::Result<PathBuf> {
+        if self.read_only {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "Cannot overwrite read-only library file",
+            ));
+        }
         let file = File::create(&path)?;
         let mut writer = BufWriter::new(file);
         self.rope.write_to(&mut writer)?;
@@ -326,6 +341,9 @@ impl Document {
     }
 
     pub fn delete_word_backward(&mut self) -> bool {
+        if self.read_only {
+            return false;
+        }
         if let Some(selection) = self.selection_range() {
             self.record_and_apply_edit(selection, String::new());
             return true;
@@ -339,6 +357,9 @@ impl Document {
     }
 
     pub fn delete_word_forward(&mut self) -> bool {
+        if self.read_only {
+            return false;
+        }
         if let Some(selection) = self.selection_range() {
             self.record_and_apply_edit(selection, String::new());
             return true;
@@ -382,6 +403,9 @@ impl Document {
     }
 
     pub fn duplicate_selection_or_line(&mut self) {
+        if self.read_only {
+            return;
+        }
         if let Some(selection) = self.selection_range() {
             let selected = self.rope.slice(selection.clone()).to_string();
             self.record_and_apply_edit(selection.end..selection.end, selected);
@@ -402,7 +426,7 @@ impl Document {
     }
 
     pub fn delete_current_line(&mut self) -> bool {
-        if self.selection_range().is_some() {
+        if self.read_only || self.selection_range().is_some() {
             return false;
         }
         let line_range = self.current_line_range();
@@ -425,6 +449,9 @@ impl Document {
     }
 
     pub fn toggle_line_comments(&mut self) -> bool {
+        if self.read_only {
+            return false;
+        }
         let old_cursor = self.cursor;
         let (first_line, last_line) = self.selected_line_range();
         let start = self.rope.line_to_char(first_line);
@@ -483,6 +510,9 @@ impl Document {
     }
 
     pub fn indent_lines(&mut self, dedent: bool) -> bool {
+        if self.read_only {
+            return false;
+        }
         let old_cursor = self.cursor;
         let (first_line, last_line) = self.selected_line_range();
         let start = self.rope.line_to_char(first_line);
@@ -525,7 +555,7 @@ impl Document {
     }
 
     pub fn move_line_block(&mut self, direction: isize) -> bool {
-        if direction == 0 {
+        if self.read_only || direction == 0 {
             return false;
         }
         let (first_line, last_line) = self.selected_line_range();
@@ -637,6 +667,9 @@ impl Document {
 
     /// Replaces a byte range using normal undo/redo recording and incremental syntax updates.
     pub fn replace_byte_range(&mut self, start_byte: usize, end_byte: usize, text: &str) {
+        if self.read_only {
+            return;
+        }
         let max_byte = self.rope.len_bytes();
         let start = start_byte.min(max_byte);
         let end = end_byte.min(max_byte).max(start);
@@ -661,6 +694,9 @@ impl Document {
     }
 
     pub fn replace_char_range(&mut self, range: Range<usize>, text: &str) {
+        if self.read_only {
+            return;
+        }
         let start = range.start.min(self.rope.len_chars());
         let end = range.end.min(self.rope.len_chars()).max(start);
         self.record_and_apply_edit(start..end, text.replace("\r\n", "\n"));
@@ -712,7 +748,7 @@ impl Document {
     }
 
     pub fn replace_all_matches(&mut self, matches: &[Range<usize>], replacement: &str) -> usize {
-        if matches.is_empty() {
+        if self.read_only || matches.is_empty() {
             return 0;
         }
         let start = matches[0].start;
@@ -756,6 +792,9 @@ impl Document {
     }
 
     pub fn insert_opening_pair(&mut self, open: char, close: char) {
+        if self.read_only {
+            return;
+        }
         let selection = self.selection_range();
         let start = selection
             .as_ref()
@@ -783,6 +822,9 @@ impl Document {
     }
 
     pub fn type_quote(&mut self, quote: char) {
+        if self.read_only {
+            return;
+        }
         if self.pending_triple_quote == Some(quote) {
             self.pending_triple_quote = None;
             return;
@@ -824,6 +866,9 @@ impl Document {
     }
 
     pub fn type_closing_pair(&mut self, close: char) {
+        if self.read_only {
+            return;
+        }
         self.pending_triple_quote = None;
         if self.selection_range().is_none()
             && self.cursor.head < self.rope.len_chars()
@@ -836,7 +881,8 @@ impl Document {
     }
 
     pub fn backspace_empty_pair(&mut self) -> bool {
-        if self.selection_range().is_some()
+        if self.read_only
+            || self.selection_range().is_some()
             || self.cursor.head == 0
             || self.cursor.head >= self.rope.len_chars()
         {
@@ -852,7 +898,8 @@ impl Document {
     }
 
     pub fn insert_newline_inside_pair(&mut self) -> bool {
-        if self.selection_range().is_some()
+        if self.read_only
+            || self.selection_range().is_some()
             || self.cursor.head == 0
             || self.cursor.head >= self.rope.len_chars()
         {
@@ -1043,7 +1090,7 @@ impl Document {
     // --- ویرایش متن، تورفتگی خودکار و Undo/Redo ---
 
     pub fn insert_text(&mut self, text: &str) {
-        if text.is_empty() {
+        if self.read_only || text.is_empty() {
             return;
         }
         let normalized = text.replace("\r\n", "\n");
@@ -1054,6 +1101,9 @@ impl Document {
     }
 
     pub fn insert_newline_auto_indent(&mut self) {
+        if self.read_only {
+            return;
+        }
         let (line, col) = self.cursor_line_col();
         let line_text = self.line_cow(line).into_owned();
         let before_cursor: String = line_text.chars().take(col).collect();
@@ -1077,6 +1127,9 @@ impl Document {
     }
 
     pub fn backspace(&mut self) -> bool {
+        if self.read_only {
+            return false;
+        }
         if let Some(range) = self.selection_range() {
             self.record_and_apply_edit(range, String::new());
             return true;
@@ -1093,6 +1146,9 @@ impl Document {
     }
 
     pub fn smart_backspace(&mut self) -> bool {
+        if self.read_only {
+            return false;
+        }
         if self.selection_range().is_some() {
             return self.backspace();
         }
@@ -1111,6 +1167,9 @@ impl Document {
     }
 
     pub fn delete_forward(&mut self) -> bool {
+        if self.read_only {
+            return false;
+        }
         if let Some(range) = self.selection_range() {
             self.record_and_apply_edit(range, String::new());
             return true;
@@ -1128,6 +1187,9 @@ impl Document {
     }
 
     pub fn undo(&mut self) -> bool {
+        if self.read_only {
+            return false;
+        }
         let Some(op) = self.undo_stack.pop_back() else {
             return false;
         };
@@ -1140,6 +1202,9 @@ impl Document {
     }
 
     pub fn redo(&mut self) -> bool {
+        if self.read_only {
+            return false;
+        }
         let Some(op) = self.redo_stack.pop() else {
             return false;
         };
@@ -1207,6 +1272,9 @@ impl Document {
     }
 
     fn record_and_apply_edit(&mut self, delete_range: Range<usize>, inserted_text: String) {
+        if self.read_only {
+            return;
+        }
         self.pending_triple_quote = None;
         let cursor_before = self.cursor;
         let deleted_text = self.rope.slice(delete_range.clone()).to_string();
@@ -1553,5 +1621,43 @@ mod tests {
 
         let overlap = Document::from_text("scratch.py", "aaa");
         assert_eq!(overlap.find_matches("aa", true), vec![0..2]);
+    }
+
+    #[test]
+    fn read_only_document_blocks_edits_while_allowing_navigation_selection_and_copy() {
+        let mut doc = Document::from_text("lib.py", "def alpha():\n    return 1\n");
+        doc.read_only = true;
+
+        doc.insert_text("NOPE");
+        doc.insert_newline_auto_indent();
+        assert!(!doc.backspace());
+        assert!(!doc.smart_backspace());
+        assert!(!doc.delete_forward());
+        assert!(!doc.delete_word_backward());
+        assert!(!doc.delete_word_forward());
+        assert!(!doc.delete_current_line());
+        doc.duplicate_selection_or_line();
+        assert!(!doc.toggle_line_comments());
+        assert!(!doc.indent_lines(false));
+        assert!(!doc.move_line_block(1));
+        doc.insert_opening_pair('(', ')');
+        doc.type_quote('"');
+        doc.type_closing_pair(')');
+        assert!(!doc.backspace_empty_pair());
+        assert!(!doc.insert_newline_inside_pair());
+        doc.replace_byte_range(0, 3, "xyz");
+        doc.replace_char_range(0..3, "xyz");
+        assert_eq!(doc.replace_all_matches(&[0..3], "xyz"), 0);
+        assert!(!doc.undo());
+        assert!(!doc.redo());
+        assert!(doc.save().is_err());
+        assert_eq!(doc.to_string_content(), "def alpha():\n    return 1\n");
+        assert_eq!(doc.version, 0);
+
+        // Navigation, selection, find, and copy remain functional.
+        doc.set_cursor_line_col(0, 4, false);
+        doc.move_word_right(true);
+        assert_eq!(doc.selected_text().as_deref(), Some("alpha"));
+        assert_eq!(doc.find_matches("return", true).len(), 1);
     }
 }
