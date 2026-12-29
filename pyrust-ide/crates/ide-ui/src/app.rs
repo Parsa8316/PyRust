@@ -1,3 +1,4 @@
+use crate::debug_view::{DebugPanelState, DebugViewAction};
 use crate::dock::{
     create_default_layout, insert_editor_tab, DockActions, IdeTab, IdeTabViewer, TerminalEntry,
 };
@@ -30,6 +31,7 @@ use ide_core::{
     Diagnostic, GitChangeKind, GitCommand, GitEvent, GitSnapshot, GutterDiffMark, InterpreterEnv,
     QuickOpenMode,
 };
+use ide_debug::{DebugCommand, DebugEvent, DebugSession, DebugState, OutputCategory};
 use ide_editor::{CellKind, CellOutput, OpenDocument};
 use ide_git::{open_url_in_browser, GitWorker};
 use ide_index::{
@@ -48,8 +50,8 @@ use ide_runtime::{
 use ide_search::{
     replace_in_text, replace_single_range, SearchCommand, SearchEvent, SearchOptions, SearchWorker,
 };
-use ide_terminal::TerminalEnvConfig;
-use std::collections::{HashMap, HashSet};
+use ide_terminal::{TerminalEnvConfig, VenvTarget};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -108,6 +110,9 @@ pub struct PyRustApp {
     package_manager: PackageManager,
     packages_state: PackagesPanelState,
     packages_confirm: Option<PackagesConfirmState>,
+    debug_session: DebugSession,
+    debug_state: DebugPanelState,
+    breakpoints: HashMap<PathBuf, BTreeSet<usize>>,
     script_runner: ScriptRunner,
     kernels: HashMap<u64, NotebookKernel>,
 
@@ -159,6 +164,7 @@ impl PyRustApp {
         let git_worker = GitWorker::spawn(Arc::clone(&repaint));
         git_worker.send(GitCommand::SetWorkspace(initial_dir.clone()));
         let search_worker = SearchWorker::spawn(Arc::clone(&repaint));
+        let debug_session = DebugSession::spawn(Arc::clone(&repaint));
 
         Self {
             dock_state: create_default_layout(Some(1)),
@@ -203,6 +209,9 @@ impl PyRustApp {
             package_manager: PackageManager::new(),
             packages_state: PackagesPanelState::new(uv_available),
             packages_confirm: None,
+            debug_session,
+            debug_state: DebugPanelState::default(),
+            breakpoints: HashMap::new(),
             script_runner: ScriptRunner::new(),
             kernels: HashMap::new(),
             status_text: "Scanning Python interpreters...".to_owned(),
@@ -475,6 +484,7 @@ impl PyRustApp {
             self.tree_dialog = None;
             self.replace_confirm = None;
             self.packages_confirm = None;
+            self.debug_session.send(DebugCommand::Stop);
             self.search_worker.send(SearchCommand::Cancel);
             self.search_state.reset_for_workspace();
             self.dismiss_autocomplete(None);
@@ -1282,6 +1292,7 @@ impl PyRustApp {
                         self.tree_dialog = None;
                         self.replace_confirm = None;
                         self.packages_confirm = None;
+                        self.debug_session.send(DebugCommand::Stop);
                         self.search_worker.send(SearchCommand::Cancel);
                         self.search_state.reset_for_workspace();
                         self.autocomplete = None;
@@ -1570,6 +1581,63 @@ impl PyRustApp {
                 }
             }
         }
+
+        while let Ok(ev) = self.debug_session.try_recv() {
+            match ev {
+                DebugEvent::Started { engine } => {
+                    self.debug_state.engine = Some(engine);
+                    self.status_text = format!("Debugging ({})", engine.label());
+                }
+                DebugEvent::StateChanged(next) => {
+                    if let DebugState::Paused {
+                        file: Some(ref f),
+                        line: Some(l),
+                        ..
+                    } = next
+                    {
+                        self.jump_to_debug_line(f.clone(), l);
+                    }
+                    self.debug_state.on_state_changed(next);
+                }
+                DebugEvent::StackFrames(frames) => {
+                    self.debug_state.selected_frame_id = frames.first().map(|f| f.id);
+                    self.debug_state.frames = frames;
+                }
+                DebugEvent::ScopesLoaded { frame_id, scopes } => {
+                    if self.debug_state.selected_frame_id == Some(frame_id)
+                        || self.debug_state.selected_frame_id.is_none()
+                    {
+                        self.debug_state.scopes = scopes;
+                    }
+                }
+                DebugEvent::VariablesLoaded {
+                    variables_reference,
+                    variables,
+                } => {
+                    self.debug_state
+                        .vars_by_ref
+                        .insert(variables_reference, variables);
+                }
+                DebugEvent::EvalResult { expression, result } => {
+                    let log_text = match &result {
+                        Ok(v) => format!("{expression} => {v}\n"),
+                        Err(e) => format!("{expression} => ERROR: {e}\n"),
+                    };
+                    self.debug_state
+                        .push_output(OutputCategory::Console, log_text);
+                    self.debug_state.watch_history.push((expression, result));
+                }
+                DebugEvent::Output { category, text } => {
+                    self.debug_state.push_output(category, text);
+                }
+                DebugEvent::Error(err) => {
+                    self.debug_state.last_error = Some(err.clone());
+                    self.debug_state
+                        .push_output(OutputCategory::Stderr, format!("{err}\n"));
+                    self.status_text = format!("Debug error: {err}");
+                }
+            }
+        }
     }
 }
 
@@ -1652,7 +1720,28 @@ impl eframe::App for PyRustApp {
             if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::S)) {
                 self.save_active_document();
             }
-            if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::F5)) {
+            if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::F9)) {
+                self.toggle_breakpoint_at_cursor();
+            }
+            if ctx.input_mut(|i| i.consume_key(egui::Modifiers::SHIFT, egui::Key::F9)) {
+                self.debug_active();
+            }
+            if self.debug_state.is_active()
+                && ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::F2))
+            {
+                self.debug_session.send(DebugCommand::Stop);
+            }
+            if self.debug_state.is_paused() {
+                if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::F8)) {
+                    self.debug_session.send(DebugCommand::StepOver);
+                } else if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::F7)) {
+                    self.debug_session.send(DebugCommand::StepInto);
+                } else if ctx.input_mut(|i| i.consume_key(egui::Modifiers::SHIFT, egui::Key::F8)) {
+                    self.debug_session.send(DebugCommand::StepOut);
+                } else if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::F5)) {
+                    self.debug_session.send(DebugCommand::Continue);
+                }
+            } else if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::F5)) {
                 self.run_active();
             }
             if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Num0)) {
@@ -2013,6 +2102,10 @@ impl eframe::App for PyRustApp {
                         ui.close_menu();
                         self.run_active();
                     }
+                    if ui.button("Debug Active Target (Shift+F9)").clicked() {
+                        ui.close_menu();
+                        self.debug_active();
+                    }
                     if ui
                         .add_enabled(script_running, egui::Button::new("Stop Script"))
                         .clicked()
@@ -2093,6 +2186,13 @@ impl eframe::App for PyRustApp {
                         .clicked()
                     {
                         self.run_active();
+                    }
+                    if ui
+                        .button(RichText::new("DBG").color(Color32::from_rgb(236, 194, 106)))
+                        .on_hover_text("Debug selected configuration (Shift+F9)")
+                        .clicked()
+                    {
+                        self.debug_active();
                     }
 
                     if self.run_configs.len() > 1 {
@@ -2285,6 +2385,7 @@ impl eframe::App for PyRustApp {
             .frame(egui::Frame::none())
             .show(ctx, |ui| {
                 let terminal_env = self.current_terminal_env();
+                let active_venv = self.current_active_venv();
                 let active_interp_clone = self.current_interpreter().cloned();
                 let has_ws_venv = self
                     .interpreters
@@ -2298,6 +2399,9 @@ impl eframe::App for PyRustApp {
                     terminal_lines: &self.terminal_lines,
                     terminal_manager: &mut self.terminal_manager,
                     terminal_env,
+                    active_venv,
+                    debug_state: &mut self.debug_state,
+                    breakpoints: &self.breakpoints,
                     repaint: Arc::clone(&self.repaint),
                     diagnostics_by_doc: &self.diagnostics_by_doc,
                     gutter_marks_by_doc: &self.gutter_marks_by_doc,
@@ -2542,6 +2646,12 @@ impl eframe::App for PyRustApp {
                 }
             }
         }
+        if let Some((bp_path, bp_line)) = actions.toggle_breakpoint {
+            self.toggle_breakpoint(&bp_path, bp_line);
+        }
+        if let Some(dbg_action) = actions.debug_action {
+            self.handle_debug_action(dbg_action);
+        }
         if let Some(pkg_action) = actions.packages_action {
             self.handle_packages_action(pkg_action);
         }
@@ -2559,6 +2669,7 @@ impl eframe::App for PyRustApp {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.script_runner.stop();
         self.package_manager.stop();
+        self.debug_session.shutdown();
         for (_, kernel) in self.kernels.drain() {
             kernel.shutdown();
         }
@@ -3291,6 +3402,228 @@ impl PyRustApp {
             }
             PackagesViewAction::ClearLog => {
                 self.packages_state.log_lines.clear();
+            }
+        }
+    }
+
+    fn current_active_venv(&self) -> Option<VenvTarget> {
+        let interp = self
+            .current_interpreter()
+            .filter(|i| i.is_virtual_env())
+            .or_else(|| {
+                self.interpreters
+                    .iter()
+                    .find(|i| i.kind == InterpreterKind::WorkspaceVenv)
+            })?;
+        let is_conda = interp.kind == InterpreterKind::CondaEnv;
+        let root = if is_conda {
+            interp.path.parent().and_then(|p| {
+                if cfg!(windows) {
+                    Some(p.to_path_buf())
+                } else {
+                    p.parent().map(PathBuf::from)
+                }
+            })
+        } else {
+            interp.path.parent().and_then(|p| p.parent()).map(PathBuf::from)
+        }?;
+        if is_conda {
+            Some(VenvTarget::CondaEnv {
+                root,
+                name: interp.env_name.clone(),
+            })
+        } else {
+            Some(VenvTarget::StandardVenv(root))
+        }
+    }
+
+    fn toggle_breakpoint(&mut self, path: &Path, line: usize) {
+        if line == 0 {
+            return;
+        }
+        let norm = normalize_path(path);
+        let set = self.breakpoints.entry(norm.clone()).or_default();
+        if !set.remove(&line) {
+            set.insert(line);
+        }
+        let lines: Vec<usize> = set.iter().copied().collect();
+        if lines.is_empty() {
+            self.breakpoints.remove(&norm);
+        }
+        self.debug_session.send(DebugCommand::UpdateBreakpoints {
+            path: norm,
+            lines,
+        });
+    }
+
+    fn toggle_breakpoint_at_cursor(&mut self) {
+        let target = self
+            .active_doc_id
+            .and_then(|id| self.documents.get(&id))
+            .and_then(|doc| match doc {
+                OpenDocument::Text(t) => t
+                    .path
+                    .as_ref()
+                    .map(|p| (p.clone(), t.cursor_line_col().0 + 1)),
+                OpenDocument::Notebook(_) => None,
+            });
+        if let Some((path, line)) = target {
+            self.toggle_breakpoint(&path, line);
+        } else {
+            self.status_text = "Save the file first to set a breakpoint.".to_owned();
+        }
+    }
+
+    fn jump_to_debug_line(&mut self, path: PathBuf, line_1_based: usize) {
+        if let Some(doc_id) = self.open_file(path) {
+            if let Some(OpenDocument::Text(text_doc)) = self.documents.get_mut(&doc_id) {
+                text_doc.set_cursor_line_col(line_1_based.saturating_sub(1), 0, false);
+                self.pending_focus_scroll = Some(doc_id);
+            }
+        }
+    }
+
+    fn debug_active(&mut self) {
+        let Some(python_path) = self.current_interpreter().map(|i| i.path.clone()) else {
+            self.status_text = "No Python interpreter selected!".to_owned();
+            return;
+        };
+
+        let active_cfg = self
+            .run_configs
+            .get(self.selected_run_config)
+            .cloned()
+            .unwrap_or(RunConfig::CurrentFile);
+
+        let (program, args, cwd) = match active_cfg {
+            RunConfig::DjangoServer {
+                manage_py,
+                host_port,
+            } => {
+                let cwd = manage_py
+                    .parent()
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| self.workspace_root.clone());
+                (
+                    manage_py,
+                    vec!["runserver".to_owned(), host_port, "--noreload".to_owned()],
+                    cwd,
+                )
+            }
+            RunConfig::FastApiServer { cwd, .. } => {
+                let prog = cwd.join("main.py");
+                (prog, Vec::new(), cwd)
+            }
+            RunConfig::FlaskServer { app_file } => {
+                let cwd = app_file
+                    .parent()
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| self.workspace_root.clone());
+                (app_file, Vec::new(), cwd)
+            }
+            RunConfig::CurrentFile => {
+                let Some(doc_id) = self.active_doc_id else {
+                    self.status_text = "Open a Python file to debug.".to_owned();
+                    return;
+                };
+                let path_opt = self
+                    .documents
+                    .get(&doc_id)
+                    .and_then(|d| d.path().map(normalize_path));
+                let Some(prog) = path_opt else {
+                    self.status_text = "Save the file before starting the debugger.".to_owned();
+                    return;
+                };
+                let cwd = prog
+                    .parent()
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| self.workspace_root.clone());
+                (prog, Vec::new(), cwd)
+            }
+        };
+
+        if let Some(loc) = self.dock_state.find_tab(&IdeTab::Debug) {
+            self.dock_state.set_active_tab(loc);
+        }
+        self.debug_state.reset_for_new_session();
+        let bps: HashMap<PathBuf, Vec<usize>> = self
+            .breakpoints
+            .iter()
+            .map(|(p, set)| (p.clone(), set.iter().copied().collect()))
+            .collect();
+        self.debug_session.send(DebugCommand::Start {
+            python_path,
+            program,
+            args,
+            cwd,
+            breakpoints: bps,
+            just_my_code: true,
+        });
+    }
+
+    fn handle_debug_action(&mut self, action: DebugViewAction) {
+        match action {
+            DebugViewAction::None => {}
+            DebugViewAction::Continue => self.debug_session.send(DebugCommand::Continue),
+            DebugViewAction::StepOver => self.debug_session.send(DebugCommand::StepOver),
+            DebugViewAction::StepInto => self.debug_session.send(DebugCommand::StepInto),
+            DebugViewAction::StepOut => self.debug_session.send(DebugCommand::StepOut),
+            DebugViewAction::Restart => self.debug_active(),
+            DebugViewAction::Stop => self.debug_session.send(DebugCommand::Stop),
+            DebugViewAction::SelectFrame(frame) => {
+                self.debug_session
+                    .send(DebugCommand::SelectFrame { frame_id: frame.id });
+                if let Some(file) = frame.file {
+                    self.jump_to_debug_line(file, frame.line);
+                }
+            }
+            DebugViewAction::ExpandVariable(vref) => {
+                self.debug_session.send(DebugCommand::ExpandVariable {
+                    variables_reference: vref,
+                });
+            }
+            DebugViewAction::Evaluate(expression) => {
+                self.debug_session.send(DebugCommand::Evaluate {
+                    expression,
+                    frame_id: self.debug_state.selected_frame_id,
+                });
+            }
+            DebugViewAction::JumpToBreakpoint { path, line } => {
+                self.jump_to_debug_line(path, line);
+            }
+            DebugViewAction::RemoveBreakpoint { path, line } => {
+                self.toggle_breakpoint(&path, line);
+            }
+            DebugViewAction::ClearAllBreakpoints => {
+                let paths: Vec<PathBuf> = self.breakpoints.keys().cloned().collect();
+                self.breakpoints.clear();
+                for path in paths {
+                    self.debug_session.send(DebugCommand::UpdateBreakpoints {
+                        path,
+                        lines: Vec::new(),
+                    });
+                }
+            }
+            DebugViewAction::ClearConsole => {
+                self.debug_state.console_lines.clear();
+            }
+            DebugViewAction::InstallDebugpy => {
+                if let Some(py) = self.current_interpreter() {
+                    let py_path = py.path.clone();
+                    let use_uv = self.packages_state.use_uv && self.uv_available;
+                    if let Some(loc) = self.dock_state.find_tab(&IdeTab::Packages) {
+                        self.dock_state.set_active_tab(loc);
+                    }
+                    self.package_manager.install(
+                        py_path,
+                        vec!["debugpy".to_owned()],
+                        false,
+                        use_uv,
+                        self.workspace_root.clone(),
+                        self.runtime_tx.clone(),
+                        Arc::clone(&self.repaint),
+                    );
+                }
             }
         }
     }

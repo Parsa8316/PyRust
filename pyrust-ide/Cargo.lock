@@ -2523,6 +2523,14 @@ name = "ide-core"
 version = "0.1.0"
 
 [[package]]
+name = "ide-debug"
+version = "0.1.0"
+dependencies = [
+ "crossbeam-channel",
+ "serde_json",
+]
+
+[[package]]
 name = "ide-editor"
 version = "0.1.0"
 dependencies = [
@@ -2599,6 +2607,7 @@ dependencies = [
  "egui",
  "egui_dock",
  "ide-core",
+ "ide-debug",
  "ide-editor",
  "ide-git",
  "ide-index",

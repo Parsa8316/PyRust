@@ -5,6 +5,7 @@ use egui::{
 };
 use ide_core::{CompletionItem, CompletionKind, Diagnostic, GutterDiffMark};
 use ide_editor::{Document, HighlightKind};
+use std::collections::BTreeSet;
 use std::ops::Range;
 use std::sync::Arc;
 use std::time::Duration;
@@ -33,12 +34,17 @@ const INACTIVE_LINE_NUM: Color32 = Color32::from_rgb(92, 96, 106);
 const BRACKET_STROKE: Color32 = Color32::from_rgb(95, 108, 128);
 const CARET_COLOR: Color32 = Color32::from_rgb(206, 208, 214);
 const ERROR_COLOR: Color32 = Color32::from_rgb(235, 87, 87);
+const BREAKPOINT_COLOR: Color32 = Color32::from_rgb(229, 83, 75);
+const DEBUG_ARROW_COLOR: Color32 = Color32::from_rgb(245, 200, 66);
 const GIT_ADDED_BAR: Color32 = Color32::from_rgb(84, 145, 89);
 const GIT_MODIFIED_BAR: Color32 = Color32::from_rgb(55, 111, 168);
 const GIT_DELETED_BAR: Color32 = Color32::from_rgb(199, 84, 80);
 
 fn selection_bg() -> Color32 {
     Color32::from_rgba_unmultiplied(33, 66, 131, 190)
+}
+fn debug_paused_bg() -> Color32 {
+    Color32::from_rgba_unmultiplied(46, 86, 138, 125)
 }
 fn occurrence_bg() -> Color32 {
     Color32::from_rgba_unmultiplied(62, 85, 74, 95)
@@ -151,6 +157,8 @@ pub struct EditorOutcome {
     pub autocomplete_action: Option<AutocompleteAction>,
     pub accept_completion_index: Option<usize>,
     pub new_editor_font_size: Option<f32>,
+    /// 1-based line number toggled by clicking the gutter.
+    pub toggle_breakpoint_line: Option<usize>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -260,7 +268,7 @@ fn measure_space_width(ui: &egui::Ui, font_id: &FontId) -> f32 {
 fn compute_gutter_width(ui: &egui::Ui, font_id: &FontId, total_lines: usize, space_width: f32) -> f32 {
     let digits = total_lines.max(1).to_string().len().max(3);
     let digit_width = ui.fonts(|f| f.glyph_width(font_id, '0')).max(space_width);
-    (digits as f32 * digit_width + 26.0_f32).max(52.0_f32)
+    (digits as f32 * digit_width + 36.0_f32).max(62.0_f32)
 }
 
 fn snap_to_pixel(coord: f32, ppp: f32) -> f32 {
@@ -279,6 +287,8 @@ pub fn show_code_editor(
     doc: &mut Document,
     diagnostics: &[Diagnostic],
     gutter_marks: &[GutterDiffMark],
+    breakpoints: Option<&BTreeSet<usize>>,
+    paused_line: Option<usize>,
     autocomplete: Option<&AutocompletePopupState>,
     force_scroll_to_cursor: bool,
     request_focus_only: bool,
@@ -334,8 +344,9 @@ pub fn show_code_editor(
     let ac_token_start = autocomplete.map(|ac| doc.byte_to_line_col(ac.replace_start_byte));
 
     let mut caret_anchor_pos: Option<Pos2> = None;
-    let mut gutter_width_used = 52.0_f32;
+    let mut gutter_width_used = 62.0_f32;
     let mut new_editor_font_size = None;
+    let mut toggle_breakpoint_line = None;
 
     egui::Frame::none()
         .fill(EDITOR_BG)
@@ -358,6 +369,8 @@ pub fn show_code_editor(
                         doc,
                         diagnostics,
                         gutter_marks,
+                        breakpoints,
+                        paused_line,
                         visible_find,
                         ac_token_start,
                         row_range,
@@ -376,6 +389,9 @@ pub fn show_code_editor(
                     }
                     if render_res.dismiss_completion {
                         outcome.dismiss_completion = true;
+                    }
+                    if render_res.toggle_breakpoint_line.is_some() {
+                        toggle_breakpoint_line = render_res.toggle_breakpoint_line;
                     }
                 });
         });
@@ -413,6 +429,7 @@ pub fn show_code_editor(
         autocomplete_action: outcome.autocomplete_action,
         accept_completion_index: outcome.accept_completion_index,
         new_editor_font_size,
+        toggle_breakpoint_line,
     }
 }
 
@@ -463,6 +480,8 @@ pub fn show_inline_code_editor(
                         doc,
                         &[],
                         &[],
+                        None,
+                        None,
                         None,
                         None,
                         0..total_lines,
@@ -1060,6 +1079,7 @@ struct RenderResult {
     gutter_width: f32,
     goto_definition_at: Option<usize>,
     dismiss_completion: bool,
+    toggle_breakpoint_line: Option<usize>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1071,6 +1091,8 @@ fn render_lines_block(
     doc: &mut Document,
     diagnostics: &[Diagnostic],
     gutter_marks: &[GutterDiffMark],
+    breakpoints: Option<&BTreeSet<usize>>,
+    paused_line: Option<usize>,
     find_state: Option<&FindBarState>,
     ac_token_start: Option<(usize, usize)>,
     row_range: Range<usize>,
@@ -1218,10 +1240,41 @@ fn render_lines_block(
         gutter_width,
         goto_definition_at: None,
         dismiss_completion: false,
+        toggle_breakpoint_line: None,
     };
 
+    let gutter_hit_rect = Rect::from_min_max(
+        rect.min,
+        Pos2::new(rect.left() + gutter_width, rect.bottom()),
+    );
+    let hover_in_gutter = extend_to_viewport
+        && !input_blocked
+        && ui
+            .input(|i| i.pointer.hover_pos())
+            .is_some_and(|p| gutter_hit_rect.contains(p));
+    if hover_in_gutter {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
+
     let mut pointer_activity = false;
-    if !input_blocked && response.triple_clicked() {
+    let gutter_primary_press = extend_to_viewport
+        && !input_blocked
+        && response.hovered()
+        && ui.input(|i| {
+            i.pointer.primary_pressed()
+                && i.pointer
+                    .interact_pos()
+                    .is_some_and(|p| gutter_hit_rect.contains(p))
+        });
+
+    if gutter_primary_press {
+        if let Some(pos) = ui.input(|i| i.pointer.interact_pos()) {
+            let rel_row = ((pos.y - rect.top()) / row_height).floor() as usize;
+            if let Some(layout) = layouts.get(rel_row) {
+                result.toggle_breakpoint_line = Some(layout.line_idx + 1);
+            }
+        }
+    } else if !input_blocked && response.triple_clicked() {
         ui.memory_mut(|m| {
             if !m.has_focus(editor_id) {
                 m.request_focus(editor_id);
@@ -1262,7 +1315,12 @@ fn render_lines_block(
                 result.goto_definition_at = Some(doc.cursor_byte());
             }
         }
-    } else if !input_blocked && response.dragged_by(PointerButton::Primary) {
+    } else if !input_blocked
+        && response.dragged_by(PointerButton::Primary)
+        && !ui
+            .input(|i| i.pointer.press_origin())
+            .is_some_and(|p| extend_to_viewport && gutter_hit_rect.contains(p))
+    {
         if let Some(pos) = ui.input(|i| i.pointer.interact_pos()) {
             let (line, col) = pos_to_line_col(pos, doc);
             doc.set_cursor_line_col(line, col, true);
@@ -1420,6 +1478,19 @@ fn render_lines_block(
         painter.rect_filled(active_rect, Rounding::ZERO, ACTIVE_LINE_BG);
     }
 
+    // Paint paused debugger execution line highlight across both gutter and code.
+    if let Some(pline) = paused_line {
+        let pline_idx = pline.saturating_sub(1);
+        if pline_idx >= row_range.start && pline_idx < row_range.end {
+            let py = rect.top() + (pline_idx - row_range.start) as f32 * row_height;
+            let paused_rect = Rect::from_min_max(
+                Pos2::new(rect.left(), py),
+                Pos2::new(line_bg_right, py + row_height),
+            );
+            painter.rect_filled(paused_rect, Rounding::ZERO, debug_paused_bg());
+        }
+    }
+
     let divider_x = snap_to_pixel_center(rect.left() + gutter_width, ppp);
     painter.line_segment(
         [Pos2::new(divider_x, fill_top), Pos2::new(divider_x, fill_bottom)],
@@ -1567,6 +1638,23 @@ fn render_lines_block(
             font_id.clone(),
             num_color,
         );
+
+        // Debugger breakpoint dot & paused execution arrow (only for lines in `row_range`).
+        let line_no_1 = line_idx + 1;
+        let bp_center = Pos2::new(rect.left() + 12.0_f32, line_center_y);
+        if breakpoints.is_some_and(|set| set.contains(&line_no_1)) {
+            painter.circle_filled(bp_center, 4.5_f32, BREAKPOINT_COLOR);
+        }
+        if paused_line == Some(line_no_1) {
+            let tip = Pos2::new(bp_center.x + 4.5_f32, bp_center.y);
+            let top_l = Pos2::new(bp_center.x - 3.5_f32, bp_center.y - 4.0_f32);
+            let bot_l = Pos2::new(bp_center.x - 3.5_f32, bp_center.y + 4.0_f32);
+            painter.add(egui::Shape::convex_polygon(
+                vec![top_l, tip, bot_l],
+                DEBUG_ARROW_COLOR,
+                Stroke::new(0.8_f32, Color32::from_rgb(80, 60, 12)),
+            ));
+        }
 
         // Git gutter diff markers on the right edge of the gutter (virtualized to `row_range`).
         if !gutter_marks.is_empty() {

@@ -4,8 +4,9 @@ use egui::{
     Rounding, Sense, Stroke,
 };
 use ide_terminal::{
-    detect_available_shells, RepaintFn, ShellProfile, TermColor, TerminalCellStyle,
-    TerminalEnvConfig, TerminalKey, TerminalSession,
+    build_activate_command, build_deactivate_command, detect_available_shells,
+    CommandLineStatus, RepaintFn, ShellProfile, TermColor, TerminalCellStyle, TerminalEnvConfig,
+    TerminalKey, TerminalSession, VenvTarget,
 };
 use std::sync::Arc;
 use std::time::Duration;
@@ -50,6 +51,7 @@ pub struct TerminalTabSession {
     pub session: TerminalSession,
     pub selection: Option<((usize, usize), (usize, usize))>,
     dragging: bool,
+    venv_warning: Option<String>,
 }
 
 pub struct TerminalManager {
@@ -120,6 +122,7 @@ impl TerminalManager {
                     session,
                     selection: None,
                     dragging: false,
+                    venv_warning: None,
                 });
                 self.active_idx = self.sessions.len() - 1;
                 self.last_error = None;
@@ -156,6 +159,7 @@ impl TerminalManager {
         ui: &mut egui::Ui,
         modal_open: bool,
         env_factory: impl Fn() -> TerminalEnvConfig,
+        active_venv: Option<&VenvTarget>,
         repaint: RepaintFn,
     ) {
         // Lazy spawn: only create the first PTY when the user actually views the Terminal tab.
@@ -168,11 +172,12 @@ impl TerminalManager {
         let mut spawn_requested = false;
         let mut clear_requested = false;
         let mut restart_requested = false;
+        let mut toggle_venv_requested = false;
 
-        let active_env_label = self
+        let active_venv_on = self
             .sessions
             .get(self.active_idx)
-            .and_then(|s| s.session.env_label().map(str::to_owned));
+            .is_some_and(|s| s.session.venv_active);
         let active_alive = self
             .sessions
             .get(self.active_idx)
@@ -255,19 +260,70 @@ impl TerminalManager {
                         spawn_requested = true;
                     }
 
-                    if let Some(ref label) = active_env_label {
+                    let venv_label = active_venv.map(VenvTarget::label);
+                    if active_venv_on {
+                        let active_tag = self
+                            .sessions
+                            .get(self.active_idx)
+                            .and_then(|s| s.session.env_label())
+                            .map(str::to_owned)
+                            .or_else(|| venv_label.clone())
+                            .unwrap_or_else(|| ".venv".to_owned());
                         egui::Frame::none()
                             .fill(ENV_BADGE_BG)
                             .rounding(Rounding::same(3.0_f32))
                             .inner_margin(egui::Margin::symmetric(5.0_f32, 1.0_f32))
                             .show(ui, |ui| {
                                 ui.label(
-                                    RichText::new(format!("[{label}]"))
+                                    RichText::new(format!("[{active_tag} ON]"))
                                         .small()
                                         .monospace()
                                         .color(ENV_BADGE_FG),
                                 );
                             });
+                        if ui
+                            .add_enabled(
+                                !modal_open && active_alive,
+                                egui::Button::new(
+                                    RichText::new(format!("Deactivate {active_tag}"))
+                                        .small()
+                                        .color(Color32::from_rgb(240, 176, 108)),
+                                ),
+                            )
+                            .on_hover_text("Deactivate virtual environment in this terminal")
+                            .clicked()
+                        {
+                            toggle_venv_requested = true;
+                        }
+                    } else {
+                        let can_activate = !modal_open && active_alive && active_venv.is_some();
+                        let btn_label = match venv_label {
+                            Some(ref lbl) => format!("Activate {lbl}"),
+                            None => "Activate .venv".to_owned(),
+                        };
+                        let tooltip = if active_venv.is_some() {
+                            "Activate virtual environment in this terminal"
+                        } else {
+                            "No virtual environment found -- select or create a .venv first"
+                        };
+                        if ui
+                            .add_enabled(
+                                can_activate,
+                                egui::Button::new(
+                                    RichText::new(btn_label)
+                                        .small()
+                                        .color(if can_activate {
+                                            ENV_BADGE_FG
+                                        } else {
+                                            Color32::from_rgb(130, 136, 148)
+                                        }),
+                                ),
+                            )
+                            .on_hover_text(tooltip)
+                            .clicked()
+                        {
+                            toggle_venv_requested = true;
+                        }
                     }
 
                     if !self.sessions.is_empty() {
@@ -293,6 +349,63 @@ impl TerminalManager {
                 tab.selection = None;
             }
         }
+        if toggle_venv_requested {
+            if let Some(tab) = self.sessions.get_mut(self.active_idx) {
+                let status = tab.session.command_line_status();
+                match status {
+                    CommandLineStatus::Empty => {
+                        let shell = tab.session.profile().kind;
+                        if tab.session.venv_active {
+                            let is_conda = tab
+                                .session
+                                .active_venv_root
+                                .as_deref()
+                                .zip(active_venv.map(VenvTarget::root))
+                                .is_some_and(|(a, b)| {
+                                    a == b && active_venv.is_some_and(VenvTarget::is_conda)
+                                })
+                                || tab
+                                    .session
+                                    .env_label()
+                                    .is_some_and(|l| l.starts_with("conda:"));
+                            let cmd = build_deactivate_command(shell, is_conda);
+                            tab.session.send_command_line(cmd);
+                            tab.session.set_venv_state(false, None, None);
+                            tab.venv_warning = None;
+                            self.pending_focus = true;
+                        } else if let Some(target) = active_venv {
+                            match build_activate_command(shell, target) {
+                                Ok(cmd) => {
+                                    tab.session.send_command_line(&cmd);
+                                    tab.session.set_venv_state(
+                                        true,
+                                        Some(target.root().to_path_buf()),
+                                        Some(target.label()),
+                                    );
+                                    tab.venv_warning = None;
+                                    self.pending_focus = true;
+                                }
+                                Err(err) => {
+                                    tab.venv_warning = Some(err);
+                                }
+                            }
+                        }
+                    }
+                    CommandLineStatus::NotEmpty(_) => {
+                        tab.venv_warning = Some(
+                            "Cannot toggle virtual environment: command line must be empty first (clear or run your current command)."
+                                .to_owned(),
+                        );
+                    }
+                    CommandLineStatus::BusyOrRepl(_) => {
+                        tab.venv_warning = Some(
+                            "Exit the running program / REPL so the shell prompt is empty first."
+                                .to_owned(),
+                        );
+                    }
+                }
+            }
+        }
         if restart_requested {
             if let Some(tab) = self.sessions.get(self.active_idx) {
                 let shell_idx = self
@@ -312,6 +425,48 @@ impl TerminalManager {
             Sense::hover(),
         );
         ui.painter().rect_filled(div_rect, Rounding::ZERO, DIVIDER);
+
+        // Inline warning banner when toggling venv on a non-empty or busy command line.
+        let warning_opt = self.sessions.get_mut(self.active_idx).and_then(|tab| {
+            if tab.venv_warning.is_some()
+                && matches!(tab.session.command_line_status(), CommandLineStatus::Empty)
+                && tab
+                    .venv_warning
+                    .as_deref()
+                    .is_some_and(|w| w.starts_with("Cannot toggle") || w.starts_with("Exit the"))
+            {
+                tab.venv_warning = None;
+            }
+            tab.venv_warning.clone()
+        });
+        if let Some(warn_text) = warning_opt {
+            egui::Frame::none()
+                .fill(Color32::from_rgb(58, 48, 30))
+                .stroke(Stroke::new(1.0_f32, Color32::from_rgb(138, 108, 52)))
+                .inner_margin(egui::Margin::symmetric(8.0_f32, 3.0_f32))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(warn_text)
+                                    .small()
+                                    .color(Color32::from_rgb(236, 194, 106)),
+                            )
+                            .wrap(),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui
+                                .add(egui::Button::new(RichText::new("X").small()).frame(false))
+                                .clicked()
+                            {
+                                if let Some(tab) = self.sessions.get_mut(self.active_idx) {
+                                    tab.venv_warning = None;
+                                }
+                            }
+                        });
+                    });
+                });
+        }
 
         if let Some(ref err) = self.last_error {
             ui.label(RichText::new(err).small().color(ERROR_RED));

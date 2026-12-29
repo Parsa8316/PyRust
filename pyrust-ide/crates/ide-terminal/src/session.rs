@@ -1,5 +1,5 @@
 use crate::keys::{encode_key, normalize_paste_bytes, TerminalKey};
-use crate::shell::ShellProfile;
+use crate::shell::{ShellKind, ShellProfile};
 use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtySize};
 use std::ffi::{OsStr, OsString};
 use std::io::{Read, Write};
@@ -67,62 +67,108 @@ pub struct TerminalSnapshot {
     pub app_cursor_mode: bool,
 }
 
-/// Pure helper producing environment variable overrides for spawning a PTY with
-/// direct `.venv` / Conda injection (no `Activate.ps1` ExecutionPolicy issues).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CommandLineStatus {
+    Empty,
+    NotEmpty(String),
+    BusyOrRepl(String),
+}
+
+/// Pure helper producing clean environment overrides for spawning a PTY without
+/// silently pre-baking `VIRTUAL_ENV` or mutating `PATH` before explicit activation.
 pub fn build_env_overrides(
-    base_path: Option<&OsStr>,
-    env: &TerminalEnvConfig,
+    _base_path: Option<&OsStr>,
+    _env: &TerminalEnvConfig,
 ) -> Vec<(OsString, OsString)> {
-    let mut vars = vec![
+    vec![
         (OsString::from("PYTHONUTF8"), OsString::from("1")),
         (OsString::from("PYTHONIOENCODING"), OsString::from("utf-8")),
         (OsString::from("TERM"), OsString::from("xterm-256color")),
         (OsString::from("COLORTERM"), OsString::from("truecolor")),
-    ];
+    ]
+}
 
-    if let Some(ref root) = env.python_env_root {
-        let mut prepend_dirs: Vec<PathBuf> = Vec::new();
-        #[cfg(windows)]
-        {
-            let scripts = root.join("Scripts");
-            if scripts.is_dir() || !env.is_conda {
-                prepend_dirs.push(scripts);
-            }
-            if env.is_conda {
-                prepend_dirs.push(root.clone());
-                let lib_bin = root.join("Library").join("bin");
-                if lib_bin.is_dir() {
-                    prepend_dirs.push(lib_bin);
-                }
-            }
-        }
-        #[cfg(not(windows))]
-        {
-            prepend_dirs.push(root.join("bin"));
-        }
+/// Classifies the live cursor line in the terminal to decide whether sending an
+/// activation or deactivation command is safe.
+pub fn classify_command_line(
+    shell: ShellKind,
+    line_text: &str,
+    unsubmitted_input: bool,
+) -> CommandLineStatus {
+    let trimmed_end = line_text.trim_end();
+    let trimmed = trimmed_end.trim_start();
 
-        let mut all_paths = prepend_dirs;
-        if let Some(existing) = base_path {
-            all_paths.extend(std::env::split_paths(existing));
-        }
-        if let Ok(joined) = std::env::join_paths(all_paths) {
-            vars.push((OsString::from("PATH"), joined));
-        }
-
-        if env.is_conda {
-            vars.push((OsString::from("CONDA_PREFIX"), root.as_os_str().to_owned()));
+    if trimmed.is_empty() {
+        return if unsubmitted_input {
+            CommandLineStatus::NotEmpty(String::new())
         } else {
-            vars.push((OsString::from("VIRTUAL_ENV"), root.as_os_str().to_owned()));
-        }
+            CommandLineStatus::Empty
+        };
     }
 
-    vars
+    // Detect interactive REPL / multiline continuation prompts first.
+    if trimmed == ">>>"
+        || trimmed.starts_with(">>> ")
+        || trimmed == "..."
+        || trimmed.starts_with("... ")
+    {
+        return CommandLineStatus::BusyOrRepl("Python REPL is active".to_owned());
+    }
+    if trimmed == ">>" || trimmed.starts_with(">> ") {
+        return CommandLineStatus::BusyOrRepl("Multiline shell prompt is active".to_owned());
+    }
+    if trimmed.starts_with("More?") {
+        return CommandLineStatus::BusyOrRepl("CMD continuation prompt is active".to_owned());
+    }
+
+    match shell {
+        ShellKind::WindowsPowerShell | ShellKind::PowerShell7 | ShellKind::Cmd => {
+            if let Some(gt_idx) = trimmed_end.rfind('>') {
+                let prefix = &trimmed_end[..gt_idx];
+                let after = trimmed_end[gt_idx + 1..].trim();
+                let looks_like_prompt = prefix.contains("PS ")
+                    || prefix.contains(":\\")
+                    || prefix.contains(":/")
+                    || prefix.starts_with('(');
+                if looks_like_prompt {
+                    if after.is_empty() {
+                        return CommandLineStatus::Empty;
+                    }
+                    return CommandLineStatus::NotEmpty(after.to_owned());
+                }
+            }
+            CommandLineStatus::BusyOrRepl("Shell prompt not ready".to_owned())
+        }
+        ShellKind::Bash | ShellKind::Zsh | ShellKind::Sh => {
+            for marker in ["$ ", "# ", "% "] {
+                if let Some(idx) = trimmed_end.rfind(marker) {
+                    let after = trimmed_end[idx + marker.len()..].trim();
+                    return if after.is_empty() {
+                        CommandLineStatus::Empty
+                    } else {
+                        CommandLineStatus::NotEmpty(after.to_owned())
+                    };
+                }
+            }
+            if trimmed_end.ends_with('$') || trimmed_end.ends_with('#') || trimmed_end.ends_with('%') {
+                return CommandLineStatus::Empty;
+            }
+            if unsubmitted_input {
+                CommandLineStatus::NotEmpty(trimmed.to_owned())
+            } else {
+                CommandLineStatus::BusyOrRepl("Shell prompt not ready".to_owned())
+            }
+        }
+    }
 }
 
 pub struct TerminalSession {
     profile: ShellProfile,
     cwd: PathBuf,
     env_label: Option<String>,
+    pub venv_active: bool,
+    pub active_venv_root: Option<PathBuf>,
+    unsubmitted_input: bool,
     size: (u16, u16),
     scrollback_offset: usize,
     master: Box<dyn MasterPty + Send>,
@@ -256,6 +302,9 @@ impl TerminalSession {
             profile: profile.clone(),
             cwd: env.cwd.clone(),
             env_label: env.env_label.clone(),
+            venv_active: false,
+            active_venv_root: None,
+            unsubmitted_input: false,
             size: (rows, cols),
             scrollback_offset: 0,
             master: pair.master,
@@ -279,6 +328,49 @@ impl TerminalSession {
         self.env_label.as_deref()
     }
 
+    pub fn command_line_status(&mut self) -> CommandLineStatus {
+        let line_text = self
+            .parser
+            .lock()
+            .map(|p| {
+                let screen = p.screen();
+                let (row, _col) = screen.cursor_position();
+                let (_, cols) = screen.size();
+                let mut line = String::with_capacity(cols as usize);
+                for c in 0..cols {
+                    if let Some(cell) = screen.cell(row, c) {
+                        if !cell.is_wide_continuation() {
+                            if cell.has_contents() {
+                                line.push_str(&cell.contents());
+                            } else {
+                                line.push(' ');
+                            }
+                        }
+                    }
+                }
+                line
+            })
+            .unwrap_or_default();
+        let status = classify_command_line(self.profile.kind, &line_text, self.unsubmitted_input);
+        if matches!(status, CommandLineStatus::Empty) {
+            self.unsubmitted_input = false;
+        }
+        status
+    }
+
+    pub fn set_venv_state(&mut self, active: bool, root: Option<PathBuf>, label: Option<String>) {
+        self.venv_active = active;
+        self.active_venv_root = root;
+        self.env_label = label;
+    }
+
+    pub fn send_command_line(&mut self, cmd: &str) {
+        let mut bytes = cmd.as_bytes().to_vec();
+        bytes.push(b'\r');
+        self.unsubmitted_input = false;
+        self.write_bytes(&bytes);
+    }
+
     pub fn is_alive(&self) -> bool {
         self.alive.load(Ordering::Acquire)
     }
@@ -294,6 +386,11 @@ impl TerminalSession {
         if data.is_empty() || !self.is_alive() {
             return;
         }
+        if data.iter().any(|&b| b == b'\r' || b == b'\n' || b == 0x03 || b == 0x15) {
+            self.unsubmitted_input = false;
+        } else if data.iter().any(|&b| b >= 0x20 && b != 0x7f) {
+            self.unsubmitted_input = true;
+        }
         if self.scrollback_offset != 0 {
             self.scroll_to_bottom();
         }
@@ -306,6 +403,15 @@ impl TerminalSession {
     }
 
     pub fn send_key(&mut self, key: TerminalKey) {
+        match key {
+            TerminalKey::Enter | TerminalKey::CtrlChar(b'c') | TerminalKey::CtrlChar(b'u') => {
+                self.unsubmitted_input = false;
+            }
+            TerminalKey::ArrowUp | TerminalKey::ArrowDown => {
+                self.unsubmitted_input = true;
+            }
+            _ => {}
+        }
         let app_cursor = self
             .parser
             .lock()

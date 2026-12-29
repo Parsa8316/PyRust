@@ -21,6 +21,7 @@ pyrust-ide/
 ├── Cargo.toml                  # Workspace manifest & pinned shared dependencies
 └── crates/
     ├── ide-core/               # Shared BackendCommand / BackendEvent contracts & workspace types
+    ├── ide-debug/              # Graphical Python debugger (DAP client over stdio: debugpy + built-in stdlib bdb adapter)
     ├── ide-editor/             # Document (ropey + tree-sitter-python), NotebookDocument (.ipynb), OpenDocument, binary guard
     ├── ide-git/                # Pure-Rust Git read/status/diff/log engine (gix) + safe Windows-hidden git CLI actions + GitWorker
     ├── ide-runtime/            # Python interpreter discovery, async .venv creation, ScriptRunner, NotebookKernel
@@ -31,7 +32,7 @@ pyrust-ide/
     └── ide-ui/                 # Binary crate: eframe + egui + egui_dock UI shell
 
 Strict Dependency Rules
-UI Isolation: ide-core, ide-editor, ide-git, ide-runtime, ide-search, ide-terminal, ide-index, and ide-python MUST NEVER depend on egui, eframe, egui_dock, or rfd. Keep all UI logic inside crates/ide-ui.
+UI Isolation: ide-core, ide-debug, ide-editor, ide-git, ide-runtime, ide-search, ide-terminal, ide-index, and ide-python MUST NEVER depend on egui, eframe, egui_dock, or rfd. Keep all UI logic inside crates/ide-ui.
 
 Single UI Entry Point: ide-ui coordinates user actions, forwards work over crossbeam-channel, and receives lightweight events + repaint triggers (RepaintFn).
 

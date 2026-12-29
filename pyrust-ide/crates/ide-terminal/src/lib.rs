@@ -1,13 +1,16 @@
 mod keys;
 mod session;
 mod shell;
+mod venv_cmd;
 
 pub use keys::{encode_key, normalize_paste_bytes, TerminalKey};
 pub use session::{
-    build_env_overrides, RepaintFn, TermColor, TerminalCellStyle, TerminalEnvConfig,
-    TerminalSession, TerminalSnapshot, TerminalSpan, DEFAULT_SCROLLBACK_LINES,
+    build_env_overrides, classify_command_line, CommandLineStatus, RepaintFn, TermColor,
+    TerminalCellStyle, TerminalEnvConfig, TerminalSession, TerminalSnapshot, TerminalSpan,
+    DEFAULT_SCROLLBACK_LINES,
 };
 pub use shell::{detect_available_shells, ShellKind, ShellProfile};
+pub use venv_cmd::{build_activate_command, build_deactivate_command, VenvTarget};
 
 #[cfg(test)]
 mod tests {
@@ -26,20 +29,16 @@ mod tests {
     }
 
     #[test]
-    fn build_env_overrides_prepends_venv_and_preserves_existing_path() {
+    fn build_env_overrides_keeps_shell_clean_until_explicit_activation() {
         let venv = PathBuf::from(if cfg!(windows) {
             r"C:\proj\.venv"
         } else {
             "/proj/.venv"
         });
-        let base_path = if cfg!(windows) {
-            std::ffi::OsString::from(r"C:\Windows\System32;C:\Python")
-        } else {
-            std::ffi::OsString::from("/usr/bin:/bin")
-        };
+        let base_path = std::ffi::OsString::from("/usr/bin:/bin");
         let env = TerminalEnvConfig {
             cwd: PathBuf::from("."),
-            python_env_root: Some(venv.clone()),
+            python_env_root: Some(venv),
             is_conda: false,
             env_label: Some(".venv".to_owned()),
         };
@@ -52,22 +51,89 @@ mod tests {
                 .map(|(_, v)| v.clone())
         };
 
-        assert_eq!(get("VIRTUAL_ENV").as_deref(), Some(venv.as_os_str()));
+        assert_eq!(get("VIRTUAL_ENV"), None);
+        assert_eq!(get("CONDA_PREFIX"), None);
+        assert_eq!(get("PATH"), None);
         assert_eq!(get("PYTHONUTF8").as_deref(), Some(std::ffi::OsStr::new("1")));
         assert_eq!(
             get("TERM").as_deref(),
             Some(std::ffi::OsStr::new("xterm-256color"))
         );
+    }
 
-        let path_val = get("PATH").expect("PATH override should be set");
-        let entries: Vec<PathBuf> = std::env::split_paths(&path_val).collect();
-        let expected_first = if cfg!(windows) {
-            venv.join("Scripts")
-        } else {
-            venv.join("bin")
+    #[test]
+    fn builds_shell_specific_activate_and_deactivate_commands() {
+        use venv_cmd::build_activate_command_unchecked;
+
+        let win_venv = VenvTarget::StandardVenv(PathBuf::from(r"C:\My Proj's\.venv"));
+        let ps = build_activate_command_unchecked(ShellKind::WindowsPowerShell, &win_venv).unwrap();
+        assert!(ps.contains("Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass -Force"));
+        assert!(ps.contains("My Proj''s"));
+        assert!(ps.ends_with("Activate.ps1'"));
+
+        let ps7 = build_activate_command_unchecked(ShellKind::PowerShell7, &win_venv).unwrap();
+        assert_eq!(ps, ps7);
+
+        let cmd = build_activate_command_unchecked(ShellKind::Cmd, &win_venv).unwrap();
+        assert!(cmd.starts_with("call \""));
+        assert!(cmd.ends_with("activate.bat\""));
+
+        let nix_venv = VenvTarget::StandardVenv(PathBuf::from("/home/a b'c/.venv"));
+        let bash = build_activate_command_unchecked(ShellKind::Bash, &nix_venv).unwrap();
+        assert_eq!(bash, r"source '/home/a b'\''c/.venv/bin/activate'");
+        let sh = build_activate_command_unchecked(ShellKind::Sh, &nix_venv).unwrap();
+        assert_eq!(sh, r". '/home/a b'\''c/.venv/bin/activate'");
+
+        let conda = VenvTarget::CondaEnv {
+            root: PathBuf::from(r"C:\conda\envs\ml"),
+            name: Some("conda:ml".to_owned()),
         };
-        assert_eq!(entries.first(), Some(&expected_first));
-        assert!(entries.len() >= 3, "existing PATH entries must be preserved");
+        assert_eq!(
+            build_activate_command_unchecked(ShellKind::WindowsPowerShell, &conda).unwrap(),
+            "conda activate 'ml'"
+        );
+        assert_eq!(
+            build_activate_command_unchecked(ShellKind::Cmd, &conda).unwrap(),
+            "conda activate \"ml\""
+        );
+        assert_eq!(build_deactivate_command(ShellKind::WindowsPowerShell, false), "deactivate");
+        assert_eq!(build_deactivate_command(ShellKind::Cmd, true), "conda deactivate");
+    }
+
+    #[test]
+    fn classifies_shell_command_line_prompts_accurately() {
+        assert_eq!(
+            classify_command_line(ShellKind::WindowsPowerShell, r"PS C:\foo> ", false),
+            CommandLineStatus::Empty
+        );
+        assert_eq!(
+            classify_command_line(ShellKind::WindowsPowerShell, r"(.venv) PS C:\foo> ", false),
+            CommandLineStatus::Empty
+        );
+        assert_eq!(
+            classify_command_line(
+                ShellKind::WindowsPowerShell,
+                r"PS C:\foo> python main.py",
+                true
+            ),
+            CommandLineStatus::NotEmpty("python main.py".to_owned())
+        );
+        assert_eq!(
+            classify_command_line(ShellKind::Cmd, r"C:\foo>", false),
+            CommandLineStatus::Empty
+        );
+        assert_eq!(
+            classify_command_line(ShellKind::Cmd, r"C:\foo> dir", false),
+            CommandLineStatus::NotEmpty("dir".to_owned())
+        );
+        assert!(matches!(
+            classify_command_line(ShellKind::WindowsPowerShell, ">>> ", false),
+            CommandLineStatus::BusyOrRepl(_)
+        ));
+        assert!(matches!(
+            classify_command_line(ShellKind::Cmd, "More? ", false),
+            CommandLineStatus::BusyOrRepl(_)
+        ));
     }
 
     #[test]

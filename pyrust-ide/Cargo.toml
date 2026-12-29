@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/ide-core",
+    "crates/ide-debug",
     "crates/ide-editor",
     "crates/ide-git",
     "crates/ide-index",
@@ -66,6 +67,7 @@ grep-matcher = "0.1"
 
 # کرِیت‌های داخلی Workspace
 ide-core = { path = "crates/ide-core" }
+ide-debug = { path = "crates/ide-debug" }
 ide-editor = { path = "crates/ide-editor" }
 ide-git = { path = "crates/ide-git" }
 ide-index = { path = "crates/ide-index" }

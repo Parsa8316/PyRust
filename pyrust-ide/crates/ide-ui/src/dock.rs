@@ -1,3 +1,4 @@
+use crate::debug_view::{show_debug_view, DebugPanelState, DebugViewAction};
 use crate::editor_view::{
     show_code_editor, AutocompleteAction, AutocompletePopupState, FindBarState,
 };
@@ -14,8 +15,8 @@ use ide_core::{
 };
 use ide_editor::OpenDocument;
 use ide_runtime::{PythonInterpreter, RepaintFn, TerminalLineKind};
-use ide_terminal::TerminalEnvConfig;
-use std::collections::{HashMap, HashSet};
+use ide_terminal::{TerminalEnvConfig, VenvTarget};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -24,6 +25,7 @@ pub enum IdeTab {
     ProjectTree,
     Editor(u64),
     Run,
+    Debug,
     Terminal,
     Problems,
     Search,
@@ -64,6 +66,8 @@ pub struct DockActions {
     pub git_action: Option<GitViewAction>,
     pub search_action: Option<SearchViewAction>,
     pub packages_action: Option<PackagesViewAction>,
+    pub debug_action: Option<DebugViewAction>,
+    pub toggle_breakpoint: Option<(PathBuf, usize)>,
 }
 
 pub fn create_default_layout(initial_doc_id: Option<u64>) -> DockState<IdeTab> {
@@ -80,6 +84,7 @@ pub fn create_default_layout(initial_doc_id: Option<u64>) -> DockState<IdeTab> {
                 0.75_f32,
                 vec![
                     IdeTab::Run,
+                    IdeTab::Debug,
                     IdeTab::Terminal,
                     IdeTab::Problems,
                     IdeTab::Search,
@@ -93,6 +98,7 @@ pub fn create_default_layout(initial_doc_id: Option<u64>) -> DockState<IdeTab> {
         None => {
             let mut dock_state = DockState::new(vec![
                 IdeTab::Run,
+                IdeTab::Debug,
                 IdeTab::Terminal,
                 IdeTab::Problems,
                 IdeTab::Search,
@@ -134,6 +140,11 @@ pub fn insert_editor_tab(
     let bottom_node_main = dock_state
         .find_tab(&IdeTab::Run)
         .filter(|(surface, _, _)| *surface == SurfaceIndex::main())
+        .or_else(|| {
+            dock_state
+                .find_tab(&IdeTab::Debug)
+                .filter(|(surface, _, _)| *surface == SurfaceIndex::main())
+        })
         .or_else(|| {
             dock_state
                 .find_tab(&IdeTab::Terminal)
@@ -193,6 +204,9 @@ pub struct IdeTabViewer<'a> {
     pub terminal_lines: &'a [TerminalEntry],
     pub terminal_manager: &'a mut TerminalManager,
     pub terminal_env: TerminalEnvConfig,
+    pub active_venv: Option<VenvTarget>,
+    pub debug_state: &'a mut DebugPanelState,
+    pub breakpoints: &'a HashMap<PathBuf, BTreeSet<usize>>,
     pub repaint: RepaintFn,
     pub diagnostics_by_doc: &'a HashMap<u64, Vec<Diagnostic>>,
     pub gutter_marks_by_doc: &'a HashMap<u64, Vec<GutterDiffMark>>,
@@ -226,6 +240,7 @@ impl TabViewer for IdeTabViewer<'_> {
             IdeTab::ProjectTree => egui::Id::new("ide_tab_project_tree"),
             IdeTab::Editor(doc_id) => egui::Id::new(("ide_tab_editor", *doc_id)),
             IdeTab::Run => egui::Id::new("ide_tab_run"),
+            IdeTab::Debug => egui::Id::new("ide_tab_debug"),
             IdeTab::Terminal => egui::Id::new("ide_tab_terminal"),
             IdeTab::Problems => egui::Id::new("ide_tab_problems"),
             IdeTab::Search => egui::Id::new("ide_tab_search"),
@@ -244,6 +259,13 @@ impl TabViewer for IdeTabViewer<'_> {
                 .unwrap_or_else(|| "Untitled".to_owned())
                 .into(),
             IdeTab::Run => "Run".into(),
+            IdeTab::Debug => {
+                if self.debug_state.is_paused() {
+                    "Debug (paused)".into()
+                } else {
+                    "Debug".into()
+                }
+            }
             IdeTab::Terminal => "Terminal".into(),
             IdeTab::Problems => {
                 let count: usize = self.diagnostics_by_doc.values().map(Vec::len).sum();
@@ -307,6 +329,15 @@ impl TabViewer for IdeTabViewer<'_> {
                         .get(doc_id)
                         .map(Vec::as_slice)
                         .unwrap_or(&[]);
+                    let doc_path_opt = doc.path().map(PathBuf::from);
+                    let doc_bps = doc_path_opt
+                        .as_deref()
+                        .and_then(|p| self.breakpoints.get(p));
+                    let paused_line = self
+                        .debug_state
+                        .paused_location()
+                        .zip(doc_path_opt.as_deref())
+                        .and_then(|((pf, pl), dp)| (pf == dp).then_some(pl));
                     let ac_for_doc = self.autocomplete.filter(|ac| ac.doc_id == *doc_id);
                     let force_scroll = self.pending_focus_scroll == Some(*doc_id);
                     let focus_only = self.pending_focus_doc == Some(*doc_id);
@@ -318,6 +349,8 @@ impl TabViewer for IdeTabViewer<'_> {
                             text_doc,
                             doc_diags,
                             doc_marks,
+                            doc_bps,
+                            paused_line,
                             ac_for_doc,
                             force_scroll,
                             focus_only,
@@ -387,6 +420,11 @@ impl TabViewer for IdeTabViewer<'_> {
                     if let Some(new_size) = outcome.new_editor_font_size {
                         self.actions.new_editor_font_size = Some(new_size);
                     }
+                    if let Some(bp_line) = outcome.toggle_breakpoint_line {
+                        if let Some(path) = doc_path_opt {
+                            self.actions.toggle_breakpoint = Some((path, bp_line));
+                        }
+                    }
                 }
             }
             IdeTab::Run => {
@@ -424,12 +462,19 @@ impl TabViewer for IdeTabViewer<'_> {
                         }
                     });
             }
+            IdeTab::Debug => {
+                let act = show_debug_view(ui, self.debug_state, self.breakpoints, self.modal_open);
+                if !matches!(act, DebugViewAction::None) {
+                    self.actions.debug_action = Some(act);
+                }
+            }
             IdeTab::Terminal => {
                 let env_cfg = self.terminal_env.clone();
                 self.terminal_manager.show(
                     ui,
                     self.modal_open,
                     move || env_cfg.clone(),
+                    self.active_venv.as_ref(),
                     Arc::clone(&self.repaint),
                 );
             }
@@ -540,6 +585,7 @@ impl TabViewer for IdeTabViewer<'_> {
 #[cfg(test)]
 mod tests {
     use super::{create_default_layout, insert_editor_tab, IdeTab, IdeTabViewer};
+    use crate::debug_view::DebugPanelState;
     use crate::git_view::GitPanelState;
     use crate::packages_view::PackagesPanelState;
     use crate::project_tree::{GitTreeDecorations, ProjectTree};
@@ -564,6 +610,8 @@ mod tests {
         let git_deco = GitTreeDecorations::default();
         let mut search_state = SearchPanelState::default();
         let mut packages_state = PackagesPanelState::new(false);
+        let mut debug_state = DebugPanelState::default();
+        let breakpoints = HashMap::new();
         let ws_root = PathBuf::from(".");
         let mut find_bar = None;
         let kernels = HashSet::new();
@@ -583,6 +631,9 @@ mod tests {
                     env_label: None,
                     is_conda: false,
                 },
+                active_venv: None,
+                debug_state: &mut debug_state,
+                breakpoints: &breakpoints,
                 repaint: Arc::clone(&repaint),
                 diagnostics_by_doc: &diags,
                 gutter_marks_by_doc: &marks,
@@ -628,6 +679,9 @@ mod tests {
                     env_label: None,
                     is_conda: false,
                 },
+                active_venv: None,
+                debug_state: &mut debug_state,
+                breakpoints: &breakpoints,
                 repaint,
                 diagnostics_by_doc: &diags,
                 gutter_marks_by_doc: &marks,

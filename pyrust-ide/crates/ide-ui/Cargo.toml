@@ -10,6 +10,7 @@ egui_dock.workspace = true
 crossbeam-channel.workspace = true
 rfd.workspace = true
 ide-core.workspace = true
+ide-debug.workspace = true
 ide-editor.workspace = true
 ide-git.workspace = true
 ide-index.workspace = true

@@ -1,4 +1,5 @@
 mod app;
+mod debug_view;
 mod dock;
 mod editor_view;
 mod git_publish;
