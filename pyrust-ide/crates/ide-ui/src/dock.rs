@@ -3,6 +3,7 @@ use crate::editor_view::{
 };
 use crate::git_view::{show_git_view, GitPanelState, GitViewAction};
 use crate::notebook_view::{show_notebook_editor, NotebookAction};
+use crate::packages_view::{show_packages_view, PackagesPanelState, PackagesViewAction};
 use crate::project_tree::{GitTreeDecorations, ProjectTree, ProjectTreeAction};
 use crate::search_view::{show_search_view, SearchPanelState, SearchViewAction};
 use crate::terminal_view::TerminalManager;
@@ -12,7 +13,7 @@ use ide_core::{
     DefinitionLocation, Diagnostic, DiagnosticSeverity, GitSnapshot, GutterDiffMark,
 };
 use ide_editor::OpenDocument;
-use ide_runtime::{RepaintFn, TerminalLineKind};
+use ide_runtime::{PythonInterpreter, RepaintFn, TerminalLineKind};
 use ide_terminal::TerminalEnvConfig;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -27,6 +28,7 @@ pub enum IdeTab {
     Problems,
     Search,
     Git,
+    Packages,
 }
 
 #[derive(Debug, Clone)]
@@ -61,6 +63,7 @@ pub struct DockActions {
     pub new_editor_font_size: Option<f32>,
     pub git_action: Option<GitViewAction>,
     pub search_action: Option<SearchViewAction>,
+    pub packages_action: Option<PackagesViewAction>,
 }
 
 pub fn create_default_layout(initial_doc_id: Option<u64>) -> DockState<IdeTab> {
@@ -81,6 +84,7 @@ pub fn create_default_layout(initial_doc_id: Option<u64>) -> DockState<IdeTab> {
                     IdeTab::Problems,
                     IdeTab::Search,
                     IdeTab::Git,
+                    IdeTab::Packages,
                 ],
             );
 
@@ -93,6 +97,7 @@ pub fn create_default_layout(initial_doc_id: Option<u64>) -> DockState<IdeTab> {
                 IdeTab::Problems,
                 IdeTab::Search,
                 IdeTab::Git,
+                IdeTab::Packages,
             ]);
             let surface = dock_state.main_surface_mut();
 
@@ -149,6 +154,11 @@ pub fn insert_editor_tab(
                 .find_tab(&IdeTab::Git)
                 .filter(|(surface, _, _)| *surface == SurfaceIndex::main())
         })
+        .or_else(|| {
+            dock_state
+                .find_tab(&IdeTab::Packages)
+                .filter(|(surface, _, _)| *surface == SurfaceIndex::main())
+        })
         .map(|(_, node, _)| node);
 
     if let Some(bottom_node) = bottom_node_main {
@@ -190,6 +200,13 @@ pub struct IdeTabViewer<'a> {
     pub git_snapshot: Option<&'a GitSnapshot>,
     pub git_tree_decorations: &'a GitTreeDecorations,
     pub search_state: &'a mut SearchPanelState,
+    pub packages_state: &'a mut PackagesPanelState,
+    pub active_interpreter: Option<&'a PythonInterpreter>,
+    pub has_workspace_venv: bool,
+    pub workspace_root: &'a Path,
+    pub uv_path: Option<&'a Path>,
+    pub packages_running: bool,
+    pub creating_venv: bool,
     pub autocomplete: Option<&'a AutocompletePopupState>,
     pub find_bar: &'a mut Option<FindBarState>,
     pub editor_font_size: f32,
@@ -213,6 +230,7 @@ impl TabViewer for IdeTabViewer<'_> {
             IdeTab::Problems => egui::Id::new("ide_tab_problems"),
             IdeTab::Search => egui::Id::new("ide_tab_search"),
             IdeTab::Git => egui::Id::new("ide_tab_git"),
+            IdeTab::Packages => egui::Id::new("ide_tab_packages"),
         }
     }
 
@@ -249,6 +267,14 @@ impl TabViewer for IdeTabViewer<'_> {
                     format!("Git ({count})").into()
                 } else {
                     "Git".into()
+                }
+            }
+            IdeTab::Packages => {
+                let count = self.packages_state.loaded_count();
+                if count > 0 {
+                    format!("Packages ({count})").into()
+                } else {
+                    "Packages".into()
                 }
             }
         }
@@ -491,6 +517,22 @@ impl TabViewer for IdeTabViewer<'_> {
                     self.actions.git_action = Some(act);
                 }
             }
+            IdeTab::Packages => {
+                let act = show_packages_view(
+                    ui,
+                    self.packages_state,
+                    self.active_interpreter,
+                    self.has_workspace_venv,
+                    self.workspace_root,
+                    self.uv_path,
+                    self.packages_running,
+                    self.creating_venv,
+                    self.modal_open,
+                );
+                if !matches!(act, PackagesViewAction::None) {
+                    self.actions.packages_action = Some(act);
+                }
+            }
         }
     }
 }
@@ -499,6 +541,7 @@ impl TabViewer for IdeTabViewer<'_> {
 mod tests {
     use super::{create_default_layout, insert_editor_tab, IdeTab, IdeTabViewer};
     use crate::git_view::GitPanelState;
+    use crate::packages_view::PackagesPanelState;
     use crate::project_tree::{GitTreeDecorations, ProjectTree};
     use crate::search_view::SearchPanelState;
     use crate::terminal_view::TerminalManager;
@@ -520,6 +563,8 @@ mod tests {
         let mut git_state = GitPanelState::default();
         let git_deco = GitTreeDecorations::default();
         let mut search_state = SearchPanelState::default();
+        let mut packages_state = PackagesPanelState::new(false);
+        let ws_root = PathBuf::from(".");
         let mut find_bar = None;
         let kernels = HashSet::new();
         let mut actions = super::DockActions::default();
@@ -545,6 +590,13 @@ mod tests {
                 git_snapshot: None,
                 git_tree_decorations: &git_deco,
                 search_state: &mut search_state,
+                packages_state: &mut packages_state,
+                active_interpreter: None,
+                has_workspace_venv: false,
+                workspace_root: &ws_root,
+                uv_path: None,
+                packages_running: false,
+                creating_venv: false,
                 autocomplete: None,
                 find_bar: &mut find_bar,
                 editor_font_size: 14.5,
@@ -583,6 +635,13 @@ mod tests {
                 git_snapshot: None,
                 git_tree_decorations: &git_deco,
                 search_state: &mut search_state,
+                packages_state: &mut packages_state,
+                active_interpreter: None,
+                has_workspace_venv: false,
+                workspace_root: &ws_root,
+                uv_path: None,
+                packages_running: false,
+                creating_venv: false,
                 autocomplete: None,
                 find_bar: &mut find_bar,
                 editor_font_size: 14.5,

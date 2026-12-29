@@ -1,5 +1,6 @@
 mod env;
 mod kernel;
+mod packages;
 mod run_config;
 mod runner;
 mod scaffold;
@@ -11,6 +12,12 @@ pub use env::{
     venv_python_path, InterpreterKind, PythonInterpreter,
 };
 pub use kernel::NotebookKernel;
+pub use packages::{
+    build_package_command_spec, check_outdated_packages_async, list_installed_packages,
+    list_installed_packages_async, normalize_package_name, parse_installed_packages_json,
+    parse_outdated_packages_json, parse_package_specs, InstalledPackage, PackageActionKind,
+    PackageCommandSpec, PackageManager, PackageOperationResult,
+};
 pub use run_config::{detect_run_configs, RunConfig};
 pub use runner::{ScriptRunner, ScriptTarget};
 pub use scaffold::{
@@ -67,4 +74,17 @@ pub enum RuntimeEvent {
     KernelStopped {
         doc_id: u64,
     },
+    PackagesListed {
+        python_path: std::path::PathBuf,
+        result: Result<Vec<InstalledPackage>, String>,
+    },
+    OutdatedPackagesChecked {
+        python_path: std::path::PathBuf,
+        result: Result<std::collections::HashMap<String, String>, String>,
+    },
+    PackageLogLine {
+        kind: TerminalLineKind,
+        text: String,
+    },
+    PackageOperationFinished(PackageOperationResult),
 }

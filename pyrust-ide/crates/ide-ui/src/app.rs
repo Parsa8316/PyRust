@@ -9,6 +9,10 @@ use crate::git_publish::{show_git_publish_modal, GitPublishAction, GitPublishSta
 use crate::git_view::{GitPanelState, GitViewAction};
 use crate::new_project::{show_new_project_modal, EnvMode, NewProjectAction, NewProjectState};
 use crate::notebook_view::NotebookAction;
+use crate::packages_view::{
+    show_packages_confirm_modal, PackagesConfirmAction, PackagesConfirmState, PackagesPanelState,
+    PackagesViewAction,
+};
 use crate::project_tree::{GitTreeDecorations, ProjectTree, ProjectTreeAction};
 use crate::quick_open::{show_quick_open, PaletteMode, QuickOpenAction, QuickOpenState};
 use crate::search_view::{
@@ -34,11 +38,12 @@ use ide_index::{
 };
 use ide_python::{extract_cold_file_symbols, scan_workspace_imported_packages, AnalysisHost};
 use ide_runtime::{
-    base_interpreters, create_project_async, create_venv_async, detect_run_configs,
-    detect_uv_executable, discover_interpreters_async, inspect_interpreter,
-    probe_interpreter_env_async, InterpreterKind, KernelOutput, NotebookKernel, ProjectTemplate,
-    PythonInterpreter, RepaintFn, RunConfig, RuntimeEvent, ScriptRunner, ScriptTarget,
-    TerminalLineKind,
+    base_interpreters, check_outdated_packages_async, create_project_async, create_venv_async,
+    detect_run_configs, detect_uv_executable, discover_interpreters_async, inspect_interpreter,
+    list_installed_packages_async, parse_package_specs, probe_interpreter_env_async,
+    InterpreterKind, KernelOutput, NotebookKernel, PackageActionKind, PackageManager,
+    ProjectTemplate, PythonInterpreter, RepaintFn, RunConfig, RuntimeEvent, ScriptRunner,
+    ScriptTarget, TerminalLineKind,
 };
 use ide_search::{
     replace_in_text, replace_single_range, SearchCommand, SearchEvent, SearchOptions, SearchWorker,
@@ -95,10 +100,14 @@ pub struct PyRustApp {
     selected_interpreter: Option<usize>,
     active_env: Option<InterpreterEnv>,
     cold_index_status: Option<String>,
+    uv_path: Option<PathBuf>,
     uv_available: bool,
     run_configs: Vec<RunConfig>,
     selected_run_config: usize,
     creating_venv: bool,
+    package_manager: PackageManager,
+    packages_state: PackagesPanelState,
+    packages_confirm: Option<PackagesConfirmState>,
     script_runner: ScriptRunner,
     kernels: HashMap<u64, NotebookKernel>,
 
@@ -126,7 +135,8 @@ impl PyRustApp {
 
         let initial_dir = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
         let initial_run_configs = detect_run_configs(&initial_dir);
-        let uv_available = detect_uv_executable().is_some();
+        let uv_path = detect_uv_executable();
+        let uv_available = uv_path.is_some();
         discover_interpreters_async(
             initial_dir.clone(),
             runtime_tx.clone(),
@@ -185,10 +195,14 @@ impl PyRustApp {
             selected_interpreter: None,
             active_env: None,
             cold_index_status: None,
+            uv_path,
             uv_available,
             run_configs: initial_run_configs,
             selected_run_config: 0,
             creating_venv: false,
+            package_manager: PackageManager::new(),
+            packages_state: PackagesPanelState::new(uv_available),
+            packages_confirm: None,
             script_runner: ScriptRunner::new(),
             kernels: HashMap::new(),
             status_text: "Scanning Python interpreters...".to_owned(),
@@ -460,6 +474,7 @@ impl PyRustApp {
             self.git_publish = None;
             self.tree_dialog = None;
             self.replace_confirm = None;
+            self.packages_confirm = None;
             self.search_worker.send(SearchCommand::Cancel);
             self.search_state.reset_for_workspace();
             self.dismiss_autocomplete(None);
@@ -1266,6 +1281,7 @@ impl PyRustApp {
                         self.git_publish = None;
                         self.tree_dialog = None;
                         self.replace_confirm = None;
+                        self.packages_confirm = None;
                         self.search_worker.send(SearchCommand::Cancel);
                         self.search_state.reset_for_workspace();
                         self.autocomplete = None;
@@ -1346,6 +1362,55 @@ impl PyRustApp {
                     self.kernels.remove(&doc_id);
                     if let Some(OpenDocument::Notebook(nb)) = self.documents.get_mut(&doc_id) {
                         nb.clear_running_flags();
+                    }
+                }
+                RuntimeEvent::PackagesListed {
+                    python_path,
+                    result,
+                } => {
+                    if self
+                        .current_interpreter()
+                        .is_some_and(|i| i.path == python_path)
+                    {
+                        self.packages_state.apply_listed(python_path, result);
+                    } else {
+                        self.packages_state.loading = false;
+                    }
+                }
+                RuntimeEvent::OutdatedPackagesChecked {
+                    python_path,
+                    result,
+                } => {
+                    if self
+                        .current_interpreter()
+                        .is_some_and(|i| i.path == python_path)
+                    {
+                        self.packages_state.apply_outdated(result);
+                    } else {
+                        self.packages_state.checking_outdated = false;
+                    }
+                }
+                RuntimeEvent::PackageLogLine { kind, text } => {
+                    self.packages_state.push_log(kind, text);
+                }
+                RuntimeEvent::PackageOperationFinished(res) => {
+                    self.packages_state.last_feedback = Some((res.ok, res.summary.clone()));
+                    self.status_text = res.summary.clone();
+                    if res.ok {
+                        if res.mutates_env {
+                            if matches!(
+                                res.action,
+                                PackageActionKind::Install | PackageActionKind::Upgrade
+                            ) {
+                                self.packages_state.install_input.clear();
+                            }
+                            self.refresh_installed_packages();
+                            self.active_env = None;
+                            self.trigger_probe_current_interpreter();
+                        }
+                        if res.action == PackageActionKind::FreezeRequirements {
+                            self.project_tree.refresh();
+                        }
                     }
                 }
             }
@@ -1517,6 +1582,7 @@ impl eframe::App for PyRustApp {
             && self.git_publish.is_none()
             && self.tree_dialog.is_none()
             && self.replace_confirm.is_none()
+            && self.packages_confirm.is_none()
             && ctx.input_mut(|i| {
                 i.consume_key(
                     egui::Modifiers::COMMAND | egui::Modifiers::ALT,
@@ -1532,6 +1598,7 @@ impl eframe::App for PyRustApp {
             && self.git_publish.is_none()
             && self.tree_dialog.is_none()
             && self.replace_confirm.is_none()
+            && self.packages_confirm.is_none()
         {
             if ctx.input_mut(|i| i.consume_key(egui::Modifiers::ALT, egui::Key::F12)) {
                 self.open_interactive_terminal();
@@ -1577,7 +1644,8 @@ impl eframe::App for PyRustApp {
             || self.new_project.is_some()
             || self.git_publish.is_some()
             || self.tree_dialog.is_some()
-            || self.replace_confirm.is_some();
+            || self.replace_confirm.is_some()
+            || self.packages_confirm.is_some();
 
         // میانبرهای سراسری
         if !modal_open {
@@ -1869,6 +1937,48 @@ impl eframe::App for PyRustApp {
                     replacement,
                 } => {
                     self.execute_replace_targets(target_files, options, replacement);
+                    ctx.request_repaint();
+                }
+            }
+        }
+
+        // Render Packages confirmation modal BEFORE DockArea with strict single-area z-order.
+        if let Some(mut pc_state) = self.packages_confirm.take() {
+            match show_packages_confirm_modal(ctx, &mut pc_state) {
+                PackagesConfirmAction::None => {
+                    self.packages_confirm = Some(pc_state);
+                }
+                PackagesConfirmAction::Cancel => {
+                    ctx.request_repaint();
+                }
+                PackagesConfirmAction::ConfirmUninstall(packages) => {
+                    if let Some(py) = self.current_interpreter() {
+                        let py_path = py.path.clone();
+                        let use_uv = self.packages_state.use_uv && self.uv_available;
+                        self.package_manager.uninstall(
+                            py_path,
+                            packages,
+                            use_uv,
+                            self.workspace_root.clone(),
+                            self.runtime_tx.clone(),
+                            Arc::clone(&self.repaint),
+                        );
+                    }
+                    ctx.request_repaint();
+                }
+                PackagesConfirmAction::ConfirmOverwriteRequirements(output_path) => {
+                    if let Some(py) = self.current_interpreter() {
+                        let py_path = py.path.clone();
+                        let use_uv = self.packages_state.use_uv && self.uv_available;
+                        self.package_manager.freeze_requirements(
+                            py_path,
+                            output_path,
+                            use_uv,
+                            self.workspace_root.clone(),
+                            self.runtime_tx.clone(),
+                            Arc::clone(&self.repaint),
+                        );
+                    }
                     ctx.request_repaint();
                 }
             }
@@ -2175,6 +2285,12 @@ impl eframe::App for PyRustApp {
             .frame(egui::Frame::none())
             .show(ctx, |ui| {
                 let terminal_env = self.current_terminal_env();
+                let active_interp_clone = self.current_interpreter().cloned();
+                let has_ws_venv = self
+                    .interpreters
+                    .iter()
+                    .any(|i| i.kind == InterpreterKind::WorkspaceVenv);
+                let packages_running = self.package_manager.is_running();
                 let mut viewer = IdeTabViewer {
                     project_tree: &mut self.project_tree,
                     documents: &mut self.documents,
@@ -2189,6 +2305,13 @@ impl eframe::App for PyRustApp {
                     git_snapshot: self.git_snapshot.as_ref(),
                     git_tree_decorations: &self.git_tree_decorations,
                     search_state: &mut self.search_state,
+                    packages_state: &mut self.packages_state,
+                    active_interpreter: active_interp_clone.as_ref(),
+                    has_workspace_venv: has_ws_venv,
+                    workspace_root: &self.workspace_root,
+                    uv_path: self.uv_path.as_deref(),
+                    packages_running,
+                    creating_venv: self.creating_venv,
                     autocomplete: self.autocomplete.as_ref(),
                     find_bar: &mut self.find_bar,
                     editor_font_size: self.editor_font_size,
@@ -2419,6 +2542,9 @@ impl eframe::App for PyRustApp {
                 }
             }
         }
+        if let Some(pkg_action) = actions.packages_action {
+            self.handle_packages_action(pkg_action);
+        }
         if let Some(search_action) = actions.search_action {
             self.handle_search_action(search_action);
         }
@@ -2432,6 +2558,7 @@ impl eframe::App for PyRustApp {
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.script_runner.stop();
+        self.package_manager.stop();
         for (_, kernel) in self.kernels.drain() {
             kernel.shutdown();
         }
@@ -3038,6 +3165,134 @@ impl PyRustApp {
             replacement,
             skip_open_paths,
         });
+    }
+
+    fn refresh_installed_packages(&mut self) {
+        let Some(py) = self.current_interpreter() else {
+            self.packages_state.invalidate_for_interpreter_change();
+            return;
+        };
+        let py_path = py.path.clone();
+        self.packages_state.loading = true;
+        self.packages_state.list_error = None;
+        list_installed_packages_async(
+            py_path,
+            self.runtime_tx.clone(),
+            Arc::clone(&self.repaint),
+        );
+    }
+
+    fn handle_packages_action(&mut self, action: PackagesViewAction) {
+        match action {
+            PackagesViewAction::None => {}
+            PackagesViewAction::EnsureLoaded | PackagesViewAction::Refresh => {
+                self.refresh_installed_packages();
+            }
+            PackagesViewAction::CheckOutdated => {
+                let Some(py) = self.current_interpreter() else {
+                    return;
+                };
+                let py_path = py.path.clone();
+                let use_uv = self.packages_state.use_uv && self.uv_available;
+                self.packages_state.checking_outdated = true;
+                self.packages_state.outdated_error = None;
+                check_outdated_packages_async(
+                    py_path,
+                    use_uv,
+                    self.runtime_tx.clone(),
+                    Arc::clone(&self.repaint),
+                );
+            }
+            PackagesViewAction::InstallSpecs { raw, upgrade } => {
+                let Some(py) = self.current_interpreter() else {
+                    return;
+                };
+                let py_path = py.path.clone();
+                match parse_package_specs(&raw) {
+                    Ok(specs) => {
+                        let use_uv = self.packages_state.use_uv && self.uv_available;
+                        self.packages_state.last_feedback = None;
+                        self.package_manager.install(
+                            py_path,
+                            specs,
+                            upgrade,
+                            use_uv,
+                            self.workspace_root.clone(),
+                            self.runtime_tx.clone(),
+                            Arc::clone(&self.repaint),
+                        );
+                    }
+                    Err(err) => {
+                        self.packages_state.last_feedback = Some((false, err.clone()));
+                        self.status_text = err;
+                    }
+                }
+            }
+            PackagesViewAction::UpgradePackage(pkg) => {
+                let Some(py) = self.current_interpreter() else {
+                    return;
+                };
+                let py_path = py.path.clone();
+                let use_uv = self.packages_state.use_uv && self.uv_available;
+                self.packages_state.last_feedback = None;
+                self.package_manager.install(
+                    py_path,
+                    vec![pkg],
+                    true,
+                    use_uv,
+                    self.workspace_root.clone(),
+                    self.runtime_tx.clone(),
+                    Arc::clone(&self.repaint),
+                );
+            }
+            PackagesViewAction::RequestUninstall(packages) => {
+                self.packages_confirm = Some(PackagesConfirmState::uninstall(packages));
+            }
+            PackagesViewAction::InstallRequirements(req_file) => {
+                let Some(py) = self.current_interpreter() else {
+                    return;
+                };
+                let py_path = py.path.clone();
+                let use_uv = self.packages_state.use_uv && self.uv_available;
+                self.packages_state.last_feedback = None;
+                self.package_manager.install_requirements(
+                    py_path,
+                    req_file,
+                    use_uv,
+                    self.workspace_root.clone(),
+                    self.runtime_tx.clone(),
+                    Arc::clone(&self.repaint),
+                );
+            }
+            PackagesViewAction::RequestExportRequirements(output_path) => {
+                if output_path.exists() {
+                    self.packages_confirm =
+                        Some(PackagesConfirmState::overwrite_requirements(output_path));
+                } else if let Some(py) = self.current_interpreter() {
+                    let py_path = py.path.clone();
+                    let use_uv = self.packages_state.use_uv && self.uv_available;
+                    self.packages_state.last_feedback = None;
+                    self.package_manager.freeze_requirements(
+                        py_path,
+                        output_path,
+                        use_uv,
+                        self.workspace_root.clone(),
+                        self.runtime_tx.clone(),
+                        Arc::clone(&self.repaint),
+                    );
+                }
+            }
+            PackagesViewAction::StopOperation => {
+                self.package_manager.stop();
+                self.status_text = "Stopping package operation...".to_owned();
+            }
+            PackagesViewAction::CreateVenv => {
+                self.trigger_create_venv();
+            }
+            PackagesViewAction::ClearLog => {
+                self.packages_state.log_lines.clear();
+            }
+        }
     }
 }
 
