@@ -1,5 +1,7 @@
+use crate::git_view::git_status_color;
 use egui::{Color32, RichText};
-use std::collections::HashMap;
+use ide_core::GitChangeKind;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -27,6 +29,12 @@ struct TreeEntry {
     name: String,
     path: PathBuf,
     is_dir: bool,
+}
+
+#[derive(Default)]
+pub struct GitTreeDecorations {
+    pub file_status: HashMap<PathBuf, GitChangeKind>,
+    pub dirty_dirs: HashSet<PathBuf>,
 }
 
 pub struct ProjectTree {
@@ -88,7 +96,12 @@ impl ProjectTree {
     }
 
     /// در صورت کلیک کاربر روی یک فایل، مسیر آن را برمی‌گرداند
-    pub fn show(&mut self, ui: &mut egui::Ui, active_file: Option<&Path>) -> Option<PathBuf> {
+    pub fn show(
+        &mut self,
+        ui: &mut egui::Ui,
+        active_file: Option<&Path>,
+        git_decorations: &GitTreeDecorations,
+    ) -> Option<PathBuf> {
         let mut file_to_open = None;
 
         ui.horizontal(|ui| {
@@ -120,7 +133,13 @@ impl ProjectTree {
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 let root_path = self.root.clone();
-                self.render_dir_contents(ui, &root_path, active_file, &mut file_to_open);
+                self.render_dir_contents(
+                    ui,
+                    &root_path,
+                    active_file,
+                    git_decorations,
+                    &mut file_to_open,
+                );
             });
 
         file_to_open
@@ -131,6 +150,7 @@ impl ProjectTree {
         ui: &mut egui::Ui,
         dir: &Path,
         active_file: Option<&Path>,
+        git_decorations: &GitTreeDecorations,
         file_to_open: &mut Option<PathBuf>,
     ) {
         let entries = self.get_or_load_children(dir);
@@ -142,15 +162,35 @@ impl ProjectTree {
 
         for entry in entries.iter() {
             if entry.is_dir {
-                let label = RichText::new(&entry.name).color(Color32::from_rgb(200, 205, 215));
+                let dir_dirty = git_decorations.dirty_dirs.contains(&entry.path);
+                let (label_text, dir_color) = if dir_dirty {
+                    (
+                        format!("{} •", entry.name),
+                        Color32::from_rgb(122, 178, 232),
+                    )
+                } else {
+                    (entry.name.clone(), Color32::from_rgb(200, 205, 215))
+                };
+                let label = RichText::new(label_text).color(dir_color);
                 egui::CollapsingHeader::new(label)
                     .id_salt(&entry.path)
                     .show(ui, |ui| {
-                        self.render_dir_contents(ui, &entry.path, active_file, file_to_open);
+                        self.render_dir_contents(
+                            ui,
+                            &entry.path,
+                            active_file,
+                            git_decorations,
+                            file_to_open,
+                        );
                     });
             } else {
                 let is_active = active_file.is_some_and(|p| p == entry.path);
-                let (tag, color) = file_badge(&entry.path);
+                let (tag, base_color) = file_badge(&entry.path);
+                let color = git_decorations
+                    .file_status
+                    .get(&entry.path)
+                    .copied()
+                    .map_or(base_color, git_status_color);
                 let text = RichText::new(format!("{tag} {}", entry.name)).color(color);
 
                 if ui.selectable_label(is_active, text).clicked() {

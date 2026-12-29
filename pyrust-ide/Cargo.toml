@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/ide-core",
     "crates/ide-editor",
+    "crates/ide-git",
     "crates/ide-index",
     "crates/ide-python",
     "crates/ide-runtime",
@@ -40,9 +41,21 @@ memmap2 = "0.9"
 crc32fast = "1.5"
 rayon = "1.12"
 
+# Git (pure-Rust local engine via gitoxide; zero curl/openssl/network deps)
+gix = { version = "0.91", default-features = false, features = [
+    "sha1",
+    "status",
+    "revision",
+    "blob-diff",
+    "index",
+    "excludes",
+    "attributes",
+] }
+
 # کرِیت‌های داخلی Workspace
 ide-core = { path = "crates/ide-core" }
 ide-editor = { path = "crates/ide-editor" }
+ide-git = { path = "crates/ide-git" }
 ide-index = { path = "crates/ide-index" }
 ide-python = { path = "crates/ide-python" }
 ide-runtime = { path = "crates/ide-runtime" }

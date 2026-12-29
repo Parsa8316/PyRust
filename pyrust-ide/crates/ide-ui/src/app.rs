@@ -5,17 +5,20 @@ use crate::editor_view::{
     AutocompleteAction, AutocompletePopupState, FindBarState, DEFAULT_EDITOR_FONT_SIZE,
     MAX_EDITOR_FONT_SIZE, MIN_EDITOR_FONT_SIZE,
 };
+use crate::git_view::{GitPanelState, GitViewAction};
 use crate::new_project::{show_new_project_modal, EnvMode, NewProjectAction, NewProjectState};
 use crate::notebook_view::NotebookAction;
-use crate::project_tree::ProjectTree;
+use crate::project_tree::{GitTreeDecorations, ProjectTree};
 use crate::quick_open::{show_quick_open, PaletteMode, QuickOpenAction, QuickOpenState};
 use crossbeam_channel::{Receiver, Sender};
 use egui::{Color32, RichText};
 use egui_dock::{DockArea, DockState, Style};
 use ide_core::{
-    BackendCommand, BackendEvent, DefinitionLocation, Diagnostic, InterpreterEnv, QuickOpenMode,
+    BackendCommand, BackendEvent, DefinitionLocation, Diagnostic, GitChangeKind, GitCommand,
+    GitEvent, GitSnapshot, GutterDiffMark, InterpreterEnv, QuickOpenMode,
 };
 use ide_editor::{CellKind, CellOutput, OpenDocument};
+use ide_git::GitWorker;
 use ide_index::{
     default_cold_cache_dir, discover_installed_packages, load_or_build_package_shard,
     load_or_build_stdlib_shard, normalize_root_string, MappedShard, PackageKey,
@@ -50,6 +53,11 @@ pub struct PyRustApp {
 
     // Diagnostics, autocomplete, quick open, new project & go-to-definition state
     diagnostics_by_doc: HashMap<u64, Vec<Diagnostic>>,
+    gutter_marks_by_doc: HashMap<u64, Vec<GutterDiffMark>>,
+    git_worker: GitWorker,
+    git_snapshot: Option<GitSnapshot>,
+    git_panel_state: GitPanelState,
+    git_tree_decorations: GitTreeDecorations,
     autocomplete: Option<AutocompletePopupState>,
     find_bar: Option<FindBarState>,
     quick_open: Option<QuickOpenState>,
@@ -118,6 +126,9 @@ impl PyRustApp {
         });
         let _ = cmd_tx.send(BackendCommand::OpenWorkspace(initial_dir.clone()));
 
+        let git_worker = GitWorker::spawn(Arc::clone(&repaint));
+        git_worker.send(GitCommand::SetWorkspace(initial_dir.clone()));
+
         Self {
             dock_state: create_default_layout(Some(1)),
             workspace_root: initial_dir.clone(),
@@ -126,6 +137,11 @@ impl PyRustApp {
             next_doc_id: 2,
             active_doc_id: Some(1),
             diagnostics_by_doc: HashMap::new(),
+            gutter_marks_by_doc: HashMap::new(),
+            git_worker,
+            git_snapshot: None,
+            git_panel_state: GitPanelState::default(),
+            git_tree_decorations: GitTreeDecorations::default(),
             autocomplete: None,
             find_bar: None,
             quick_open: None,
@@ -180,6 +196,98 @@ impl PyRustApp {
         if let Some(loc) = self.dock_state.find_tab(&IdeTab::Terminal) {
             self.dock_state.set_active_tab(loc);
         }
+    }
+
+    fn focus_git_tab(&mut self) {
+        if let Some(loc) = self.dock_state.find_tab(&IdeTab::Git) {
+            self.dock_state.set_active_tab(loc);
+        }
+    }
+
+    fn queue_gutter_diff_for_all_open(&self) {
+        for (&doc_id, doc) in &self.documents {
+            if let OpenDocument::Text(text_doc) = doc {
+                if let Some(path) = text_doc.path.as_ref() {
+                    self.git_worker.send(GitCommand::ComputeGutterDiff {
+                        doc_id,
+                        version: text_doc.version,
+                        path: path.clone(),
+                        content: text_doc.to_string_content(),
+                    });
+                }
+            }
+        }
+    }
+
+    fn rebuild_git_tree_decorations(&mut self) {
+        let mut decorations = GitTreeDecorations::default();
+        let Some(ref snap) = self.git_snapshot else {
+            self.git_tree_decorations = decorations;
+            return;
+        };
+        let repo_root = normalize_path(&snap.summary.repo_root);
+        for status in &snap.statuses {
+            let kind = status
+                .unstaged
+                .or(status.staged)
+                .unwrap_or(GitChangeKind::Modified);
+            let abs = normalize_path(&status.abs_path);
+            decorations.file_status.insert(abs.clone(), kind);
+            let mut cur = abs.parent();
+            while let Some(dir) = cur {
+                decorations.dirty_dirs.insert(dir.to_path_buf());
+                if dir == repo_root {
+                    break;
+                }
+                cur = dir.parent();
+            }
+        }
+        self.git_tree_decorations = decorations;
+    }
+
+    fn handle_discarded_file(&mut self, discarded_path: &Path) {
+        let target = normalize_path(discarded_path);
+        let matching_id = self.documents.iter().find_map(|(&id, doc)| {
+            doc.path()
+                .is_some_and(|p| normalize_path(p) == target)
+                .then_some(id)
+        });
+        if let Some(doc_id) = matching_id {
+            if target.exists() {
+                if let Ok(reloaded) = OpenDocument::from_file(target.clone()) {
+                    if let OpenDocument::Text(ref text_doc) = reloaded {
+                        if text_doc.is_python() {
+                            let _ = self.cmd_tx.send(BackendCommand::OpenDocument {
+                                doc_id,
+                                path: text_doc.path.clone(),
+                                version: text_doc.version,
+                                content: Arc::from(text_doc.to_string_content()),
+                            });
+                        }
+                        self.git_worker.send(GitCommand::ComputeGutterDiff {
+                            doc_id,
+                            version: text_doc.version,
+                            path: target.clone(),
+                            content: text_doc.to_string_content(),
+                        });
+                    }
+                    self.documents.insert(doc_id, reloaded);
+                }
+            } else {
+                // Untracked file deleted: drop document and close its tab cleanly.
+                if let Some(loc) = self.dock_state.find_tab(&IdeTab::Editor(doc_id)) {
+                    self.dock_state.remove_tab(loc);
+                }
+                self.documents.remove(&doc_id);
+                self.kernels.remove(&doc_id);
+                self.diagnostics_by_doc.remove(&doc_id);
+                self.gutter_marks_by_doc.remove(&doc_id);
+                let _ = self
+                    .cmd_tx
+                    .send(BackendCommand::DocumentClosed { doc_id });
+            }
+        }
+        self.project_tree.refresh();
     }
 
     fn open_new_project_modal(&mut self) {
@@ -238,6 +346,9 @@ impl PyRustApp {
             }
             self.refresh_run_configs(None);
             self.status_text = format!("Opened workspace: {}", norm_folder.display());
+            self.git_panel_state.reset_for_workspace();
+            self.git_worker.send(GitCommand::SetWorkspace(norm_folder.clone()));
+            self.queue_gutter_diff_for_all_open();
             let _ = self
                 .cmd_tx
                 .send(BackendCommand::OpenWorkspace(norm_folder.clone()));
@@ -676,14 +787,21 @@ impl PyRustApp {
                 self.next_doc_id += 1;
                 if let OpenDocument::Text(ref mut text_doc) = doc {
                     text_doc.read_only = read_only;
+                    let content = text_doc.to_string_content();
                     if text_doc.is_python() {
                         let _ = self.cmd_tx.send(BackendCommand::OpenDocument {
                             doc_id,
                             path: text_doc.path.clone(),
                             version: text_doc.version,
-                            content: Arc::from(text_doc.to_string_content()),
+                            content: Arc::from(content.as_str()),
                         });
                     }
+                    self.git_worker.send(GitCommand::ComputeGutterDiff {
+                        doc_id,
+                        version: text_doc.version,
+                        path: path.clone(),
+                        content,
+                    });
                 }
                 self.status_text = format!("Opened {}", doc.title());
                 self.documents.insert(doc_id, doc);
@@ -825,12 +943,21 @@ impl PyRustApp {
                 self.push_terminal(TerminalLineKind::System, msg);
                 self.project_tree.refresh();
                 self.record_recent_file(&saved_path);
+                self.git_worker.send(GitCommand::Refresh);
                 if let Some((version, content)) = saved_sync {
                     let _ = self.cmd_tx.send(BackendCommand::DocumentSaved {
                         doc_id,
-                        path: saved_path,
+                        path: saved_path.clone(),
                         version,
-                        content,
+                        content: Arc::clone(&content),
+                    });
+                }
+                if let Some(OpenDocument::Text(text_doc)) = self.documents.get(&doc_id) {
+                    self.git_worker.send(GitCommand::ComputeGutterDiff {
+                        doc_id,
+                        version: text_doc.version,
+                        path: saved_path,
+                        content: text_doc.to_string_content(),
                     });
                 }
             }
@@ -1001,6 +1128,8 @@ impl PyRustApp {
                         }
                         self.documents.clear();
                         self.diagnostics_by_doc.clear();
+                        self.gutter_marks_by_doc.clear();
+                        self.git_panel_state.reset_for_workspace();
                         self.autocomplete = None;
                         self.find_bar = None;
                         self.quick_open = None;
@@ -1012,6 +1141,7 @@ impl PyRustApp {
                         self.workspace_root = norm_root.clone();
                         self.project_tree.set_root(norm_root.clone());
                         self.refresh_run_configs(Some(created.template));
+                        self.git_worker.send(GitCommand::SetWorkspace(norm_root.clone()));
                         let _ = self
                             .cmd_tx
                             .send(BackendCommand::OpenWorkspace(norm_root.clone()));
@@ -1078,6 +1208,65 @@ impl PyRustApp {
                     self.kernels.remove(&doc_id);
                     if let Some(OpenDocument::Notebook(nb)) = self.documents.get_mut(&doc_id) {
                         nb.clear_running_flags();
+                    }
+                }
+            }
+        }
+
+        while let Ok(event) = self.git_worker.try_recv() {
+            match event {
+                GitEvent::SnapshotUpdated(snap_opt) => {
+                    if let Some(ref snap) = snap_opt {
+                        self.git_panel_state.sync_selection_with_snapshot(snap);
+                    } else {
+                        self.git_panel_state.selected_file = None;
+                        self.git_panel_state.active_diff = None;
+                    }
+                    self.git_snapshot = snap_opt;
+                    self.rebuild_git_tree_decorations();
+                    self.project_tree.refresh();
+                    if let Some((rel_path, staged)) = self.git_panel_state.selected_file.clone() {
+                        self.git_worker
+                            .send(GitCommand::LoadFileDiff { rel_path, staged });
+                    }
+                    self.queue_gutter_diff_for_all_open();
+                }
+                GitEvent::GutterDiffUpdated {
+                    doc_id,
+                    version,
+                    marks,
+                } => {
+                    let is_current = self
+                        .documents
+                        .get(&doc_id)
+                        .is_some_and(|d| d.version() == version);
+                    if is_current {
+                        if marks.is_empty() {
+                            self.gutter_marks_by_doc.remove(&doc_id);
+                        } else {
+                            self.gutter_marks_by_doc.insert(doc_id, marks);
+                        }
+                    }
+                }
+                GitEvent::FileDiffLoaded {
+                    rel_path,
+                    staged,
+                    diff,
+                } => {
+                    self.git_panel_state.apply_diff(rel_path, staged, diff);
+                }
+                GitEvent::ActionResult {
+                    ok,
+                    message,
+                    discarded_path,
+                } => {
+                    if ok && message == "Commit created." {
+                        self.git_panel_state.commit_message.clear();
+                    }
+                    self.git_panel_state.last_feedback = Some((ok, message.clone()));
+                    self.status_text = message;
+                    if let Some(path) = discarded_path {
+                        self.handle_discarded_file(&path);
                     }
                 }
             }
@@ -1484,6 +1673,35 @@ impl eframe::App for PyRustApp {
                             .color(Color32::from_rgb(138, 178, 232)),
                     );
                 }
+                if let Some(ref snap) = self.git_snapshot {
+                    ui.separator();
+                    let branch = snap
+                        .summary
+                        .branch_name
+                        .as_deref()
+                        .unwrap_or("HEAD");
+                    let dirty_mark = if snap.is_dirty() { "*" } else { "" };
+                    let color = if snap.is_dirty() {
+                        Color32::from_rgb(106, 171, 115)
+                    } else {
+                        Color32::from_rgb(165, 172, 184)
+                    };
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new(format!("git: {branch}{dirty_mark}"))
+                                    .small()
+                                    .monospace()
+                                    .color(color),
+                            )
+                            .frame(false),
+                        )
+                        .on_hover_text("Open Git panel")
+                        .clicked()
+                    {
+                        self.focus_git_tab();
+                    }
+                }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let interp_text = self
                         .current_interpreter()
@@ -1531,6 +1749,10 @@ impl eframe::App for PyRustApp {
                     active_file_path: active_file_path.as_deref(),
                     terminal_lines: &self.terminal_lines,
                     diagnostics_by_doc: &self.diagnostics_by_doc,
+                    gutter_marks_by_doc: &self.gutter_marks_by_doc,
+                    git_state: &mut self.git_panel_state,
+                    git_snapshot: self.git_snapshot.as_ref(),
+                    git_tree_decorations: &self.git_tree_decorations,
                     autocomplete: self.autocomplete.as_ref(),
                     find_bar: &mut self.find_bar,
                     editor_font_size: self.editor_font_size,
@@ -1563,6 +1785,7 @@ impl eframe::App for PyRustApp {
         self.kernels.retain(|id, _| open_ids.contains(id));
         for closed_id in closed_ids {
             self.diagnostics_by_doc.remove(&closed_id);
+            self.gutter_marks_by_doc.remove(&closed_id);
             self.dismiss_autocomplete(Some(closed_id));
             let _ = self
                 .cmd_tx
@@ -1683,6 +1906,48 @@ impl eframe::App for PyRustApp {
         if let Some(new_size) = actions.new_editor_font_size {
             self.editor_font_size = new_size.clamp(MIN_EDITOR_FONT_SIZE, MAX_EDITOR_FONT_SIZE);
         }
+        for update in actions.git_doc_updates {
+            if let Some(path) = update.path {
+                self.git_worker.send(GitCommand::ComputeGutterDiff {
+                    doc_id: update.doc_id,
+                    version: update.version,
+                    path,
+                    content: update.content.to_string(),
+                });
+            }
+        }
+        if let Some(git_action) = actions.git_action {
+            match git_action {
+                GitViewAction::None => {}
+                GitViewAction::InitRepo => self.git_worker.send(GitCommand::InitRepo),
+                GitViewAction::Refresh => self.git_worker.send(GitCommand::Refresh),
+                GitViewAction::Stage(paths) => self.git_worker.send(GitCommand::Stage(paths)),
+                GitViewAction::StageAll => self.git_worker.send(GitCommand::StageAll),
+                GitViewAction::Unstage(paths) => self.git_worker.send(GitCommand::Unstage(paths)),
+                GitViewAction::UnstageAll => self.git_worker.send(GitCommand::UnstageAll),
+                GitViewAction::Discard {
+                    rel_path,
+                    is_untracked,
+                } => self.git_worker.send(GitCommand::Discard {
+                    rel_path,
+                    is_untracked,
+                }),
+                GitViewAction::Commit(msg) => self.git_worker.send(GitCommand::Commit(msg)),
+                GitViewAction::SwitchBranch(b) => {
+                    self.git_worker.send(GitCommand::SwitchBranch(b));
+                }
+                GitViewAction::CreateBranch(b) => {
+                    self.git_worker.send(GitCommand::CreateBranch(b));
+                }
+                GitViewAction::SelectDiff { rel_path, staged } => {
+                    self.git_worker
+                        .send(GitCommand::LoadFileDiff { rel_path, staged });
+                }
+                GitViewAction::OpenFile(path) => {
+                    self.open_file(path);
+                }
+            }
+        }
         if let Some(path) = actions.open_file {
             self.open_file(path);
         }
@@ -1693,6 +1958,7 @@ impl eframe::App for PyRustApp {
         for (_, kernel) in self.kernels.drain() {
             kernel.shutdown();
         }
+        self.git_worker.send(GitCommand::Shutdown);
         let _ = self.cmd_tx.send(BackendCommand::Shutdown);
     }
 }

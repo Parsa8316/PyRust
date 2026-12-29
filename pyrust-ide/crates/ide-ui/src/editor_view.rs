@@ -3,7 +3,7 @@ use egui::{
     Color32, CursorIcon, Event, EventFilter, FontId, Galley, Id, Key, Order, PointerButton, Pos2,
     Rect, Rounding, Sense, Stroke, TextFormat,
 };
-use ide_core::{CompletionItem, CompletionKind, Diagnostic};
+use ide_core::{CompletionItem, CompletionKind, Diagnostic, GutterDiffMark};
 use ide_editor::{Document, HighlightKind};
 use std::ops::Range;
 use std::sync::Arc;
@@ -33,6 +33,9 @@ const INACTIVE_LINE_NUM: Color32 = Color32::from_rgb(92, 96, 106);
 const BRACKET_STROKE: Color32 = Color32::from_rgb(95, 108, 128);
 const CARET_COLOR: Color32 = Color32::from_rgb(206, 208, 214);
 const ERROR_COLOR: Color32 = Color32::from_rgb(235, 87, 87);
+const GIT_ADDED_BAR: Color32 = Color32::from_rgb(84, 145, 89);
+const GIT_MODIFIED_BAR: Color32 = Color32::from_rgb(55, 111, 168);
+const GIT_DELETED_BAR: Color32 = Color32::from_rgb(199, 84, 80);
 
 fn selection_bg() -> Color32 {
     Color32::from_rgba_unmultiplied(33, 66, 131, 190)
@@ -275,6 +278,7 @@ pub fn show_code_editor(
     doc_id: u64,
     doc: &mut Document,
     diagnostics: &[Diagnostic],
+    gutter_marks: &[GutterDiffMark],
     autocomplete: Option<&AutocompletePopupState>,
     force_scroll_to_cursor: bool,
     request_focus_only: bool,
@@ -349,6 +353,7 @@ pub fn show_code_editor(
                         modal_open,
                         doc,
                         diagnostics,
+                        gutter_marks,
                         visible_find,
                         ac_token_start,
                         row_range,
@@ -448,6 +453,7 @@ pub fn show_inline_code_editor(
                         false,
                         modal_open,
                         doc,
+                        &[],
                         &[],
                         None,
                         None,
@@ -1056,6 +1062,7 @@ fn render_lines_block(
     input_blocked: bool,
     doc: &mut Document,
     diagnostics: &[Diagnostic],
+    gutter_marks: &[GutterDiffMark],
     find_state: Option<&FindBarState>,
     ac_token_start: Option<(usize, usize)>,
     row_range: Range<usize>,
@@ -1540,6 +1547,58 @@ fn render_lines_block(
             font_id.clone(),
             num_color,
         );
+
+        // Git gutter diff markers on the right edge of the gutter (virtualized to `row_range`).
+        if !gutter_marks.is_empty() {
+            let bar_left = divider_x - 4.0_f32;
+            let bar_right = divider_x - 1.0_f32;
+            for mark in gutter_marks {
+                match *mark {
+                    GutterDiffMark::Added {
+                        start_line,
+                        end_line,
+                    } if line_idx >= start_line && line_idx < end_line => {
+                        painter.rect_filled(
+                            Rect::from_min_max(
+                                Pos2::new(bar_left, y),
+                                Pos2::new(bar_right, y + row_height),
+                            ),
+                            Rounding::ZERO,
+                            GIT_ADDED_BAR,
+                        );
+                    }
+                    GutterDiffMark::Modified {
+                        start_line,
+                        end_line,
+                    } if line_idx >= start_line && line_idx < end_line => {
+                        painter.rect_filled(
+                            Rect::from_min_max(
+                                Pos2::new(bar_left, y),
+                                Pos2::new(bar_right, y + row_height),
+                            ),
+                            Rounding::ZERO,
+                            GIT_MODIFIED_BAR,
+                        );
+                    }
+                    GutterDiffMark::DeletedAfter { line, before_first } if line == line_idx => {
+                        let tick_y = if before_first {
+                            y + 1.5_f32
+                        } else {
+                            y + row_height - 1.5_f32
+                        };
+                        painter.rect_filled(
+                            Rect::from_min_max(
+                                Pos2::new(divider_x - 7.0_f32, tick_y - 1.25_f32),
+                                Pos2::new(bar_right, tick_y + 1.25_f32),
+                            ),
+                            Rounding::same(1.0_f32),
+                            GIT_DELETED_BAR,
+                        );
+                    }
+                    _ => {}
+                }
+            }
+        }
 
         // Reuse the cached Galley to draw syntax-highlighted text.
         if let Some(galley) = &layout.galley {

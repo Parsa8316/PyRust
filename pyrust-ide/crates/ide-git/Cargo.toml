@@ -1,0 +1,9 @@
+[package]
+name = "ide-git"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+crossbeam-channel.workspace = true
+gix.workspace = true
+ide-core.workspace = true

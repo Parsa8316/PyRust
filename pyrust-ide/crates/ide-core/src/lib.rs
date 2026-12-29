@@ -1,5 +1,10 @@
 pub mod fuzzy;
+pub mod git;
 pub use fuzzy::{fuzzy_match, FuzzyMatch};
+pub use git::{
+    DiffHunk, DiffLine, DiffLineKind, FileDiff, GitChangeKind, GitCommand, GitCommitEntry,
+    GitEvent, GitFileStatus, GitRepoSummary, GitSnapshot, GutterDiffMark,
+};
 
 use std::path::PathBuf;
 use std::sync::Arc;

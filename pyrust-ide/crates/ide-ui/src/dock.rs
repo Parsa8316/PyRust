@@ -1,11 +1,14 @@
 use crate::editor_view::{
     show_code_editor, AutocompleteAction, AutocompletePopupState, FindBarState,
 };
+use crate::git_view::{show_git_view, GitPanelState, GitViewAction};
 use crate::notebook_view::{show_notebook_editor, NotebookAction};
-use crate::project_tree::ProjectTree;
+use crate::project_tree::{GitTreeDecorations, ProjectTree};
 use egui::{Color32, RichText};
 use egui_dock::{DockState, NodeIndex, SurfaceIndex, TabViewer};
-use ide_core::{DefinitionLocation, Diagnostic, DiagnosticSeverity};
+use ide_core::{
+    DefinitionLocation, Diagnostic, DiagnosticSeverity, GitSnapshot, GutterDiffMark,
+};
 use ide_editor::OpenDocument;
 use ide_runtime::TerminalLineKind;
 use std::collections::{HashMap, HashSet};
@@ -18,6 +21,7 @@ pub enum IdeTab {
     Editor(u64),
     Terminal,
     Problems,
+    Git,
 }
 
 #[derive(Debug, Clone)]
@@ -41,6 +45,7 @@ pub struct DockActions {
     pub clear_terminal: bool,
     pub stop_script: bool,
     pub doc_updates: Vec<DocUpdateEvent>,
+    pub git_doc_updates: Vec<DocUpdateEvent>,
     pub trigger_completion: Option<(u64, u64, usize, bool)>,
     pub dismiss_completion: Option<u64>,
     pub autocomplete_action: Option<(u64, AutocompleteAction)>,
@@ -48,6 +53,7 @@ pub struct DockActions {
     pub goto_definition: Option<(u64, u64, usize)>,
     pub jump_to_location: Option<DefinitionLocation>,
     pub new_editor_font_size: Option<f32>,
+    pub git_action: Option<GitViewAction>,
 }
 
 pub fn create_default_layout(initial_doc_id: Option<u64>) -> DockState<IdeTab> {
@@ -59,13 +65,17 @@ pub fn create_default_layout(initial_doc_id: Option<u64>) -> DockState<IdeTab> {
             let [center, _left] =
                 surface.split_left(NodeIndex::root(), 0.22_f32, vec![IdeTab::ProjectTree]);
 
-            let [_center, _bottom] =
-                surface.split_below(center, 0.75_f32, vec![IdeTab::Terminal, IdeTab::Problems]);
+            let [_center, _bottom] = surface.split_below(
+                center,
+                0.75_f32,
+                vec![IdeTab::Terminal, IdeTab::Problems, IdeTab::Git],
+            );
 
             dock_state
         }
         None => {
-            let mut dock_state = DockState::new(vec![IdeTab::Terminal, IdeTab::Problems]);
+            let mut dock_state =
+                DockState::new(vec![IdeTab::Terminal, IdeTab::Problems, IdeTab::Git]);
             let surface = dock_state.main_surface_mut();
 
             let [_right, _left] =
@@ -106,6 +116,11 @@ pub fn insert_editor_tab(
                 .find_tab(&IdeTab::Problems)
                 .filter(|(surface, _, _)| *surface == SurfaceIndex::main())
         })
+        .or_else(|| {
+            dock_state
+                .find_tab(&IdeTab::Git)
+                .filter(|(surface, _, _)| *surface == SurfaceIndex::main())
+        })
         .map(|(_, node, _)| node);
 
     if let Some(bottom_node) = bottom_node_main {
@@ -139,6 +154,10 @@ pub struct IdeTabViewer<'a> {
     pub active_file_path: Option<&'a Path>,
     pub terminal_lines: &'a [TerminalEntry],
     pub diagnostics_by_doc: &'a HashMap<u64, Vec<Diagnostic>>,
+    pub gutter_marks_by_doc: &'a HashMap<u64, Vec<GutterDiffMark>>,
+    pub git_state: &'a mut GitPanelState,
+    pub git_snapshot: Option<&'a GitSnapshot>,
+    pub git_tree_decorations: &'a GitTreeDecorations,
     pub autocomplete: Option<&'a AutocompletePopupState>,
     pub find_bar: &'a mut Option<FindBarState>,
     pub editor_font_size: f32,
@@ -171,6 +190,14 @@ impl TabViewer for IdeTabViewer<'_> {
                     "Problems".into()
                 }
             }
+            IdeTab::Git => {
+                let count = self.git_snapshot.map_or(0, GitSnapshot::total_changes);
+                if count > 0 {
+                    format!("Git ({count})").into()
+                } else {
+                    "Git".into()
+                }
+            }
         }
     }
 
@@ -181,7 +208,10 @@ impl TabViewer for IdeTabViewer<'_> {
     fn ui(&mut self, ui: &mut egui::Ui, tab: &mut Self::Tab) {
         match tab {
             IdeTab::ProjectTree => {
-                if let Some(path) = self.project_tree.show(ui, self.active_file_path) {
+                if let Some(path) =
+                    self.project_tree
+                        .show(ui, self.active_file_path, self.git_tree_decorations)
+                {
                     self.actions.open_file = Some(path);
                 }
             }
@@ -189,6 +219,11 @@ impl TabViewer for IdeTabViewer<'_> {
                 if let Some(doc) = self.documents.get_mut(doc_id) {
                     let doc_diags = self
                         .diagnostics_by_doc
+                        .get(doc_id)
+                        .map(Vec::as_slice)
+                        .unwrap_or(&[]);
+                    let doc_marks = self
+                        .gutter_marks_by_doc
                         .get(doc_id)
                         .map(Vec::as_slice)
                         .unwrap_or(&[]);
@@ -202,6 +237,7 @@ impl TabViewer for IdeTabViewer<'_> {
                             *doc_id,
                             text_doc,
                             doc_diags,
+                            doc_marks,
                             ac_for_doc,
                             force_scroll,
                             focus_only,
@@ -231,13 +267,24 @@ impl TabViewer for IdeTabViewer<'_> {
                     }
                     if outcome.modified {
                         if let OpenDocument::Text(text_doc) = doc {
-                            if text_doc.is_python() {
-                                self.actions.doc_updates.push(DocUpdateEvent {
-                                    doc_id: *doc_id,
-                                    path: text_doc.path.clone(),
-                                    version: text_doc.version,
-                                    content: Arc::from(text_doc.to_string_content()),
-                                });
+                            if text_doc.is_python() || text_doc.path.is_some() {
+                                let content = Arc::from(text_doc.to_string_content());
+                                if text_doc.is_python() {
+                                    self.actions.doc_updates.push(DocUpdateEvent {
+                                        doc_id: *doc_id,
+                                        path: text_doc.path.clone(),
+                                        version: text_doc.version,
+                                        content: Arc::clone(&content),
+                                    });
+                                }
+                                if text_doc.path.is_some() {
+                                    self.actions.git_doc_updates.push(DocUpdateEvent {
+                                        doc_id: *doc_id,
+                                        path: text_doc.path.clone(),
+                                        version: text_doc.version,
+                                        content,
+                                    });
+                                }
                             }
                         }
                     }
@@ -368,6 +415,12 @@ impl TabViewer for IdeTabViewer<'_> {
                             }
                         }
                     });
+            }
+            IdeTab::Git => {
+                let act = show_git_view(ui, self.git_state, self.git_snapshot);
+                if !matches!(act, GitViewAction::None) {
+                    self.actions.git_action = Some(act);
+                }
             }
         }
     }
