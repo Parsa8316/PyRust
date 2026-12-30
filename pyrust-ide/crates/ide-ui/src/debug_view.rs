@@ -348,11 +348,12 @@ pub fn show_debug_view(
                                     } else if !modal_open && resp.hovered() {
                                         ui.painter().rect_filled(rect, Rounding::same(2.0_f32), HOVER_BG);
                                     }
+                                    let ui_fs = crate::theme::ui_font_size(ui.ctx());
                                     ui.painter().with_clip_rect(rect).text(
                                         egui::Pos2::new(rect.left() + 6.0_f32, rect.center().y),
                                         egui::Align2::LEFT_CENTER,
                                         label,
-                                        FontId::monospace(11.5_f32),
+                                        FontId::monospace((ui_fs - 1.5_f32).max(11.5_f32)),
                                         TEXT_BRIGHT,
                                     );
                                     if !modal_open && resp.clicked() {

@@ -558,8 +558,9 @@ pub fn show_search_view(
                     }
 
                     // Line number right-aligned
+                    let ui_fs = crate::theme::ui_font_size(ui.ctx());
                     let line_no_text = format!("{}:", mat.line + 1);
-                    let mono_font = FontId::monospace(12.0_f32);
+                    let mono_font = FontId::monospace((ui_fs - 1.5_f32).max(11.5_f32));
                     ui.painter().text(
                         Pos2::new(row_rect.left() + 56.0_f32, row_rect.center().y),
                         egui::Align2::RIGHT_CENTER,
@@ -852,10 +853,11 @@ fn render_file_header(
             .rect_filled(rect, Rounding::same(2.0_f32), HOVER_BG);
     }
 
+    let ui_fs = crate::theme::ui_font_size(ui.ctx());
     let chevron = if is_collapsed { ">" } else { "v" };
     let (tag, tag_color) = file_badge(&file_res.path);
-    let mono = FontId::monospace(11.5_f32);
-    let text_font = FontId::proportional(12.5_f32);
+    let mono = FontId::monospace((ui_fs - 2.0_f32).max(11.0_f32));
+    let text_font = FontId::proportional((ui_fs - 0.8_f32).max(12.0_f32));
 
     ui.painter().text(
         Pos2::new(rect.left() + 10.0_f32, rect.center().y),

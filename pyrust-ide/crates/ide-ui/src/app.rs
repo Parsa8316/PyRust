@@ -210,7 +210,7 @@ impl PyRustApp {
             .cloned();
         icon_cache.sync_pack(active_pack, theme.is_light);
 
-        apply_theme_to_egui(&cc.egui_ctx, &theme);
+        apply_theme_to_egui(&cc.egui_ctx, &theme, settings.ui_font_size);
         // Reserve Ctrl+= / Ctrl++ / Ctrl+- / Ctrl+0 for editor font zoom instead of scaling all chrome.
         cc.egui_ctx.options_mut(|o| o.zoom_with_keyboard = false);
         apply_editor_font(
@@ -405,7 +405,7 @@ impl PyRustApp {
 
     fn apply_live_settings(&mut self, ctx: &egui::Context) {
         self.theme = resolve_theme_from_settings(&self.settings, &self.custom_themes);
-        apply_theme_to_egui(ctx, &self.theme);
+        apply_theme_to_egui(ctx, &self.theme, self.settings.ui_font_size);
         self.sync_icon_pack_cache();
         if self.applied_font_family != self.settings.editor_font_family
             || self.applied_persian_fallback != self.settings.persian_font_enabled
@@ -3484,7 +3484,7 @@ impl eframe::App for PyRustApp {
                         if danger_button(
                             ui,
                             &self.theme,
-                            "■ Stop",
+                            "Stop",
                             true,
                             egui::Vec2::ZERO,
                         )
@@ -3495,7 +3495,7 @@ impl eframe::App for PyRustApp {
                     } else if ghost_button_colored(
                         ui,
                         &self.theme,
-                        "▶ Run",
+                        "Run",
                         Some(Color32::from_rgb(106, 200, 120)),
                         true,
                     )
@@ -3688,12 +3688,12 @@ impl eframe::App for PyRustApp {
                     } else if snap.summary.ahead > 0 || snap.summary.behind > 0 {
                         let mut parts = Vec::new();
                         if snap.summary.ahead > 0 {
-                            parts.push(format!("↑{}", snap.summary.ahead));
+                            parts.push(format!("+{}", snap.summary.ahead));
                         }
                         if snap.summary.behind > 0 {
-                            parts.push(format!("↓{}", snap.summary.behind));
+                            parts.push(format!("-{}", snap.summary.behind));
                         }
-                        format!(" {}", parts.join(" "))
+                        format!(" {}", parts.join("/"))
                     } else {
                         String::new()
                     };
@@ -3744,7 +3744,7 @@ impl eframe::App for PyRustApp {
                         let lang = doc.language_label();
                         let dirty = if doc.is_dirty() { " [Modified]" } else { "" };
                         let ro = if doc.is_read_only() {
-                            " [Library · Read-Only]"
+                            " [Library | Read-Only]"
                         } else {
                             ""
                         };

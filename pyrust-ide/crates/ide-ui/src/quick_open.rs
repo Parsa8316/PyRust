@@ -438,11 +438,12 @@ pub fn show_quick_open(
                                             38,
                                         ),
                                     );
+                                    let ui_fs = crate::theme::ui_font_size(ui.ctx());
                                     ui.painter().text(
                                         badge_rect.center(),
                                         egui::Align2::CENTER_CENTER,
                                         badge,
-                                        FontId::monospace(10.5_f32),
+                                        FontId::monospace((ui_fs - 2.5_f32).max(11.0_f32)),
                                         badge_color,
                                     );
 
@@ -450,7 +451,7 @@ pub fn show_quick_open(
                                     let subtitle_text = truncate_left(&item.subtitle, 42);
                                     let sub_galley = ui.painter().layout_no_wrap(
                                         subtitle_text,
-                                        FontId::monospace(11.5_f32),
+                                        FontId::monospace((ui_fs - 1.5_f32).max(11.5_f32)),
                                         SUBTITLE_COLOR,
                                     );
                                     let sub_width = sub_galley.size().x;
@@ -466,7 +467,7 @@ pub fn show_quick_open(
                                     );
 
                                     // Title with matched character highlighting.
-                                    let title_font = FontId::monospace(13.0_f32);
+                                    let title_font = FontId::monospace((ui_fs - 0.5_f32).max(12.0_f32));
                                     let title_job =
                                         build_highlighted_title(&item.title, &item.match_indices, title_font);
                                     let title_galley = ui.painter().layout_job(title_job);
@@ -747,7 +748,7 @@ fn truncate_left(text: &str, max_chars: usize) -> String {
         text.to_owned()
     } else {
         let tail: String = text.chars().skip(count - max_chars + 1).collect();
-        format!("…{tail}")
+        format!("...{tail}")
     }
 }
 

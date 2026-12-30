@@ -1181,13 +1181,22 @@ impl TabViewer for IdeTabViewer<'_> {
             IdeTab::Run => {
                 ui.horizontal(|ui| {
                     if self.script_running {
+                        let (dot_rect, _) = ui.allocate_exact_size(
+                            egui::vec2(10.0_f32, 14.0_f32),
+                            egui::Sense::hover(),
+                        );
+                        ui.painter().circle_filled(
+                            dot_rect.center(),
+                            3.2_f32,
+                            Color32::from_rgb(106, 196, 120),
+                        );
                         ui.label(
-                            RichText::new("● Running").color(Color32::from_rgb(106, 196, 120)),
+                            RichText::new("Running").color(Color32::from_rgb(106, 196, 120)),
                         );
                         if danger_button(
                             ui,
                             self.theme,
-                            "■ Stop",
+                            "Stop",
                             !self.modal_open,
                             egui::Vec2::ZERO,
                         )

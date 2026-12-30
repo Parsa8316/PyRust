@@ -1,5 +1,5 @@
 use crate::icons::close_icon_button_with_tooltip;
-use crate::theme::IdeTheme;
+use crate::theme::{ui_font_size, IdeTheme};
 use crate::ui_kit::{primary_button, subtle_button_sized};
 use egui::{Align, Color32, FontId, Layout, Pos2, Rect, RichText, Rounding, Shape, Stroke};
 use ide_core::LocaleTable;
@@ -66,17 +66,18 @@ pub fn show_welcome_view(
                 ui.allocate_exact_size(egui::vec2(68.0_f32, 68.0_f32), egui::Sense::hover());
             paint_pyrust_emblem(ui.painter(), emblem_rect, theme);
 
+            let ui_fs = ui_font_size(ui.ctx());
             ui.add_space(16.0_f32);
             ui.label(
                 RichText::new(locale.get("welcome.title"))
-                    .font(FontId::proportional(28.0_f32))
+                    .font(FontId::proportional((ui_fs * 2.0_f32).clamp(24.0_f32, 34.0_f32)))
                     .strong()
                     .color(theme.text_primary),
             );
             ui.add_space(4.0_f32);
             ui.label(
                 RichText::new(format!("v{}  -  Native Rust Python Environment", env!("CARGO_PKG_VERSION")))
-                    .font(FontId::proportional(12.5_f32))
+                    .font(FontId::proportional((ui_fs - 1.0_f32).max(11.5_f32)))
                     .color(theme.text_muted),
             );
 
@@ -84,7 +85,7 @@ pub fn show_welcome_view(
             ui.add(
                 egui::Label::new(
                     RichText::new(locale.get("welcome.description"))
-                        .font(FontId::proportional(13.0_f32))
+                        .font(FontId::proportional(ui_fs))
                         .color(theme.text_muted),
                 )
                 .wrap(),
@@ -140,7 +141,7 @@ pub fn show_welcome_view(
             ui.add_space(28.0_f32);
             ui.label(
                 RichText::new(locale.get("welcome.shortcuts_hint"))
-                    .font(FontId::monospace(11.5_f32))
+                    .font(FontId::monospace((ui_fs - 1.5_f32).max(11.5_f32)))
                     .color(Color32::from_rgba_unmultiplied(
                         theme.text_muted.r(),
                         theme.text_muted.g(),

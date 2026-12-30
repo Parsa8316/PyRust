@@ -407,18 +407,19 @@ fn render_template_sidebar(ui: &mut egui::Ui, state: &mut NewProjectState) {
                             .rect_filled(rect, Rounding::same(5.0_f32), HOVER_BG);
                     }
 
+                    let ui_fs = crate::theme::ui_font_size(ui.ctx());
                     ui.painter().text(
                         Pos2::new(rect.left() + 10.0_f32, rect.top() + 16.0_f32),
                         Align2::LEFT_CENTER,
                         tmpl.display_name(),
-                        FontId::proportional(13.5_f32),
+                        FontId::proportional(ui_fs),
                         TEXT_BRIGHT,
                     );
                     ui.painter().text(
                         Pos2::new(rect.left() + 10.0_f32, rect.top() + 33.0_f32),
                         Align2::LEFT_CENTER,
                         subtitle,
-                        FontId::proportional(11.0_f32),
+                        FontId::proportional((ui_fs - 2.0_f32).max(11.5_f32)),
                         TEXT_MUTED,
                     );
 

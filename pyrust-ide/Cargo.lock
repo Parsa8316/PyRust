@@ -2623,7 +2623,6 @@ version = "0.1.0"
 dependencies = [
  "crossbeam-channel",
  "ide-core",
- "portable-pty",
  "serde_json",
 ]
 

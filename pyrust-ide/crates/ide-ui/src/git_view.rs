@@ -284,7 +284,7 @@ pub fn show_git_view(
                     action = GitViewAction::Fetch;
                 }
                 let pull_label = if snap.summary.behind > 0 {
-                    format!("Pull ↓{}", snap.summary.behind)
+                    format!("Pull -{}", snap.summary.behind)
                 } else {
                     "Pull".to_owned()
                 };
@@ -292,7 +292,7 @@ pub fn show_git_view(
                     action = GitViewAction::Pull;
                 }
                 let push_label = if snap.summary.ahead > 0 {
-                    format!("Push ↑{}", snap.summary.ahead)
+                    format!("Push +{}", snap.summary.ahead)
                 } else {
                     "Push".to_owned()
                 };
@@ -300,7 +300,7 @@ pub fn show_git_view(
                     action = GitViewAction::Push;
                 }
                 let sync_label = if snap.summary.ahead > 0 || snap.summary.behind > 0 {
-                    format!("Sync ↑{} ↓{}", snap.summary.ahead, snap.summary.behind)
+                    format!("Sync +{}/-{}", snap.summary.ahead, snap.summary.behind)
                 } else {
                     "Sync".to_owned()
                 };
@@ -561,7 +561,7 @@ fn render_changes_view(
             let cp_tooltip = if has_remote {
                 "Commit and immediately push to remote"
             } else {
-                "No remote configured — use Publish to GitHub"
+                "No remote configured - use Publish to GitHub"
             };
             if has_remote {
                 if subtle_button_sized(

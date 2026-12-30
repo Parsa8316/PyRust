@@ -683,11 +683,12 @@ impl ProjectTree {
             let row_w = ui.available_width().max(120.0_f32);
             let (rect, _) = ui.allocate_exact_size(egui::vec2(row_w, ROW_HEIGHT), Sense::hover());
             let x = rect.left() + 8.0_f32 + depth as f32 * INDENT_STEP;
+            let ui_fs = crate::theme::ui_font_size(ui.ctx());
             ui.painter().text(
                 Pos2::new(x, rect.center().y),
                 egui::Align2::LEFT_CENTER,
                 "(empty)",
-                egui::FontId::proportional(12.5_f32),
+                egui::FontId::proportional((ui_fs - 1.0_f32).max(11.5_f32)),
                 theme.text_muted,
             );
             return;
@@ -780,9 +781,10 @@ impl ProjectTree {
             }
 
             // Draw chevron + optional vector icon + optional type badge + name.
+            let ui_fs = crate::theme::ui_font_size(ui.ctx());
             let base_x = rect.left() + 8.0_f32 + depth as f32 * INDENT_STEP;
-            let text_font = egui::FontId::proportional(13.0_f32);
-            let mono_font = egui::FontId::monospace(11.0_f32);
+            let text_font = egui::FontId::proportional((ui_fs - 0.5_f32).max(12.0_f32));
+            let mono_font = egui::FontId::monospace((ui_fs - 2.0_f32).max(11.0_f32));
             let show_icon = matches!(
                 rctx.file_label_display,
                 FileLabelDisplayMode::IconAndType | FileLabelDisplayMode::IconOnly

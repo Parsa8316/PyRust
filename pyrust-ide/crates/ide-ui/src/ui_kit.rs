@@ -4,6 +4,16 @@ use egui::{Color32, CursorIcon, FontId, RichText, Rounding, Stroke, Vec2};
 const TOOLBAR_PAD: Vec2 = Vec2::new(8.0_f32, 3.5_f32);
 const PRIMARY_PAD: Vec2 = Vec2::new(12.0_f32, 5.0_f32);
 
+fn button_font(ui: &egui::Ui, delta: f32) -> FontId {
+    let base = ui
+        .style()
+        .text_styles
+        .get(&egui::TextStyle::Button)
+        .map(|f| f.size)
+        .unwrap_or(14.0_f32);
+    FontId::proportional((base + delta).max(11.0_f32))
+}
+
 fn blend_towards(base: Color32, target: Color32, t: f32) -> Color32 {
     let t = t.clamp(0.0_f32, 1.0_f32);
     let mix = |a: u8, b: u8| -> u8 {
@@ -76,7 +86,7 @@ pub fn ghost_button_colored(
     } else {
         color.unwrap_or(theme.text_primary)
     };
-    let font = FontId::proportional(12.0_f32);
+    let font = button_font(ui, -1.0_f32);
     let galley = ui.painter().layout_no_wrap(text, font, fg);
     let desired = egui::vec2(
         galley.size().x + TOOLBAR_PAD.x * 2.0_f32,
@@ -137,7 +147,7 @@ pub fn subtle_button_sized(
             130,
         )
     };
-    let font = FontId::proportional(12.2_f32);
+    let font = button_font(ui, -0.5_f32);
     let galley = ui.painter().layout_no_wrap(text, font, fg);
     let desired = egui::vec2(
         (galley.size().x + PRIMARY_PAD.x * 2.0_f32).max(min_size.x),
@@ -203,7 +213,7 @@ pub fn primary_button(
             150,
         )
     };
-    let font = FontId::proportional(12.3_f32);
+    let font = button_font(ui, -0.5_f32);
     let galley = ui.painter().layout_no_wrap(text, font, fg);
     let desired = egui::vec2(
         (galley.size().x + PRIMARY_PAD.x * 2.0_f32).max(min_size.x),
@@ -298,7 +308,7 @@ fn danger_button_inner(
         theme.text_muted.b(),
         130,
     );
-    let desired_font = FontId::proportional(12.2_f32);
+    let desired_font = button_font(ui, -0.5_f32);
     let tmp_galley = ui
         .painter()
         .layout_no_wrap(text.clone(), desired_font.clone(), fg_idle);
@@ -378,7 +388,7 @@ pub fn segmented_tab(
     } else {
         theme.text_muted
     };
-    let font = FontId::proportional(12.2_f32);
+    let font = button_font(ui, -0.8_f32);
     let galley = ui.painter().layout_no_wrap(text, font, fg);
     let desired = egui::vec2(
         galley.size().x + 18.0_f32,

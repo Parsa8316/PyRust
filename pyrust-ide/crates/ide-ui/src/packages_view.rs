@@ -552,10 +552,11 @@ pub fn show_packages_view(
                                     row_rect.bottom(),
                                 ),
                             );
+                            let ui_fs = crate::theme::ui_font_size(ui.ctx());
                             let mut painter = ui.painter().with_clip_rect(text_clip);
                             let name_galley = painter.layout_no_wrap(
                                 pkg.name.clone(),
-                                FontId::proportional(12.5_f32),
+                                FontId::proportional((ui_fs - 0.8_f32).max(11.5_f32)),
                                 TEXT_BRIGHT,
                             );
                             let name_w = name_galley.size().x;
@@ -572,7 +573,7 @@ pub fn show_packages_view(
                             if pkg.is_editable {
                                 let ed_galley = painter.layout_no_wrap(
                                     "[editable]".to_owned(),
-                                    FontId::monospace(10.5_f32),
+                                    FontId::monospace((ui_fs - 2.5_f32).max(11.0_f32)),
                                     TEXT_MUTED,
                                 );
                                 let ew = ed_galley.size().x;
@@ -586,7 +587,7 @@ pub fn show_packages_view(
 
                             let ver_galley = painter.layout_no_wrap(
                                 pkg.version.clone(),
-                                FontId::monospace(11.5_f32),
+                                FontId::monospace((ui_fs - 1.5_f32).max(11.5_f32)),
                                 TEXT_MUTED,
                             );
                             let vw = ver_galley.size().x;
@@ -602,7 +603,7 @@ pub fn show_packages_view(
                                     Pos2::new(x, row_rect.center().y),
                                     egui::Align2::LEFT_CENTER,
                                     format!("-> {latest}"),
-                                    FontId::monospace(11.0_f32),
+                                    FontId::monospace((ui_fs - 2.0_f32).max(11.5_f32)),
                                     WARN_TEXT,
                                 );
                             }

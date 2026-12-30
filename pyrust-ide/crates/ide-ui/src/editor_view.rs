@@ -1032,10 +1032,10 @@ fn show_find_bar(
                             state.focus_query = false;
                         }
                         bar_has_focus |= query.has_focus();
-                        if ui.small_button("↑").clicked() {
+                        if ui.small_button("Prev").clicked() {
                             navigate = -1;
                         }
-                        if ui.small_button("↓").clicked() {
+                        if ui.small_button("Next").clicked() {
                             navigate = 1;
                         }
                         let count = if state.matches.is_empty() {

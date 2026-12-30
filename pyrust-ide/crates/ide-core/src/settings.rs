@@ -100,6 +100,10 @@ pub enum AutoSaveMode {
     },
 }
 
+fn default_ui_font_size() -> f32 {
+    14.0
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct IdeSettings {
@@ -110,6 +114,8 @@ pub struct IdeSettings {
     pub ui_language: UiLanguage,
     pub persian_font_enabled: bool,
     pub editor_font_family: String,
+    #[serde(default = "default_ui_font_size")]
+    pub ui_font_size: f32,
     pub editor_font_size: f32,
     pub terminal_font_size: f32,
     pub line_height_multiplier: f32,
@@ -146,6 +152,7 @@ impl Default for IdeSettings {
             ui_language: UiLanguage::English,
             persian_font_enabled: true,
             editor_font_family: "Auto".to_owned(),
+            ui_font_size: default_ui_font_size(),
             editor_font_size: 14.5,
             terminal_font_size: 13.5,
             line_height_multiplier: 1.48,
@@ -173,6 +180,7 @@ impl Default for IdeSettings {
 
 impl IdeSettings {
     pub fn sanitized(mut self) -> Self {
+        self.ui_font_size = self.ui_font_size.clamp(11.0, 20.0);
         self.editor_font_size = self.editor_font_size.clamp(10.0, 28.0);
         self.terminal_font_size = self.terminal_font_size.clamp(10.0, 24.0);
         self.line_height_multiplier = self.line_height_multiplier.clamp(1.2, 1.9);
@@ -454,6 +462,7 @@ mod tests {
         fs::write(&path, r#"{"theme": "NordDark"}"#).unwrap();
         let partial = load_settings_from_path(&path);
         assert_eq!(partial.theme, ThemeId::NordDark);
+        assert_eq!(partial.ui_font_size, 14.0);
         assert_eq!(partial.editor_font_size, 14.5);
         assert_eq!(partial.tab_size, 4);
         assert_eq!(partial.file_label_display, FileLabelDisplayMode::IconAndType);
@@ -501,6 +510,26 @@ mod tests {
         // Corrupt JSON falls back cleanly to defaults
         fs::write(&path, "{not valid json").unwrap();
         assert_eq!(load_settings_from_path(&path), IdeSettings::default());
+
+        // `ui_font_size` clamps to [11.0, 20.0]
+        save_settings_to_path(
+            &path,
+            &IdeSettings {
+                ui_font_size: 6.0,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(load_settings_from_path(&path).ui_font_size, 11.0);
+        save_settings_to_path(
+            &path,
+            &IdeSettings {
+                ui_font_size: 30.0,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(load_settings_from_path(&path).ui_font_size, 20.0);
 
         let _ = fs::remove_dir_all(&dir);
     }

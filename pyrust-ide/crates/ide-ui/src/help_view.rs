@@ -1,5 +1,5 @@
 use crate::icons::close_icon_button;
-use crate::theme::IdeTheme;
+use crate::theme::{ui_font_size, IdeTheme};
 use crate::ui_kit::primary_button;
 use egui::{Align, Color32, FontId, Id, Key, Layout, Margin, Order, Rect, RichText, Rounding, Sense, Stroke};
 use ide_core::IconPackMeta;
@@ -25,8 +25,9 @@ pub fn show_panels_help_modal(
     theme: &IdeTheme,
 ) -> PanelsHelpAction {
     let screen = ctx.screen_rect();
-    let modal_w = (screen.width() - 48.0_f32).clamp(360.0_f32, 500.0_f32);
-    let modal_h = (screen.height() - 48.0_f32).clamp(260.0_f32, 320.0_f32);
+    let ui_fs = ui_font_size(ctx);
+    let modal_w = (screen.width() - 48.0_f32).clamp(400.0_f32, 560.0_f32);
+    let modal_h = (screen.height() - 48.0_f32).clamp(290.0_f32, 410.0_f32);
     let card_rect = Rect::from_center_size(screen.center(), egui::vec2(modal_w, modal_h));
 
     let just_opened = state.just_opened;
@@ -87,7 +88,7 @@ pub fn show_panels_help_modal(
                             ui.horizontal(|ui| {
                                 ui.label(
                                     RichText::new("How to Reopen Closed Panels")
-                                        .font(FontId::proportional(15.0_f32))
+                                        .font(FontId::proportional(ui_fs + 3.0_f32))
                                         .strong()
                                         .color(theme.text_primary),
                                 );
@@ -122,14 +123,12 @@ pub fn show_panels_help_modal(
                             for (heading, desc) in rows {
                                 ui.label(
                                     RichText::new(*heading)
-                                        .small()
                                         .strong()
                                         .color(theme.accent),
                                 );
                                 ui.add(
                                     egui::Label::new(
                                         RichText::new(*desc)
-                                            .small()
                                             .color(theme.text_primary),
                                     )
                                     .wrap(),
@@ -189,8 +188,9 @@ pub fn show_about_licenses_modal(
     theme: &IdeTheme,
 ) -> AboutLicensesAction {
     let screen = ctx.screen_rect();
-    let modal_w = (screen.width() - 48.0_f32).clamp(420.0_f32, 640.0_f32);
-    let modal_h = (screen.height() - 48.0_f32).clamp(320.0_f32, 520.0_f32);
+    let ui_fs = ui_font_size(ctx);
+    let modal_w = (screen.width() - 48.0_f32).clamp(460.0_f32, 700.0_f32);
+    let modal_h = (screen.height() - 48.0_f32).clamp(360.0_f32, 580.0_f32);
     let card_rect = Rect::from_center_size(screen.center(), egui::vec2(modal_w, modal_h));
 
     let just_opened = state.just_opened;
@@ -252,7 +252,7 @@ pub fn show_about_licenses_modal(
                             ui.horizontal(|ui| {
                                 ui.label(
                                     RichText::new("About PyRust IDE & Licenses")
-                                        .font(FontId::proportional(15.5_f32))
+                                        .font(FontId::proportional(ui_fs + 3.5_f32))
                                         .strong()
                                         .color(theme.text_primary),
                                 );
@@ -284,7 +284,6 @@ pub fn show_about_licenses_modal(
                                             RichText::new(
                                                 "Native Rust Python IDE built with eframe/egui, tree-sitter, ropey, gix, ripgrep crates, portable-pty, zip, and resvg.",
                                             )
-                                            .small()
                                             .color(theme.text_muted),
                                         )
                                         .wrap(),
@@ -293,7 +292,6 @@ pub fn show_about_licenses_modal(
 
                                     ui.label(
                                         RichText::new("Core Open-Source Components")
-                                            .small()
                                             .strong()
                                             .color(theme.accent),
                                     );
@@ -303,12 +301,11 @@ pub fn show_about_licenses_modal(
                                         "tree-sitter 0.24 / tree-sitter-python 0.23 (MIT)",
                                         "resvg 0.45 / usvg / tiny-skia (Apache-2.0 OR MIT)",
                                         "zip 9.10 pure-Rust deflate (MIT)",
-                                        "Vazirmatn Font (optional download): SIL OFL 1.1 -- Saber Rastikerdar",
+                                        "Vazirmatn Font (optional download): SIL OFL 1.1 - Saber Rastikerdar",
                                     ] {
                                         ui.add(
                                             egui::Label::new(
                                                 RichText::new(line)
-                                                    .small()
                                                     .color(theme.text_primary),
                                             )
                                             .wrap(),
@@ -318,7 +315,6 @@ pub fn show_about_licenses_modal(
                                     ui.add_space(12.0_f32);
                                     ui.label(
                                         RichText::new("Imported Icon Packs")
-                                            .small()
                                             .strong()
                                             .color(theme.accent),
                                     );
@@ -329,7 +325,6 @@ pub fn show_about_licenses_modal(
                                                 RichText::new(
                                                     "No external icon packs imported yet. Using built-in vector icons.",
                                                 )
-                                                .small()
                                                 .color(theme.text_muted),
                                             )
                                             .wrap(),
@@ -338,9 +333,9 @@ pub fn show_about_licenses_modal(
                                         ui.add(
                                             egui::Label::new(
                                                 RichText::new(
-                                                    "Tip: Import vscode-icons-master.zip in Settings -> Appearance & Theme. Attribution for vscode-icons: CC BY-SA 4.0 (icons) / MIT (code) -- Copyright The vscode-icons Contributors.",
+                                                    "Tip: Import vscode-icons-master.zip in Settings -> Appearance & Theme. Attribution for vscode-icons: CC BY-SA 4.0 (icons) / MIT (code) - Copyright The vscode-icons Contributors.",
                                                 )
-                                                .small()
+                                                .font(FontId::proportional((ui_fs - 1.0_f32).max(11.5_f32)))
                                                 .color(theme.text_muted),
                                             )
                                             .wrap(),
@@ -351,7 +346,7 @@ pub fn show_about_licenses_modal(
                                                 .fill(theme.panel_bg)
                                                 .stroke(Stroke::new(1.0_f32, theme.divider))
                                                 .rounding(Rounding::same(5.0_f32))
-                                                .inner_margin(Margin::same(8.0_f32))
+                                                .inner_margin(Margin::same(10.0_f32))
                                                 .show(ui, |ui| {
                                                     ui.set_width((content_w - 28.0_f32).max(160.0_f32));
                                                     ui.label(
@@ -365,7 +360,6 @@ pub fn show_about_licenses_modal(
                                                     ui.add(
                                                         egui::Label::new(
                                                             RichText::new(&pack.license)
-                                                                .small()
                                                                 .color(theme.text_muted),
                                                         )
                                                         .wrap(),
@@ -374,8 +368,7 @@ pub fn show_about_licenses_modal(
                                                         ui.add(
                                                             egui::Label::new(
                                                                 RichText::new(&pack.source_url)
-                                                                    .small()
-                                                                    .monospace()
+                                                                    .font(FontId::monospace((ui_fs - 1.0_f32).max(11.5_f32)))
                                                                     .color(theme.accent),
                                                             )
                                                             .wrap(),
@@ -389,8 +382,7 @@ pub fn show_about_licenses_modal(
                                                             ui.add(
                                                                 egui::Label::new(
                                                                     RichText::new(preview)
-                                                                        .small()
-                                                                        .monospace()
+                                                                        .font(FontId::monospace((ui_fs - 1.5_f32).max(11.0_f32)))
                                                                         .color(theme.text_muted),
                                                                 )
                                                                 .wrap(),

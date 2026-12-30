@@ -548,7 +548,16 @@ fn light_ansi_palette() -> [Color32; 16] {
     ]
 }
 
-pub fn apply_theme_to_egui(ctx: &egui::Context, theme: &IdeTheme) {
+pub fn ui_font_size(ctx: &egui::Context) -> f32 {
+    ctx.style()
+        .text_styles
+        .get(&egui::TextStyle::Body)
+        .map(|f| f.size)
+        .unwrap_or(14.0_f32)
+}
+
+pub fn apply_theme_to_egui(ctx: &egui::Context, theme: &IdeTheme, ui_font_size: f32) {
+    let ui_font_size = ui_font_size.clamp(11.0_f32, 20.0_f32);
     let mut visuals = if theme.is_light {
         Visuals::light()
     } else {
@@ -625,9 +634,29 @@ pub fn apply_theme_to_egui(ctx: &egui::Context, theme: &IdeTheme) {
 
     ctx.set_visuals(visuals);
     ctx.style_mut(|style| {
+        style.text_styles.insert(
+            egui::TextStyle::Body,
+            egui::FontId::proportional(ui_font_size),
+        );
+        style.text_styles.insert(
+            egui::TextStyle::Button,
+            egui::FontId::proportional(ui_font_size),
+        );
+        style.text_styles.insert(
+            egui::TextStyle::Small,
+            egui::FontId::proportional((ui_font_size - 1.5_f32).max(11.0_f32)),
+        );
+        style.text_styles.insert(
+            egui::TextStyle::Heading,
+            egui::FontId::proportional(ui_font_size + 4.5_f32),
+        );
+        style.text_styles.insert(
+            egui::TextStyle::Monospace,
+            egui::FontId::monospace((ui_font_size - 0.5_f32).max(11.0_f32)),
+        );
         style.spacing.button_padding = egui::vec2(8.0_f32, 4.0_f32);
         style.spacing.combo_height = 240.0_f32;
-        style.spacing.interact_size.y = 22.0_f32;
+        style.spacing.interact_size.y = (ui_font_size + 8.0_f32).max(22.0_f32);
         style.spacing.menu_margin = egui::Margin::same(6.0_f32);
     });
 }

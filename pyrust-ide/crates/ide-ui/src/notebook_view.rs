@@ -43,7 +43,7 @@ pub fn show_notebook_editor(
         .inner_margin(egui::Margin::symmetric(10.0, 6.0))
         .show(ui, |ui| {
             ui.horizontal(|ui| {
-                if ui.small_button("▶ Run All").clicked() {
+                if ui.small_button("Run All").clicked() {
                     action = Some(NotebookAction::RunAll);
                 }
                 if ui.small_button("Restart Kernel").clicked() {
@@ -135,7 +135,7 @@ pub fn show_notebook_editor(
                                 ui.horizontal(|ui| {
                                     if cell.kind == CellKind::Code {
                                         if ui
-                                            .small_button(if cell.running { "..." } else { "▶" })
+                                            .small_button(if cell.running { "..." } else { "Run" })
                                             .on_hover_text("Run cell (Shift+Enter)")
                                             .clicked()
                                         {
