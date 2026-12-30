@@ -20,6 +20,9 @@ use crate::help_view::{
 use crate::icons::{icon_button, ToolIcon};
 use crate::new_project::{show_new_project_modal, EnvMode, NewProjectAction, NewProjectState};
 use crate::notebook_view::NotebookAction;
+use crate::notifications::{
+    NotificationAction, NotificationKind, NotificationManager, TriggeredNotification,
+};
 use crate::packages_view::{
     show_packages_confirm_modal, PackagesConfirmAction, PackagesConfirmState, PackagesPanelState,
     PackagesViewAction,
@@ -46,15 +49,17 @@ use crossbeam_channel::{Receiver, Sender};
 use egui::{Color32, RichText};
 use egui_dock::{DockArea, DockState, Style};
 use ide_core::{
-    config_dir, copy_entry, create_file, create_folder, delete_custom_font, delete_custom_theme,
-    delete_entry, delete_icon_pack, download_persian_pack, export_theme_json, import_font_file,
-    import_icon_pack_folder, import_icon_pack_zip, is_same_or_descendant, list_custom_fonts,
-    list_custom_themes, list_icon_packs, load_session, load_settings, locales_dir, move_entry,
-    packs_dir, rename_entry, reveal_in_file_manager, save_session, save_settings,
-    validate_and_import_theme, AutoSaveMode, BackendCommand, BackendEvent, CustomFontInfo,
-    CustomThemeFile, DefinitionLocation, Diagnostic, GitChangeKind, GitCommand, GitEvent,
-    GitSnapshot, GutterDiffMark, IconPackMeta, IdeSession, IdeSettings, InterpreterEnv,
-    LocaleTable, PersianPackResult, QuickOpenMode, UiLanguage, WelcomeTabMode, WorkspaceSession,
+    check_latest_release_async, config_dir, copy_entry, create_file, create_folder,
+    delete_custom_font, delete_custom_theme, delete_entry, delete_icon_pack,
+    download_persian_pack, export_theme_json, import_font_file, import_icon_pack_folder,
+    import_icon_pack_zip, is_same_or_descendant, list_custom_fonts, list_custom_themes,
+    list_icon_packs, load_session, load_settings, locales_dir, move_entry, packs_dir,
+    rename_entry, reveal_in_file_manager, save_session, save_settings, validate_and_import_theme,
+    AutoSaveMode, BackendCommand, BackendEvent, CustomFontInfo, CustomThemeFile,
+    DefinitionLocation, Diagnostic, GitChangeKind, GitCommand, GitEvent, GitSnapshot,
+    GutterDiffMark, IconPackMeta, IdeSession, IdeSettings, InterpreterEnv, LocaleTable,
+    PersianPackResult, QuickOpenMode, UiLanguage, UpdateCheckResult, WelcomeTabMode,
+    WorkspaceSession, APP_VERSION, GITHUB_RELEASES_API_URL, PROJECT_GITHUB_URL,
 };
 use ide_debug::{
     breakpoint_path_key, DebugCommand, DebugEvent, DebugSession, DebugState, OutputCategory,
@@ -141,6 +146,11 @@ pub struct PyRustApp {
     persian_download_running: bool,
     persian_download_status: Option<String>,
     persian_rx: Option<Receiver<Result<PersianPackResult, String>>>,
+    notifications: NotificationManager,
+    update_rx: Option<Receiver<UpdateCheckResult>>,
+    checking_updates: bool,
+    update_check_manual: bool,
+    update_urls: HashMap<u64, String>,
     pending_restore_interpreter: Option<PathBuf>,
     pending_restore_run_config: Option<String>,
     last_dirty_edit_at: Option<Instant>,
@@ -326,6 +336,11 @@ impl PyRustApp {
             persian_download_running: false,
             persian_download_status: None,
             persian_rx: None,
+            notifications: NotificationManager::new(),
+            update_rx: None,
+            checking_updates: false,
+            update_check_manual: false,
+            update_urls: HashMap::new(),
             theme,
             settings,
             session,
@@ -371,6 +386,12 @@ impl PyRustApp {
         app.packages_state.use_uv = app.uv_available && app.settings.use_uv_when_available;
         app.apply_pending_run_config();
         app.restore_workspace_session(saved_ws.as_ref(), app.settings.restore_open_tabs, true);
+        if app.settings.notifications_enabled && app.settings.notify_star_prompt {
+            app.push_star_notification();
+        }
+        if app.settings.notifications_enabled && app.settings.notify_updates {
+            app.trigger_update_check(false);
+        }
         app
     }
 
@@ -401,6 +422,101 @@ impl PyRustApp {
         self.locale =
             LocaleTable::load_with_locales_dir(self.settings.ui_language, &locales_dir());
         self.applied_ui_language = self.settings.ui_language;
+    }
+
+    fn push_star_notification(&mut self) {
+        self.notifications.push(
+            NotificationKind::StarPrompt,
+            "Enjoying PyRust IDE?",
+            "Support PyRust by giving the project a star on GitHub!",
+            vec![
+                NotificationAction::primary("ok", "OK"),
+                NotificationAction::subtle("no", "No"),
+                NotificationAction::ghost("never", "Don't show again"),
+            ],
+        );
+    }
+
+    fn push_update_notification(&mut self, tag: &str, html_url: String) {
+        let id = self.notifications.push(
+            NotificationKind::Update,
+            format!("Update Available ({tag})"),
+            "A newer version of PyRust IDE is available on GitHub.",
+            vec![
+                NotificationAction::primary("ok", "OK"),
+                NotificationAction::subtle("no", "No"),
+                NotificationAction::ghost("never", "Don't show again"),
+            ],
+        );
+        self.update_urls.insert(id, html_url);
+    }
+
+    fn trigger_update_check(&mut self, manual: bool) {
+        if self.checking_updates {
+            return;
+        }
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        self.update_rx = Some(rx);
+        self.checking_updates = true;
+        self.update_check_manual = manual;
+        let repaint = Arc::clone(&self.repaint);
+        if manual {
+            self.status_text = "Checking GitHub for updates...".to_owned();
+        }
+        check_latest_release_async(
+            APP_VERSION.to_owned(),
+            GITHUB_RELEASES_API_URL.to_owned(),
+            PROJECT_GITHUB_URL.to_owned(),
+            move |res| {
+                let _ = tx.send(res);
+            },
+            move || repaint(),
+        );
+    }
+
+    fn handle_notification_event(&mut self, ev: TriggeredNotification) {
+        let TriggeredNotification {
+            id,
+            kind,
+            action_id,
+        } = ev;
+        self.notifications.dismiss(id);
+        let release_url = self.update_urls.remove(&id);
+
+        let Some(action) = action_id else {
+            return;
+        };
+
+        match kind {
+            NotificationKind::StarPrompt => match action.as_str() {
+                "ok" => {
+                    if let Err(err) = open_url_in_browser(PROJECT_GITHUB_URL) {
+                        self.status_text = format!("Cannot open browser: {err}");
+                    }
+                    self.settings.notify_star_prompt = false;
+                    let _ = save_settings(&self.settings);
+                }
+                "never" => {
+                    self.settings.notify_star_prompt = false;
+                    let _ = save_settings(&self.settings);
+                }
+                _ => {}
+            },
+            NotificationKind::Update => match action.as_str() {
+                "ok" => {
+                    let url = release_url.as_deref().unwrap_or(PROJECT_GITHUB_URL);
+                    if let Err(err) = open_url_in_browser(url) {
+                        self.status_text = format!("Cannot open browser: {err}");
+                    }
+                }
+                "never" => {
+                    self.settings.notify_updates = false;
+                    let _ = save_settings(&self.settings);
+                }
+                _ => {}
+            },
+            NotificationKind::Info | NotificationKind::Success | NotificationKind::Warning => {}
+        }
     }
 
     fn apply_live_settings(&mut self, ctx: &egui::Context) {
@@ -2415,6 +2531,55 @@ impl PyRustApp {
                 }
             }
         }
+
+        let finished_update = self
+            .update_rx
+            .as_ref()
+            .and_then(|rx| rx.try_recv().ok());
+        if let Some(res) = finished_update {
+            self.update_rx = None;
+            self.checking_updates = false;
+            let manual = self.update_check_manual;
+            self.update_check_manual = false;
+            match res {
+                UpdateCheckResult::UpdateAvailable(info) => {
+                    if manual || (self.settings.notifications_enabled && self.settings.notify_updates)
+                    {
+                        self.push_update_notification(&info.tag_name, info.html_url);
+                        if manual {
+                            self.status_text = format!(
+                                "Update available: {} (close dialogs to view toast)",
+                                info.tag_name
+                            );
+                        }
+                    }
+                }
+                UpdateCheckResult::UpToDate(ver) => {
+                    if manual {
+                        let msg = format!("You're up to date (v{ver}).");
+                        self.status_text = msg.clone();
+                        self.notifications.push(
+                            NotificationKind::Success,
+                            "Up to Date",
+                            msg,
+                            vec![NotificationAction::primary("ok", "OK")],
+                        );
+                    }
+                }
+                UpdateCheckResult::Error(err) => {
+                    if manual {
+                        let msg = format!("Unable to check for updates: {err}");
+                        self.status_text = msg.clone();
+                        self.notifications.push(
+                            NotificationKind::Warning,
+                            "Update Check Failed",
+                            "Could not reach GitHub releases. Check your internet connection and try again.",
+                            vec![NotificationAction::primary("ok", "OK")],
+                        );
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -2915,6 +3080,7 @@ impl eframe::App for PyRustApp {
                     .pack_feedback
                     .as_ref()
                     .map(|(ok, msg)| (*ok, msg.as_str())),
+                checking_updates: self.checking_updates,
             };
             let sm_action = show_settings_modal(
                 ctx,
@@ -3169,6 +3335,23 @@ impl eframe::App for PyRustApp {
                     }
                     self.settings_modal = Some(sm_state);
                 }
+                SettingsModalAction::CheckForUpdates => {
+                    self.trigger_update_check(true);
+                    self.settings_modal = Some(sm_state);
+                }
+                SettingsModalAction::PreviewNotification => {
+                    self.push_star_notification();
+                    self.status_text =
+                        "Notification preview queued (close Settings to view).".to_owned();
+                    self.settings_modal = Some(sm_state);
+                }
+                SettingsModalAction::OpenAbout => {
+                    self.settings = sm_state.draft.sanitized();
+                    self.apply_live_settings(ctx);
+                    let _ = save_settings(&self.settings);
+                    self.about_licenses = Some(AboutLicensesState::open());
+                    ctx.request_repaint();
+                }
             }
         }
 
@@ -3185,15 +3368,31 @@ impl eframe::App for PyRustApp {
             }
         }
 
-        // Render About & Licenses modal BEFORE DockArea with single-area z-order safety.
+        // Render About PyRust IDE modal BEFORE DockArea with single-area z-order safety.
         if let Some(mut about_state) = self.about_licenses.take() {
-            match show_about_licenses_modal(ctx, &mut about_state, &self.icon_packs, &self.theme) {
+            match show_about_licenses_modal(
+                ctx,
+                &mut about_state,
+                &self.icon_packs,
+                self.checking_updates,
+                &self.theme,
+            ) {
                 AboutLicensesAction::None => {
                     self.about_licenses = Some(about_state);
                 }
                 AboutLicensesAction::Close => {
                     self.pending_focus_doc = self.active_doc_id;
                     ctx.request_repaint();
+                }
+                AboutLicensesAction::OpenUrl(url) => {
+                    if let Err(err) = open_url_in_browser(&url) {
+                        self.status_text = format!("Cannot open browser: {err}");
+                    }
+                    self.about_licenses = Some(about_state);
+                }
+                AboutLicensesAction::CheckForUpdates => {
+                    self.trigger_update_check(true);
+                    self.about_licenses = Some(about_state);
                 }
             }
         }
@@ -4304,6 +4503,13 @@ impl eframe::App for PyRustApp {
                 }
             }
         }
+        if let Some(ev) =
+            self.notifications
+                .show_toasts(ctx, &self.theme, 26.0_f32, modal_open)
+        {
+            self.handle_notification_event(ev);
+        }
+
         self.was_window_focused = window_focused;
     }
 

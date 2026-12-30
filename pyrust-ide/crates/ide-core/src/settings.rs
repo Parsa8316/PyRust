@@ -104,6 +104,10 @@ fn default_ui_font_size() -> f32 {
     14.0
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct IdeSettings {
@@ -141,6 +145,14 @@ pub struct IdeSettings {
     pub reopen_last_workspace: bool,
     pub restore_open_tabs: bool,
     pub default_projects_dir: Option<PathBuf>,
+
+    // Notifications
+    #[serde(default = "default_true")]
+    pub notifications_enabled: bool,
+    #[serde(default = "default_true")]
+    pub notify_updates: bool,
+    #[serde(default = "default_true")]
+    pub notify_star_prompt: bool,
 }
 
 impl Default for IdeSettings {
@@ -174,6 +186,9 @@ impl Default for IdeSettings {
             reopen_last_workspace: true,
             restore_open_tabs: true,
             default_projects_dir: None,
+            notifications_enabled: true,
+            notify_updates: true,
+            notify_star_prompt: true,
         }
     }
 }
@@ -464,6 +479,9 @@ mod tests {
         assert_eq!(partial.theme, ThemeId::NordDark);
         assert_eq!(partial.ui_font_size, 14.0);
         assert_eq!(partial.editor_font_size, 14.5);
+        assert!(partial.notifications_enabled);
+        assert!(partial.notify_updates);
+        assert!(partial.notify_star_prompt);
         assert_eq!(partial.tab_size, 4);
         assert_eq!(partial.file_label_display, FileLabelDisplayMode::IconAndType);
         assert_eq!(partial.welcome_tab_mode, WelcomeTabMode::ShowWithoutHeader);
@@ -530,6 +548,22 @@ mod tests {
         )
         .unwrap();
         assert_eq!(load_settings_from_path(&path).ui_font_size, 20.0);
+
+        // Notification preferences roundtrip cleanly
+        save_settings_to_path(
+            &path,
+            &IdeSettings {
+                notifications_enabled: false,
+                notify_updates: false,
+                notify_star_prompt: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let notif_loaded = load_settings_from_path(&path);
+        assert!(!notif_loaded.notifications_enabled);
+        assert!(!notif_loaded.notify_updates);
+        assert!(!notif_loaded.notify_star_prompt);
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -155,7 +155,7 @@ pub fn show_welcome_view(
     action
 }
 
-fn paint_pyrust_emblem(painter: &egui::Painter, rect: Rect, theme: &IdeTheme) {
+pub(crate) fn paint_pyrust_emblem(painter: &egui::Painter, rect: Rect, theme: &IdeTheme) {
     let s = rect.width().min(rect.height());
     let r = Rect::from_center_size(rect.center(), egui::vec2(s, s));
     let px = |fx: f32, fy: f32| Pos2::new(r.left() + fx * s, r.top() + fy * s);

@@ -67,7 +67,7 @@ const DICTIONARY: &[(&str, &str, &str)] = &[
     ("menu.reset_layout", "Reset Default Layout", "بازنشانی چیدمان پیش‌فرض"),
     ("menu.panels_help", "How to Reopen Closed Panels...", "راهنمای بازگردانی پنل‌ها..."),
     ("menu.keymap", "Keyboard Shortcuts (Keymap)", "میانبرهای صفحه‌کلید"),
-    ("menu.about_licenses", "About & Licenses...", "درباره و مجوزها..."),
+    ("menu.about_licenses", "About PyRust IDE...", "درباره PyRust IDE..."),
     // Dock tab titles
     ("tab.project", "Project", "پروژه"),
     ("tab.run", "Run", "اجرا"),
@@ -100,7 +100,9 @@ const DICTIONARY: &[(&str, &str, &str)] = &[
     ("settings.cat.editor", "Editor", "ویرایشگر"),
     ("settings.cat.python_tools", "Python & Tools", "پایتون و ابزارها"),
     ("settings.cat.language_packs", "Language & Packs", "زبان و بسته‌ها"),
+    ("settings.cat.notifications", "Notifications", "اعلان‌ها"),
     ("settings.cat.keymap", "Keymap", "میانبرها"),
+    ("settings.about_btn", "About PyRust IDE...", "درباره PyRust IDE..."),
     ("settings.save_close", "Save & Close", "ذخیره و بستن"),
     ("settings.cancel", "Cancel", "انصراف"),
     (

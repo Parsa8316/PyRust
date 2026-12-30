@@ -8,6 +8,7 @@ mod help_view;
 mod icons;
 mod new_project;
 mod notebook_view;
+mod notifications;
 mod packages_view;
 mod project_tree;
 mod quick_open;

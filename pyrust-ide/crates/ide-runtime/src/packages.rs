@@ -1839,7 +1839,8 @@ mod tests {
                         break;
                     }
                     Ok(_) => {}
-                    Err(_) => break,
+                    Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
+                    Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
                 }
             }
             assert_eq!(pip_finished, Some(true), "pip --version must finish without stalling");

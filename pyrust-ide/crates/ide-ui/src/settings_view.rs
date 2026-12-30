@@ -22,6 +22,7 @@ pub enum SettingsCategory {
     Editor,
     PythonTools,
     LanguagePacks,
+    Notifications,
     Keymap,
 }
 
@@ -31,6 +32,7 @@ impl SettingsCategory {
         Self::Editor,
         Self::PythonTools,
         Self::LanguagePacks,
+        Self::Notifications,
         Self::Keymap,
     ];
 
@@ -40,6 +42,7 @@ impl SettingsCategory {
             Self::Editor => locale.get("settings.cat.editor"),
             Self::PythonTools => locale.get("settings.cat.python_tools"),
             Self::LanguagePacks => locale.get("settings.cat.language_packs"),
+            Self::Notifications => locale.get("settings.cat.notifications"),
             Self::Keymap => locale.get("settings.cat.keymap"),
         }
     }
@@ -53,6 +56,7 @@ pub struct SettingsPacksView<'a> {
     pub persian_downloading: bool,
     pub persian_status: Option<&'a str>,
     pub pack_feedback: Option<(bool, &'a str)>,
+    pub checking_updates: bool,
 }
 
 pub struct SettingsModalState {
@@ -98,6 +102,9 @@ pub enum SettingsModalAction {
     DeleteIconPack(String),
     DownloadPersianPack,
     OpenPacksFolder,
+    CheckForUpdates,
+    PreviewNotification,
+    OpenAbout,
 }
 
 fn should_close_on_outside_click(
@@ -388,6 +395,22 @@ pub fn show_settings_modal(
                                                     }
                                                     ui.add_space(6.0_f32);
                                                 }
+                                                ui.with_layout(
+                                                    Layout::bottom_up(Align::Min),
+                                                    |ui| {
+                                                        if subtle_button_sized(
+                                                            ui,
+                                                            theme,
+                                                            locale.get("settings.about_btn"),
+                                                            true,
+                                                            egui::vec2(ui.available_width(), 28.0_f32),
+                                                        )
+                                                        .clicked()
+                                                        {
+                                                            action = SettingsModalAction::OpenAbout;
+                                                        }
+                                                    },
+                                                );
                                             });
                                     },
                                 );
@@ -469,6 +492,23 @@ pub fn show_settings_modal(
                                                                         theme,
                                                                         ui_fs,
                                                                         packs,
+                                                                    );
+                                                                changed |= c;
+                                                                if !matches!(
+                                                                    act,
+                                                                    SettingsModalAction::None
+                                                                ) {
+                                                                    action = act;
+                                                                }
+                                                            }
+                                                            SettingsCategory::Notifications => {
+                                                                let (c, act) =
+                                                                    render_notifications_tab(
+                                                                        ui,
+                                                                        &mut state.draft,
+                                                                        theme,
+                                                                        ui_fs,
+                                                                        packs.checking_updates,
                                                                     );
                                                                 changed |= c;
                                                                 if !matches!(
@@ -656,46 +696,55 @@ fn setting_row(
     ui_fs: f32,
     label: &str,
     description: Option<&str>,
-    control_w: f32,
+    control_reserve: f32,
     control: impl FnOnce(&mut egui::Ui),
 ) {
     let total_w = ui.available_width().max(240.0_f32);
-    let ctrl_w = control_w.min(total_w * 0.58_f32).max(110.0_f32);
-    let label_w = (total_w - ctrl_w - 14.0_f32).max(110.0_f32);
+    let reserve = control_reserve.clamp(44.0_f32, total_w * 0.58_f32);
+    let label_w = (total_w - reserve - 14.0_f32).max(120.0_f32);
+    let right_w = (total_w - label_w - 14.0_f32).max(44.0_f32);
 
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 14.0_f32;
-        ui.allocate_ui_with_layout(
-            egui::vec2(label_w, 0.0_f32),
-            Layout::top_down(Align::Min),
-            |ui| {
-                ui.set_max_width(label_w);
-                ui.label(
-                    RichText::new(label)
-                        .font(FontId::proportional(ui_fs))
-                        .color(theme.text_primary),
-                );
-                if let Some(desc) = description {
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(desc)
-                                .font(FontId::proportional((ui_fs - 1.2_f32).max(11.5_f32)))
-                                .color(theme.text_muted),
-                        )
-                        .wrap(),
+    ui.allocate_ui_with_layout(
+        egui::vec2(total_w, 0.0_f32),
+        Layout::left_to_right(Align::Center),
+        |ui| {
+            ui.set_min_width(total_w);
+            ui.set_max_width(total_w);
+            ui.spacing_mut().item_spacing.x = 14.0_f32;
+            ui.allocate_ui_with_layout(
+                egui::vec2(label_w, 0.0_f32),
+                Layout::top_down(Align::Min),
+                |ui| {
+                    ui.set_min_width(label_w);
+                    ui.set_max_width(label_w);
+                    ui.label(
+                        RichText::new(label)
+                            .font(FontId::proportional(ui_fs))
+                            .color(theme.text_primary),
                     );
-                }
-            },
-        );
-        ui.allocate_ui_with_layout(
-            egui::vec2(ctrl_w, 0.0_f32),
-            Layout::right_to_left(Align::Center),
-            |ui| {
-                ui.set_max_width(ctrl_w);
-                control(ui);
-            },
-        );
-    });
+                    if let Some(desc) = description {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(desc)
+                                    .font(FontId::proportional((ui_fs - 1.2_f32).max(11.5_f32)))
+                                    .color(theme.text_muted),
+                            )
+                            .wrap(),
+                        );
+                    }
+                },
+            );
+            ui.allocate_ui_with_layout(
+                egui::vec2(right_w, 0.0_f32),
+                Layout::right_to_left(Align::Center),
+                |ui| {
+                    ui.set_min_width(right_w);
+                    ui.set_max_width(right_w);
+                    control(ui);
+                },
+            );
+        },
+    );
 }
 
 fn render_feedback_banner(ui: &mut egui::Ui, packs: &SettingsPacksView<'_>, ui_fs: f32) {
@@ -1239,6 +1288,7 @@ fn render_editor_tab(
                 220.0_f32,
                 |ui| {
                     ui.spacing_mut().item_spacing.x = 6.0_f32;
+                    // Right-to-left order: place `4 spaces` first so visual order is `2 spaces | 4 spaces` flush right.
                     if render_pill_toggle(ui, theme, ui_fs, "4 spaces", draft.tab_size == 4).clicked()
                         && draft.tab_size != 4
                     {
@@ -1261,7 +1311,7 @@ fn render_editor_tab(
                 ui_fs,
                 "Auto-close brackets and quotes",
                 Some("Insert matching closing pairs while typing."),
-                110.0_f32,
+                56.0_f32,
                 |ui| {
                     changed |= ui.checkbox(&mut draft.auto_close_pairs, "").changed();
                 },
@@ -1274,7 +1324,7 @@ fn render_editor_tab(
                 ui_fs,
                 "Indent guides",
                 Some("Subtle vertical guides aligned to tab width."),
-                110.0_f32,
+                56.0_f32,
                 |ui| {
                     changed |= ui.checkbox(&mut draft.show_indent_guides, "").changed();
                 },
@@ -1287,7 +1337,7 @@ fn render_editor_tab(
                 ui_fs,
                 "Occurrence highlights",
                 Some("Subtly tint matching identifiers when 2+ appear."),
-                110.0_f32,
+                56.0_f32,
                 |ui| {
                     changed |= ui
                         .checkbox(&mut draft.show_occurrence_highlights, "")
@@ -1302,7 +1352,7 @@ fn render_editor_tab(
                 ui_fs,
                 "Git gutter diff bars",
                 Some("Show added, modified, and deleted line markers."),
-                110.0_f32,
+                56.0_f32,
                 |ui| {
                     changed |= ui.checkbox(&mut draft.show_gutter_git_diff, "").changed();
                 },
@@ -1315,7 +1365,7 @@ fn render_editor_tab(
                 ui_fs,
                 "Code folding",
                 Some("Show fold chevrons for classes, defs, and blocks."),
-                110.0_f32,
+                56.0_f32,
                 |ui| {
                     changed |= ui.checkbox(&mut draft.show_code_folding, "").changed();
                 },
@@ -1328,7 +1378,7 @@ fn render_editor_tab(
                 ui_fs,
                 "Blink caret when focused",
                 Some("Schedules zero repaints when window is unfocused."),
-                110.0_f32,
+                56.0_f32,
                 |ui| {
                     changed |= ui.checkbox(&mut draft.caret_blink, "").changed();
                 },
@@ -1419,7 +1469,7 @@ fn render_editor_tab(
                 ui_fs,
                 "Trim trailing whitespace on save",
                 Some("Remove extra spaces at the end of modified lines."),
-                110.0_f32,
+                56.0_f32,
                 |ui| {
                     changed |= ui
                         .checkbox(&mut draft.trim_trailing_whitespace_on_save, "")
@@ -1434,7 +1484,7 @@ fn render_editor_tab(
                 ui_fs,
                 "Ensure single final newline on save",
                 Some("POSIX-friendly trailing newline for saved files."),
-                110.0_f32,
+                56.0_f32,
                 |ui| {
                     changed |= ui
                         .checkbox(&mut draft.ensure_final_newline_on_save, "")
@@ -1511,7 +1561,7 @@ fn render_language_packs_tab(
                 ui_fs,
                 "Persian font fallback",
                 Some("Prefer Vazirmatn-Regular.ttf, then OS Persian fonts."),
-                110.0_f32,
+                56.0_f32,
                 |ui| {
                     changed |= ui.checkbox(&mut draft.persian_font_enabled, "").changed();
                 },
@@ -1701,7 +1751,7 @@ fn render_python_tools_tab(
                 ui_fs,
                 "Prefer uv when available",
                 Some("Use uv for faster .venv creation and package installs."),
-                110.0_f32,
+                56.0_f32,
                 |ui| {
                     changed |= ui.checkbox(&mut draft.use_uv_when_available, "").changed();
                 },
@@ -1714,7 +1764,7 @@ fn render_python_tools_tab(
                 ui_fs,
                 "Debug user code only",
                 Some("Skip stepping into stdlib and site-packages (Just My Code)."),
-                110.0_f32,
+                56.0_f32,
                 |ui| {
                     changed |= ui.checkbox(&mut draft.debug_just_my_code, "").changed();
                 },
@@ -1736,7 +1786,7 @@ fn render_python_tools_tab(
                 ui_fs,
                 "Reopen last workspace on startup",
                 None,
-                110.0_f32,
+                56.0_f32,
                 |ui| {
                     changed |= ui.checkbox(&mut draft.reopen_last_workspace, "").changed();
                 },
@@ -1749,7 +1799,7 @@ fn render_python_tools_tab(
                 ui_fs,
                 "Restore open editor tabs on startup",
                 None,
-                110.0_f32,
+                56.0_f32,
                 |ui| {
                     changed |= ui.checkbox(&mut draft.restore_open_tabs, "").changed();
                 },
@@ -1840,6 +1890,125 @@ fn render_python_tools_tab(
                     }
                 }
             });
+        },
+    );
+
+    (changed, action)
+}
+
+// ============================================================================
+// Notifications Tab
+// ============================================================================
+
+fn render_notifications_tab(
+    ui: &mut egui::Ui,
+    draft: &mut IdeSettings,
+    theme: &IdeTheme,
+    ui_fs: f32,
+    checking_updates: bool,
+) -> (bool, SettingsModalAction) {
+    let mut changed = false;
+    let mut action = SettingsModalAction::None;
+
+    setting_card(
+        ui,
+        theme,
+        ui_fs,
+        "In-App Notifications",
+        Some("Control non-intrusive bottom-right toast notifications."),
+        |_| {},
+        |ui| {
+            setting_row(
+                ui,
+                theme,
+                ui_fs,
+                "Enable in-app notifications",
+                Some("Master toggle for update and tip notifications."),
+                56.0_f32,
+                |ui| {
+                    changed |= ui.checkbox(&mut draft.notifications_enabled, "").changed();
+                },
+            );
+
+            row_hairline(ui, theme);
+            let master_on = draft.notifications_enabled;
+            setting_row(
+                ui,
+                theme,
+                ui_fs,
+                "Notify when a new update is available",
+                Some("Runs one lightweight background check on startup (silent if offline)."),
+                56.0_f32,
+                |ui| {
+                    changed |= ui
+                        .add_enabled(master_on, egui::Checkbox::new(&mut draft.notify_updates, ""))
+                        .changed();
+                },
+            );
+
+            row_hairline(ui, theme);
+            setting_row(
+                ui,
+                theme,
+                ui_fs,
+                "Show \"Star on GitHub\" suggestion",
+                Some("Gently invites you to star PyRust once per session until dismissed."),
+                56.0_f32,
+                |ui| {
+                    changed |= ui
+                        .add_enabled(
+                            master_on,
+                            egui::Checkbox::new(&mut draft.notify_star_prompt, ""),
+                        )
+                        .changed();
+                },
+            );
+        },
+    );
+
+    setting_card(
+        ui,
+        theme,
+        ui_fs,
+        "Quick Actions",
+        Some("Test notification toasts or check GitHub releases on demand."),
+        |_| {},
+        |ui| {
+            setting_row(
+                ui,
+                theme,
+                ui_fs,
+                "Check for updates now",
+                Some("Queries the latest PyRust release tag on GitHub."),
+                140.0_f32,
+                |ui| {
+                    let lbl = if checking_updates {
+                        "Checking..."
+                    } else {
+                        "Check Now"
+                    };
+                    if subtle_button_sized(ui, theme, lbl, !checking_updates, egui::Vec2::ZERO)
+                        .clicked()
+                    {
+                        action = SettingsModalAction::CheckForUpdates;
+                    }
+                },
+            );
+
+            row_hairline(ui, theme);
+            setting_row(
+                ui,
+                theme,
+                ui_fs,
+                "Preview notification toast",
+                Some("Queues the Star on GitHub toast (visible once Settings closes)."),
+                140.0_f32,
+                |ui| {
+                    if subtle_button(ui, theme, "Show Preview").clicked() {
+                        action = SettingsModalAction::PreviewNotification;
+                    }
+                },
+            );
         },
     );
 

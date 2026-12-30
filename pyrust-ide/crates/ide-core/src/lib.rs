@@ -1,9 +1,15 @@
+pub mod about;
 pub mod fs_ops;
 pub mod fuzzy;
 pub mod git;
 pub mod i18n;
 pub mod packs;
 pub mod settings;
+pub mod updates;
+pub use about::{
+    APP_NAME, APP_VERSION, AUTHOR_GITHUB_HANDLE, AUTHOR_GITHUB_URL, AUTHOR_NAME,
+    GITHUB_RELEASES_API_URL, PROJECT_GITHUB_URL,
+};
 pub use fs_ops::{
     copy_entry, create_file, create_folder, delete_entry, format_windows_explorer_select_arg,
     is_same_or_descendant, move_entry, rename_entry, reveal_in_file_manager, validate_entry_name,
@@ -25,6 +31,10 @@ pub use settings::{
     settings_path, AutoSaveMode, FileLabelDisplayMode, IdeSession, IdeSettings, ThemeId,
     WelcomeTabMode, WorkspaceSession, MAX_RECENT_WORKSPACES, MAX_SESSION_OPEN_FILES,
     MAX_WORKSPACE_SESSIONS,
+};
+pub use updates::{
+    check_latest_release_async, is_newer_version, parse_latest_release_json, parse_semver,
+    ReleaseInfo, UpdateCheckResult,
 };
 pub use git::{
     DiffHunk, DiffLine, DiffLineKind, FileDiff, GhAuthStatus, GitChangeKind, GitCommand,
