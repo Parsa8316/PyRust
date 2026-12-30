@@ -1,3 +1,4 @@
+use crate::folding::{extract_python_folds, FoldState};
 use crate::syntax::{HighlightKind, PythonHighlighter};
 use ropey::Rope;
 use std::borrow::Cow;
@@ -37,6 +38,7 @@ pub struct Document {
     undo_stack: VecDeque<EditOp>,
     redo_stack: Vec<EditOp>,
     highlighter: Option<PythonHighlighter>,
+    pub folds: FoldState,
     pending_triple_quote: Option<char>,
 }
 
@@ -56,6 +58,10 @@ impl Document {
         } else {
             None
         };
+        let mut folds = FoldState::default();
+        if let Some(tree) = highlighter.as_ref().and_then(PythonHighlighter::tree) {
+            folds.set_ranges(extract_python_folds(tree, &rope));
+        }
         Self {
             title: title.into(),
             path: None,
@@ -68,6 +74,7 @@ impl Document {
             undo_stack: VecDeque::new(),
             redo_stack: Vec::new(),
             highlighter,
+            folds,
             pending_triple_quote: None,
         }
     }
@@ -94,6 +101,10 @@ impl Document {
         } else {
             None
         };
+        let mut folds = FoldState::default();
+        if let Some(tree) = highlighter.as_ref().and_then(PythonHighlighter::tree) {
+            folds.set_ranges(extract_python_folds(tree, &rope));
+        }
 
         Ok(Self {
             title,
@@ -107,6 +118,7 @@ impl Document {
             undo_stack: VecDeque::new(),
             redo_stack: Vec::new(),
             highlighter,
+            folds,
             pending_triple_quote: None,
         })
     }
@@ -129,8 +141,10 @@ impl Document {
         let should_be_py = is_python_file(&new_path);
         if should_be_py && self.highlighter.is_none() {
             self.highlighter = Some(PythonHighlighter::new(&self.rope));
+            self.recompute_folds();
         } else if !should_be_py && self.highlighter.is_some() {
             self.highlighter = None;
+            self.folds.clear();
         }
         self.path = Some(new_path);
         true
@@ -183,6 +197,7 @@ impl Document {
 
         if is_python_file(&path) && self.highlighter.is_none() {
             self.highlighter = Some(PythonHighlighter::new(&self.rope));
+            self.recompute_folds();
         }
 
         self.path = Some(path.clone());
@@ -1167,10 +1182,73 @@ impl Document {
     pub fn move_vertical(&mut self, delta_lines: isize, extend: bool) {
         let (line, col) = self.cursor_line_col();
         let wanted_col = *self.preferred_col.get_or_insert(col);
-        let max_line = self.rope.len_lines().saturating_sub(1) as isize;
-        let next_line = (line as isize + delta_lines).clamp(0, max_line) as usize;
+        let total_doc_lines = self.rope.len_lines().max(1);
+        let cur_visual = self.folds.doc_to_visual_line(line);
+        let max_visual = self.folds.visible_line_count(total_doc_lines).saturating_sub(1) as isize;
+        let next_visual = (cur_visual as isize + delta_lines).clamp(0, max_visual) as usize;
+        let next_line = self.folds.visual_to_doc_line(next_visual, total_doc_lines);
         let target = self.line_col_to_char(next_line, wanted_col);
         self.move_cursor_to(target, extend);
+    }
+
+    pub fn toggle_fold(&mut self, start_line: usize) -> bool {
+        if !self.folds.toggle(start_line) {
+            return false;
+        }
+        self.clamp_cursor_to_visible_line();
+        true
+    }
+
+    pub fn fold_at_cursor(&mut self) -> bool {
+        let line = self.cursor_line_col().0;
+        if self.folds.fold_at_line(line).is_none() {
+            return false;
+        }
+        self.clamp_cursor_to_visible_line();
+        true
+    }
+
+    pub fn unfold_at_cursor(&mut self) -> bool {
+        let line = self.cursor_line_col().0;
+        self.folds.unfold_at_line(line)
+    }
+
+    pub fn fold_all(&mut self) -> bool {
+        let changed = self.folds.fold_all();
+        self.clamp_cursor_to_visible_line();
+        changed
+    }
+
+    pub fn unfold_all(&mut self) -> bool {
+        self.folds.unfold_all()
+    }
+
+    pub fn fold_functions_and_classes(&mut self) -> bool {
+        let changed = self.folds.fold_functions_and_classes();
+        self.clamp_cursor_to_visible_line();
+        changed
+    }
+
+    pub fn unfold_containing(&mut self, doc_line: usize) -> bool {
+        self.folds.unfold_containing(doc_line)
+    }
+
+    fn clamp_cursor_to_visible_line(&mut self) {
+        let line = self.cursor_line_col().0;
+        if let Some(header) = self.folds.enclosing_collapsed_header(line) {
+            let end_col = self.line_len_chars_no_newline(header);
+            let target = self.line_col_to_char(header, end_col);
+            self.move_cursor_to(target, false);
+            self.preferred_col = None;
+        }
+    }
+
+    fn recompute_folds(&mut self) {
+        if let Some(tree) = self.highlighter.as_ref().and_then(PythonHighlighter::tree) {
+            self.folds.set_ranges(extract_python_folds(tree, &self.rope));
+        } else {
+            self.folds.clear();
+        }
     }
 
     pub fn move_home(&mut self, extend: bool) {
@@ -1459,6 +1537,11 @@ impl Document {
         if let Some(hl) = &mut self.highlighter {
             let new_end_byte = start_byte + insert_text.len();
             let new_end_position = byte_to_point(&self.rope, new_end_byte);
+            self.folds.apply_line_edit(
+                start_position.row,
+                old_end_position.row,
+                new_end_position.row,
+            );
             hl.apply_edit(
                 &self.rope,
                 InputEdit {
@@ -1470,6 +1553,7 @@ impl Document {
                     new_end_position,
                 },
             );
+            self.recompute_folds();
         }
         self.version += 1;
     }

@@ -170,6 +170,10 @@ impl PythonHighlighter {
         this
     }
 
+    pub fn tree(&self) -> Option<&Tree> {
+        self.tree.as_ref()
+    }
+
     pub fn apply_edit(&mut self, rope: &Rope, edit: InputEdit) {
         if let Some(tree) = &mut self.tree {
             tree.edit(&edit);

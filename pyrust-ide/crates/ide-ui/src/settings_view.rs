@@ -169,6 +169,26 @@ const KEYMAP_ENTRIES: &[KeymapEntry] = &[
         shortcut: "Ctrl+Wheel / Ctrl++ / - / 0",
     },
     KeymapEntry {
+        category: "Editing",
+        action: "Fold Region at Cursor",
+        shortcut: "Ctrl+Shift+[",
+    },
+    KeymapEntry {
+        category: "Editing",
+        action: "Unfold Region at Cursor",
+        shortcut: "Ctrl+Shift+]",
+    },
+    KeymapEntry {
+        category: "Editing",
+        action: "Fold All Regions",
+        shortcut: "Ctrl+Alt+[",
+    },
+    KeymapEntry {
+        category: "Editing",
+        action: "Unfold All Regions",
+        shortcut: "Ctrl+Alt+]",
+    },
+    KeymapEntry {
         category: "Run & Debug",
         action: "Run Active File / Resume",
         shortcut: "F5",
@@ -730,6 +750,9 @@ fn render_editor_tab(
             &mut draft.show_gutter_git_diff,
             "Show Git diff markers in gutter",
         )
+        .changed();
+    changed |= ui
+        .checkbox(&mut draft.show_code_folding, "Enable code folding")
         .changed();
     changed |= ui
         .checkbox(&mut draft.caret_blink, "Blink caret when focused")

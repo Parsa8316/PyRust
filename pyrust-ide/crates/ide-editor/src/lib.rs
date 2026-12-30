@@ -1,8 +1,10 @@
 mod document;
+mod folding;
 mod notebook;
 mod syntax;
 
 pub use document::{CursorState, Document};
+pub use folding::{extract_python_folds, FoldKind, FoldRange, FoldState};
 pub use notebook::{CellKind, CellOutput, NotebookCell, NotebookDocument};
 pub use syntax::HighlightKind;
 

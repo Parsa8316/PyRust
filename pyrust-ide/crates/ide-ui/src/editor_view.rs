@@ -16,6 +16,9 @@ pub const MIN_EDITOR_FONT_SIZE: f32 = 10.0;
 pub const MAX_EDITOR_FONT_SIZE: f32 = 28.0;
 
 const TEXT_LEFT_PAD: f32 = 14.0;
+const BREAKPOINT_ZONE_WIDTH: f32 = 18.0;
+const FOLD_ZONE_WIDTH: f32 = 16.0;
+const GIT_BAR_ZONE_WIDTH: f32 = 5.0;
 const CARET_BLINK_SECS: f64 = 0.530;
 const DRAG_SCROLL_EDGE_MARGIN: f32 = 28.0;
 const INDENT_ACTIVE_SCAN_LIMIT: usize = 500;
@@ -34,6 +37,7 @@ pub struct EditorViewConfig {
     pub show_indent_guides: bool,
     pub show_occurrence_highlights: bool,
     pub show_gutter_git_diff: bool,
+    pub show_code_folding: bool,
     pub caret_blink: bool,
 }
 
@@ -47,6 +51,7 @@ impl Default for EditorViewConfig {
             show_indent_guides: true,
             show_occurrence_highlights: true,
             show_gutter_git_diff: true,
+            show_code_folding: true,
             caret_blink: true,
         }
     }
@@ -120,6 +125,8 @@ impl FindBarState {
         self.computed_case_sensitive = self.case_sensitive;
         self.computed_version = doc.version;
         if let Some(range) = self.matches.get(self.current).cloned() {
+            let line = doc.char_to_line_col(range.start).0;
+            doc.unfold_containing(line);
             doc.select_char_range(range);
         } else {
             let (line, col) = doc.cursor_line_col();
@@ -254,10 +261,19 @@ fn measure_space_width(ui: &egui::Ui, font_id: &FontId) -> f32 {
     }
 }
 
-fn compute_gutter_width(ui: &egui::Ui, font_id: &FontId, total_lines: usize, space_width: f32) -> f32 {
+fn compute_gutter_width(
+    ui: &egui::Ui,
+    font_id: &FontId,
+    total_lines: usize,
+    space_width: f32,
+    use_folding: bool,
+) -> f32 {
     let digits = total_lines.max(1).to_string().len().max(3);
     let digit_width = ui.fonts(|f| f.glyph_width(font_id, '0')).max(space_width);
-    (digits as f32 * digit_width + 36.0_f32).max(62.0_f32)
+    let fold_w = if use_folding { FOLD_ZONE_WIDTH } else { 0.0_f32 };
+    let min_w = if use_folding { 76.0_f32 } else { 62.0_f32 };
+    (BREAKPOINT_ZONE_WIDTH + digits as f32 * digit_width + 12.0_f32 + fold_w + GIT_BAR_ZONE_WIDTH)
+        .max(min_w)
 }
 
 fn snap_to_pixel(coord: f32, ppp: f32) -> f32 {
@@ -330,11 +346,21 @@ pub fn show_code_editor(
     }
     let scroll_to_cursor =
         !modal_open && (outcome.modified || force_scroll_to_cursor || outcome.cursor_moved);
+    if force_scroll_to_cursor {
+        let target_line = doc.cursor_line_col().0;
+        doc.unfold_containing(target_line);
+    }
+    let use_folding = config.show_code_folding && doc.is_python();
+    let visible_line_count = if use_folding {
+        doc.folds.visible_line_count(total_lines)
+    } else {
+        total_lines
+    };
     let visible_find = find_bar.as_ref().filter(|state| state.doc_id == doc_id);
     let ac_token_start = autocomplete.map(|ac| doc.byte_to_line_col(ac.replace_start_byte));
 
     let mut caret_anchor_pos: Option<Pos2> = None;
-    let mut gutter_width_used = 62.0_f32;
+    let mut gutter_width_used = if use_folding { 76.0_f32 } else { 62.0_f32 };
     let mut new_editor_font_size = None;
     let mut toggle_breakpoint_line = None;
 
@@ -350,7 +376,7 @@ pub fn show_code_editor(
                 .id_salt(("editor_scroll", doc_id))
                 .auto_shrink([false, false])
                 .enable_scrolling(!modal_open)
-                .show_rows(ui, row_height, total_lines, |ui, row_range| {
+                .show_rows(ui, row_height, visible_line_count, |ui, row_range| {
                     let render_res = render_lines_block(
                         ui,
                         editor_id,
@@ -547,7 +573,7 @@ fn handle_editor_input(
     });
 
     let events = ui.input(|i| i.events.clone());
-    // Detect `Ctrl+Space` upfront so any paired `Event::Text(" ")` in the same frame is ignored.
+    // Detect `Ctrl+Space` and folding bracket shortcuts upfront so paired `Event::Text` is ignored.
     let ctrl_space_pressed = events.iter().any(|ev| {
         matches!(
             ev,
@@ -559,6 +585,18 @@ fn handle_editor_input(
             } if (modifiers.command || modifiers.ctrl) && !modifiers.alt
         )
     });
+    let fold_shortcut_pressed = config.show_code_folding
+        && events.iter().any(|ev| {
+            matches!(
+                ev,
+                Event::Key {
+                    key: Key::OpenBracket | Key::CloseBracket,
+                    pressed: true,
+                    modifiers,
+                    ..
+                } if (modifiers.command || modifiers.ctrl) && (modifiers.shift ^ modifiers.alt)
+            )
+        });
     if ctrl_space_pressed {
         out.trigger_completion = Some((doc.cursor_byte(), true));
     }
@@ -566,7 +604,10 @@ fn handle_editor_input(
     for event in events {
         match event {
             Event::Text(text) => {
-                if ctrl_space_pressed && text == " " {
+                if (ctrl_space_pressed && text == " ")
+                    || (fold_shortcut_pressed
+                        && matches!(text.as_str(), "[" | "]" | "{" | "}"))
+                {
                     continue;
                 }
                 let clean: String = text.chars().filter(|c| !c.is_control()).collect();
@@ -670,6 +711,52 @@ fn handle_editor_input(
                 }
                 Key::H if modifiers.command || modifiers.ctrl => {
                     out.open_find = Some(true);
+                }
+                Key::OpenBracket
+                    if config.show_code_folding
+                        && (modifiers.command || modifiers.ctrl)
+                        && modifiers.shift
+                        && !modifiers.alt =>
+                {
+                    if doc.fold_at_cursor() {
+                        out.cursor_moved = true;
+                        if popup_open {
+                            out.dismiss_completion = true;
+                        }
+                    }
+                }
+                Key::CloseBracket
+                    if config.show_code_folding
+                        && (modifiers.command || modifiers.ctrl)
+                        && modifiers.shift
+                        && !modifiers.alt =>
+                {
+                    if doc.unfold_at_cursor() {
+                        out.cursor_moved = true;
+                    }
+                }
+                Key::OpenBracket
+                    if config.show_code_folding
+                        && (modifiers.command || modifiers.ctrl)
+                        && modifiers.alt
+                        && !modifiers.shift =>
+                {
+                    if doc.fold_all() {
+                        out.cursor_moved = true;
+                        if popup_open {
+                            out.dismiss_completion = true;
+                        }
+                    }
+                }
+                Key::CloseBracket
+                    if config.show_code_folding
+                        && (modifiers.command || modifiers.ctrl)
+                        && modifiers.alt
+                        && !modifiers.shift =>
+                {
+                    if doc.unfold_all() {
+                        out.cursor_moved = true;
+                    }
                 }
                 Key::F12 if !modifiers.command && !modifiers.ctrl && !modifiers.alt => {
                     if doc.is_python() {
@@ -1023,6 +1110,8 @@ fn show_find_bar(
             state.current = (state.current + 1) % state.matches.len();
         }
         if let Some(range) = state.matches.get(state.current).cloned() {
+            let line = doc.char_to_line_col(range.start).0;
+            doc.unfold_containing(line);
             doc.select_char_range(range);
             outcome.cursor_moved = true;
         }
@@ -1121,23 +1210,34 @@ fn render_lines_block(
 ) -> RenderResult {
     let tab_size = if config.tab_size == 2 { 2 } else { 4 };
     let total_lines = doc.len_lines().max(1);
+    let use_folding = extend_to_viewport && config.show_code_folding && doc.is_python();
+    let visible_line_count = if use_folding {
+        doc.folds.visible_line_count(total_lines)
+    } else {
+        total_lines
+    };
     let space_width = measure_space_width(ui, font_id);
-    let gutter_width = compute_gutter_width(ui, font_id, total_lines, space_width);
+    let gutter_width = compute_gutter_width(ui, font_id, total_lines, space_width, use_folding);
     let font_row_height = ui.fonts(|f| f.row_height(font_id));
     let ppp = ui.ctx().pixels_per_point();
 
-    // Highlight and shape ONLY the visible lines inside `row_range` into Arc<Galley> once per frame.
-    let visible_start_byte = doc.line_to_byte(row_range.start);
-    let visible_end_byte = if row_range.end < doc.len_lines() {
-        doc.line_to_byte(row_range.end)
+    // Map visible row range to real doc lines (preserving viewport virtualization with folds).
+    let doc_lines: Vec<usize> = if use_folding {
+        doc.folds
+            .visible_doc_lines_in_range(row_range.clone(), total_lines)
     } else {
-        doc.len_bytes()
+        row_range
+            .clone()
+            .filter(|&l| l < total_lines)
+            .collect()
     };
-    let visible_styles = doc.highlight_range(visible_start_byte..visible_end_byte);
 
-    let mut layouts = Vec::with_capacity(row_range.len());
+    // Highlight ONLY the visible lines (splitting by contiguous runs if a huge fold sits in between).
+    let line_styles_list = highlight_visible_lines(doc, &doc_lines);
+
+    let mut layouts = Vec::with_capacity(doc_lines.len());
     let mut max_line_width = 0.0_f32;
-    for line_idx in row_range.clone() {
+    for (idx, &line_idx) in doc_lines.iter().enumerate() {
         let line_start_char = doc.line_col_to_char(line_idx, 0);
         let line_len_chars = doc.line_len_chars_no_newline(line_idx);
         let line_cow = doc.line_cow(line_idx);
@@ -1152,14 +1252,14 @@ fn render_lines_block(
         let (galley, width) = if line_text.is_empty() {
             (None, 0.0_f32)
         } else {
-            let line_byte_start = doc.line_to_byte(line_idx);
-            let rel_start = line_byte_start.saturating_sub(visible_start_byte);
-            let line_styles = visible_styles
-                .get(rel_start..rel_start + line_text.len())
-                .unwrap_or(&[]);
+            let line_styles = line_styles_list.get(idx).map(Vec::as_slice).unwrap_or(&[]);
             let job = build_highlighted_line(line_text, line_styles, font_id, theme);
             let g = ui.fonts(|f| f.layout_job(job));
-            let w = g.pos_from_ccursor(CCursor::new(line_len_chars)).min.x.max(g.size().x);
+            let w = g
+                .pos_from_ccursor(CCursor::new(line_len_chars))
+                .min
+                .x
+                .max(g.size().x);
             (Some(g), w)
         };
 
@@ -1184,14 +1284,72 @@ fn render_lines_block(
         }
     }
 
+    let pill_font = FontId::monospace((font_id.size * 0.78_f32).clamp(9.5_f32, 12.0_f32));
+    let pill_w = (pill_font.size * 3.0_f32).max(28.0_f32);
+    let pill_h = (row_height - 5.0_f32).clamp(12.0_f32, 20.0_f32);
+    let extra_pill_pad = if use_folding { pill_w + 14.0_f32 } else { 0.0_f32 };
+
     let block_width = ui
         .available_width()
-        .max(gutter_width + TEXT_LEFT_PAD + max_line_width + 32.0_f32);
+        .max(gutter_width + TEXT_LEFT_PAD + max_line_width + extra_pill_pad + 32.0_f32);
     let block_height = (row_range.len().max(1) as f32 * row_height).max(row_height);
 
     let (_, rect) = ui.allocate_space(egui::vec2(block_width, block_height));
     let scroll_clip = ui.clip_rect();
     let text_x = rect.left() + gutter_width + TEXT_LEFT_PAD;
+
+    // Non-overlapping gutter sub-zones (left to right):
+    // Zone 1: Breakpoints | Zone 2: Line numbers | Zone 3: Fold chevrons | Zone 4: Git diff bar
+    let bp_zone_right = rect.left() + BREAKPOINT_ZONE_WIDTH;
+    let fold_zone_right = rect.left() + gutter_width - GIT_BAR_ZONE_WIDTH;
+    let fold_zone_left = if use_folding {
+        fold_zone_right - FOLD_ZONE_WIDTH
+    } else {
+        fold_zone_right
+    };
+    let line_num_right_x = fold_zone_left - 4.0_f32;
+
+    // Precompute inline collapsed `"..."` pill rects for visible collapsed headers.
+    let collapsed_pills: Vec<(usize, usize, Rect, bool, bool)> = if use_folding {
+        layouts
+            .iter()
+            .enumerate()
+            .filter_map(|(i, layout)| {
+                let range = doc.folds.range_at(layout.line_idx)?;
+                if !doc.folds.is_collapsed(layout.line_idx) {
+                    return None;
+                }
+                let hidden_count = range.end_line.saturating_sub(range.start_line);
+                let text_end_x = layout
+                    .galley
+                    .as_ref()
+                    .map_or(text_x, |g| text_x + g.rect.max.x);
+                let line_center_y = rect.top() + i as f32 * row_height + row_height * 0.5_f32;
+                let pill_rect = Rect::from_center_size(
+                    Pos2::new(text_end_x + 6.0_f32 + pill_w * 0.5_f32, line_center_y),
+                    egui::vec2(pill_w, pill_h),
+                );
+                let hidden_has_bp = breakpoints.is_some_and(|set| {
+                    set.range((range.start_line + 2)..=(range.end_line + 1))
+                        .next()
+                        .is_some()
+                });
+                let hidden_has_diag = diagnostics.iter().any(|d| {
+                    let dl = d.line as usize;
+                    dl > range.start_line && dl <= range.end_line
+                });
+                Some((
+                    layout.line_idx,
+                    hidden_count,
+                    pill_rect,
+                    hidden_has_bp,
+                    hidden_has_diag,
+                ))
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
 
     // Extend interactive click area below the last line when the file is shorter than the viewport.
     let interact_rect = if extend_to_viewport {
@@ -1228,7 +1386,7 @@ fn render_lines_block(
     let pos_to_line_col = |pos: Pos2, doc: &Document| -> (usize, usize) {
         let rel_y = pos.y - rect.top();
         if rel_y < 0.0_f32 {
-            let line = row_range.start;
+            let line = layouts.first().map_or(0, |l| l.line_idx);
             let col = layouts
                 .first()
                 .map_or(0, |l| l.col_for_x(pos.x, text_x));
@@ -1236,12 +1394,20 @@ fn render_lines_block(
         }
         let rel_row = (rel_y / row_height).floor() as usize;
         if rel_row >= layouts.len() {
-            let last_line = total_lines.saturating_sub(1);
-            // Clicking in empty space below the last line jumps to the end of the document.
-            if row_range.end >= total_lines {
-                return (last_line, doc.line_len_chars_no_newline(last_line));
+            let last_visible_line = if use_folding {
+                doc.folds
+                    .visual_to_doc_line(visible_line_count.saturating_sub(1), total_lines)
+            } else {
+                total_lines.saturating_sub(1)
+            };
+            // Clicking in empty space below the last line jumps to the end of the last visible line.
+            if row_range.end >= visible_line_count {
+                return (
+                    last_visible_line,
+                    doc.line_len_chars_no_newline(last_visible_line),
+                );
             }
-            let clamped_line = row_range.end.saturating_sub(1).min(last_line);
+            let clamped_line = layouts.last().map_or(last_visible_line, |l| l.line_idx);
             let col = layouts
                 .last()
                 .map_or(0, |l| l.col_for_x(pos.x, text_x));
@@ -1263,40 +1429,115 @@ fn render_lines_block(
         rect.min,
         Pos2::new(rect.left() + gutter_width, rect.bottom()),
     );
+    let hover_pos = ui.input(|i| i.pointer.hover_pos());
     let hover_in_gutter = extend_to_viewport
         && !input_blocked
-        && ui
-            .input(|i| i.pointer.hover_pos())
-            .is_some_and(|p| gutter_hit_rect.contains(p));
-    if hover_in_gutter {
+        && hover_pos.is_some_and(|p| gutter_hit_rect.contains(p));
+    let hover_in_bp_zone = extend_to_viewport
+        && !input_blocked
+        && hover_pos.is_some_and(|p| {
+            p.x >= rect.left() && p.x < bp_zone_right && p.y >= rect.top() && p.y < rect.bottom()
+        });
+    let hover_in_fold_zone = use_folding
+        && !input_blocked
+        && hover_pos.is_some_and(|p| {
+            p.x >= fold_zone_left
+                && p.x < fold_zone_right
+                && p.y >= rect.top()
+                && p.y < rect.bottom()
+                && layouts
+                    .get(((p.y - rect.top()) / row_height).floor() as usize)
+                    .is_some_and(|l| doc.folds.range_at(l.line_idx).is_some())
+        });
+    let hovered_pill_line = if !input_blocked {
+        hover_pos.and_then(|hp| {
+            collapsed_pills
+                .iter()
+                .find(|(_, _, pr, _, _)| pr.contains(hp))
+                .map(|&(line_idx, _, _, _, _)| line_idx)
+        })
+    } else {
+        None
+    };
+
+    if hover_in_bp_zone || hover_in_fold_zone || hovered_pill_line.is_some() {
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
     }
 
     let mut pointer_activity = false;
-    let gutter_primary_press = extend_to_viewport
+    let interact_pos = ui.input(|i| i.pointer.interact_pos());
+    let primary_pressed = ui.input(|i| i.pointer.primary_pressed());
+    let press_origin = ui.input(|i| i.pointer.press_origin());
+
+    let pill_primary_press = if !input_blocked && response.hovered() && primary_pressed {
+        interact_pos.and_then(|pos| {
+            collapsed_pills
+                .iter()
+                .find(|(_, _, pr, _, _)| pr.contains(pos))
+                .map(|&(line_idx, _, _, _, _)| line_idx)
+        })
+    } else {
+        None
+    };
+    let fold_primary_press = if use_folding && !input_blocked && response.hovered() && primary_pressed
+    {
+        interact_pos.and_then(|pos| {
+            if pos.x >= fold_zone_left
+                && pos.x < fold_zone_right
+                && pos.y >= rect.top()
+                && pos.y < rect.bottom()
+            {
+                let rel_row = ((pos.y - rect.top()) / row_height).floor() as usize;
+                layouts
+                    .get(rel_row)
+                    .map(|l| l.line_idx)
+                    .filter(|&dl| doc.folds.range_at(dl).is_some())
+            } else {
+                None
+            }
+        })
+    } else {
+        None
+    };
+    let bp_primary_press = extend_to_viewport
         && !input_blocked
         && response.hovered()
-        && ui.input(|i| {
-            i.pointer.primary_pressed()
-                && i.pointer
-                    .interact_pos()
-                    .is_some_and(|p| gutter_hit_rect.contains(p))
+        && primary_pressed
+        && interact_pos.is_some_and(|p| {
+            p.x >= rect.left() && p.x < bp_zone_right && p.y >= rect.top() && p.y < rect.bottom()
         });
+    let gutter_any_press = extend_to_viewport
+        && !input_blocked
+        && primary_pressed
+        && interact_pos.is_some_and(|p| gutter_hit_rect.contains(p));
+    let drag_started_on_pill = press_origin.is_some_and(|orig| {
+        collapsed_pills.iter().any(|(_, _, pr, _, _)| pr.contains(orig))
+    });
 
-    if gutter_primary_press {
-        if let Some(pos) = ui.input(|i| i.pointer.interact_pos()) {
+    if let Some(fold_line) = pill_primary_press.or(fold_primary_press) {
+        doc.toggle_fold(fold_line);
+        ui.memory_mut(|m| {
+            if !m.has_focus(editor_id) {
+                m.request_focus(editor_id);
+            }
+        });
+        pointer_activity = true;
+    } else if bp_primary_press {
+        if let Some(pos) = interact_pos {
             let rel_row = ((pos.y - rect.top()) / row_height).floor() as usize;
             if let Some(layout) = layouts.get(rel_row) {
                 result.toggle_breakpoint_line = Some(layout.line_idx + 1);
             }
         }
+    } else if gutter_any_press {
+        // Ignore clicks on line numbers / git bars so they don't start text selection or toggle BPs.
     } else if !input_blocked && response.triple_clicked() {
         ui.memory_mut(|m| {
             if !m.has_focus(editor_id) {
                 m.request_focus(editor_id);
             }
         });
-        if let Some(pos) = ui.input(|i| i.pointer.interact_pos()) {
+        if let Some(pos) = interact_pos {
             let (line, _) = pos_to_line_col(pos, doc);
             doc.select_line_at(line);
             pointer_activity = true;
@@ -1307,18 +1548,18 @@ fn render_lines_block(
                 m.request_focus(editor_id);
             }
         });
-        if let Some(pos) = ui.input(|i| i.pointer.interact_pos()) {
+        if let Some(pos) = interact_pos {
             let (line, col) = pos_to_line_col(pos, doc);
             doc.select_word_at(line, col);
             pointer_activity = true;
         }
-    } else if !input_blocked && response.hovered() && ui.input(|i| i.pointer.primary_pressed()) {
+    } else if !input_blocked && response.hovered() && primary_pressed {
         ui.memory_mut(|m| {
             if !m.has_focus(editor_id) {
                 m.request_focus(editor_id);
             }
         });
-        if let Some(pos) = ui.input(|i| i.pointer.interact_pos()) {
+        if let Some(pos) = interact_pos {
             let (line, col) = pos_to_line_col(pos, doc);
             let (shift, cmd) =
                 ui.input(|i| (i.modifiers.shift, i.modifiers.command || i.modifiers.ctrl));
@@ -1333,11 +1574,10 @@ fn render_lines_block(
         }
     } else if !input_blocked
         && response.dragged_by(PointerButton::Primary)
-        && !ui
-            .input(|i| i.pointer.press_origin())
-            .is_some_and(|p| extend_to_viewport && gutter_hit_rect.contains(p))
+        && !press_origin.is_some_and(|p| extend_to_viewport && gutter_hit_rect.contains(p))
+        && !drag_started_on_pill
     {
-        if let Some(pos) = ui.input(|i| i.pointer.interact_pos()) {
+        if let Some(pos) = interact_pos {
             let (line, col) = pos_to_line_col(pos, doc);
             doc.set_cursor_line_col(line, col, true);
             pointer_activity = true;
@@ -1350,7 +1590,7 @@ fn render_lines_block(
                     let over = (scroll_clip.top() + DRAG_SCROLL_EDGE_MARGIN - pos.y).min(120.0_f32);
                     delta.y = (over * 0.35_f32).max(4.0_f32);
                 } else if pos.y > scroll_clip.bottom() - DRAG_SCROLL_EDGE_MARGIN
-                    && row_range.end < total_lines
+                    && row_range.end < visible_line_count
                 {
                     let over =
                         (pos.y - (scroll_clip.bottom() - DRAG_SCROLL_EDGE_MARGIN)).min(120.0_f32);
@@ -1390,8 +1630,13 @@ fn render_lines_block(
 
     let (cursor_line, cursor_col) = doc.cursor_line_col();
     if scroll_to_cursor {
+        let cursor_visual = if use_folding {
+            doc.folds.doc_to_visual_line(cursor_line)
+        } else {
+            cursor_line
+        };
         let origin_y = rect.top() - (row_range.start as f32 * row_height);
-        let cursor_y = origin_y + cursor_line as f32 * row_height;
+        let cursor_y = origin_y + cursor_visual as f32 * row_height;
         let cursor_x = layouts
             .iter()
             .find(|l| l.line_idx == cursor_line)
@@ -1491,20 +1736,22 @@ fn render_lines_block(
     painter.rect_filled(gutter_rect, Rounding::ZERO, theme.gutter_bg);
 
     // Paint full-width active line highlight across BOTH the gutter and the code area.
-    if effective_has_focus && cursor_line >= row_range.start && cursor_line < row_range.end {
-        let active_y = rect.top() + (cursor_line - row_range.start) as f32 * row_height;
-        let active_rect = Rect::from_min_max(
-            Pos2::new(rect.left(), active_y),
-            Pos2::new(line_bg_right, active_y + row_height),
-        );
-        painter.rect_filled(active_rect, Rounding::ZERO, theme.active_line_bg);
+    if effective_has_focus {
+        if let Some(rel_idx) = layouts.iter().position(|l| l.line_idx == cursor_line) {
+            let active_y = rect.top() + rel_idx as f32 * row_height;
+            let active_rect = Rect::from_min_max(
+                Pos2::new(rect.left(), active_y),
+                Pos2::new(line_bg_right, active_y + row_height),
+            );
+            painter.rect_filled(active_rect, Rounding::ZERO, theme.active_line_bg);
+        }
     }
 
     // Paint paused debugger execution line highlight across both gutter and code.
     if let Some(pline) = paused_line {
         let pline_idx = pline.saturating_sub(1);
-        if pline_idx >= row_range.start && pline_idx < row_range.end {
-            let py = rect.top() + (pline_idx - row_range.start) as f32 * row_height;
+        if let Some(rel_idx) = layouts.iter().position(|l| l.line_idx == pline_idx) {
+            let py = rect.top() + rel_idx as f32 * row_height;
             let paused_rect = Rect::from_min_max(
                 Pos2::new(rect.left(), py),
                 Pos2::new(line_bg_right, py + row_height),
@@ -1519,8 +1766,8 @@ fn render_lines_block(
         Stroke::new(1.0_f32, theme.gutter_divider),
     );
 
-    let hover_pos = ui.input(|i| i.pointer.hover_pos());
     let mut hovered_diag_msg: Option<&str> = None;
+    let mut hovered_fold_tooltip: Option<String> = None;
     let caret_height = (font_id.size * 1.25_f32).clamp(12.0_f32, row_height - 2.0_f32);
 
     for (i, layout) in layouts.iter().enumerate() {
@@ -1649,23 +1896,23 @@ fn render_lines_block(
             }
         }
 
-        // Vertically centered gutter line number.
+        // Vertically centered gutter line number (Zone 2).
         let num_color = if effective_has_focus && line_idx == cursor_line {
             theme.active_line_num
         } else {
             theme.inactive_line_num
         };
         painter.text(
-            Pos2::new(rect.left() + gutter_width - 10.0_f32, line_center_y),
+            Pos2::new(line_num_right_x, line_center_y),
             egui::Align2::RIGHT_CENTER,
             format!("{}", line_idx + 1),
             font_id.clone(),
             num_color,
         );
 
-        // Debugger breakpoint dot, hover preview dot & paused execution arrow (only for lines in `row_range`).
+        // Debugger breakpoint dot, hover preview dot & paused execution arrow (Zone 1).
         let line_no_1 = line_idx + 1;
-        let bp_center = Pos2::new(rect.left() + 12.0_f32, line_center_y);
+        let bp_center = Pos2::new(rect.left() + BREAKPOINT_ZONE_WIDTH * 0.55_f32, line_center_y);
         let has_bp = breakpoints.is_some_and(|set| set.contains(&line_no_1));
         if has_bp {
             painter.circle_filled(bp_center, 4.5_f32, theme.breakpoint_dot);
@@ -1673,7 +1920,7 @@ fn render_lines_block(
             && !input_blocked
             && hover_pos.is_some_and(|hp| {
                 hp.x >= rect.left()
-                    && hp.x < rect.left() + gutter_width
+                    && hp.x < bp_zone_right
                     && hp.y >= y
                     && hp.y < y + row_height
             })
@@ -1698,6 +1945,48 @@ fn render_lines_block(
                 theme.debug_arrow,
                 Stroke::new(0.8_f32, Color32::from_rgb(80, 60, 12)),
             ));
+        }
+
+        // Vector fold chevron (Zone 3): always visible when collapsed, soft when expanded (brightens on hover).
+        if use_folding && doc.folds.range_at(line_idx).is_some() {
+            let collapsed = doc.folds.is_collapsed(line_idx);
+            let chevron_hovered = !input_blocked
+                && hover_pos.is_some_and(|hp| {
+                    hp.x >= fold_zone_left
+                        && hp.x < fold_zone_right
+                        && hp.y >= y
+                        && hp.y < y + row_height
+                });
+            let color = if chevron_hovered {
+                theme.fold_chevron_hover
+            } else if collapsed {
+                theme.fold_chevron_hover
+            } else if hover_in_gutter {
+                theme.fold_chevron_hover
+            } else {
+                Color32::from_rgba_unmultiplied(
+                    theme.fold_chevron.r(),
+                    theme.fold_chevron.g(),
+                    theme.fold_chevron.b(),
+                    165,
+                )
+            };
+            let cx = (fold_zone_left + fold_zone_right) * 0.5_f32;
+            let cy = line_center_y;
+            let stroke = Stroke::new(1.3_f32, color);
+            if collapsed {
+                let p0 = Pos2::new(cx - 1.8_f32, cy - 3.4_f32);
+                let p1 = Pos2::new(cx + 2.2_f32, cy);
+                let p2 = Pos2::new(cx - 1.8_f32, cy + 3.4_f32);
+                painter.line_segment([p0, p1], stroke);
+                painter.line_segment([p1, p2], stroke);
+            } else {
+                let p0 = Pos2::new(cx - 3.4_f32, cy - 1.8_f32);
+                let p1 = Pos2::new(cx, cy + 2.2_f32);
+                let p2 = Pos2::new(cx + 3.4_f32, cy - 1.8_f32);
+                painter.line_segment([p0, p1], stroke);
+                painter.line_segment([p1, p2], stroke);
+            }
         }
 
         // Git gutter diff markers on the right edge of the gutter (virtualized to `row_range`).
@@ -1755,6 +2044,58 @@ fn render_lines_block(
         // Reuse the cached Galley to draw syntax-highlighted text.
         if let Some(galley) = &layout.galley {
             painter.galley(Pos2::new(text_x, text_y), Arc::clone(galley), Color32::WHITE);
+        }
+
+        // Inline clickable collapsed badge (`...`) right after the header text.
+        if let Some(&(_, hidden_count, pill_rect, hidden_has_bp, hidden_has_diag)) =
+            collapsed_pills.iter().find(|&&(dl, _, _, _, _)| dl == line_idx)
+        {
+            let is_hovered = hovered_pill_line == Some(line_idx);
+            let has_alert = hidden_has_bp || hidden_has_diag;
+            let border_color = if has_alert {
+                theme.breakpoint_dot
+            } else if is_hovered {
+                theme.fold_chevron_hover
+            } else {
+                theme.fold_pill_border
+            };
+            painter.rect_filled(pill_rect, Rounding::same(3.0_f32), theme.fold_pill_bg);
+            painter.rect_stroke(
+                pill_rect,
+                Rounding::same(3.0_f32),
+                Stroke::new(1.0_f32, border_color),
+            );
+            painter.text(
+                pill_rect.center(),
+                egui::Align2::CENTER_CENTER,
+                "...",
+                pill_font.clone(),
+                if is_hovered {
+                    theme.text_primary
+                } else {
+                    theme.fold_pill_text
+                },
+            );
+            if has_alert {
+                painter.circle_filled(
+                    Pos2::new(pill_rect.right() - 4.0_f32, pill_rect.top() + 4.0_f32),
+                    2.2_f32,
+                    theme.breakpoint_dot,
+                );
+            }
+            if is_hovered {
+                let mut tip = format!(
+                    "{hidden_count} hidden line{} -- click to expand",
+                    if hidden_count == 1 { "" } else { "s" }
+                );
+                if hidden_has_bp {
+                    tip.push_str(" [contains breakpoint]");
+                }
+                if hidden_has_diag {
+                    tip.push_str(" [contains error]");
+                }
+                hovered_fold_tooltip = Some(tip);
+            }
         }
 
         // Exact Galley-aligned red wavy underlines for live syntax diagnostics.
@@ -1839,9 +2180,86 @@ fn render_lines_block(
                 );
             },
         );
+    } else if let Some(msg) = hovered_fold_tooltip.filter(|_| !input_blocked) {
+        egui::show_tooltip_at_pointer(
+            ui.ctx(),
+            ui.layer_id(),
+            Id::new(("fold_tooltip", editor_id)),
+            |ui| {
+                ui.label(
+                    egui::RichText::new(msg)
+                        .color(theme.text_primary)
+                        .small(),
+                );
+            },
+        );
     }
 
     result
+}
+
+fn highlight_visible_lines(doc: &mut Document, doc_lines: &[usize]) -> Vec<Vec<HighlightKind>> {
+    if doc_lines.is_empty() {
+        return Vec::new();
+    }
+    const SINGLE_SPAN_LIMIT: usize = 64 * 1024;
+    let total_lines = doc.len_lines();
+    let first = doc_lines[0];
+    let last = *doc_lines.last().unwrap();
+    let full_start = doc.line_to_byte(first);
+    let full_end = if last + 1 < total_lines {
+        doc.line_to_byte(last + 1)
+    } else {
+        doc.len_bytes()
+    };
+
+    if full_end.saturating_sub(full_start) <= SINGLE_SPAN_LIMIT {
+        let styles = doc.highlight_range(full_start..full_end);
+        return doc_lines
+            .iter()
+            .map(|&line_idx| {
+                let line_len = doc.line_cow(line_idx).len();
+                let rel_start = doc.line_to_byte(line_idx).saturating_sub(full_start);
+                styles
+                    .get(rel_start..rel_start + line_len)
+                    .map(|s| s.to_vec())
+                    .unwrap_or_default()
+            })
+            .collect();
+    }
+
+    // Large collapsed block between visible lines: highlight each contiguous run separately.
+    let mut out = Vec::with_capacity(doc_lines.len());
+    let mut run_start_idx = 0usize;
+    while run_start_idx < doc_lines.len() {
+        let mut run_end_idx = run_start_idx;
+        while run_end_idx + 1 < doc_lines.len()
+            && doc_lines[run_end_idx + 1] == doc_lines[run_end_idx] + 1
+        {
+            run_end_idx += 1;
+        }
+        let r_first = doc_lines[run_start_idx];
+        let r_last = doc_lines[run_end_idx];
+        let b_start = doc.line_to_byte(r_first);
+        let b_end = if r_last + 1 < total_lines {
+            doc.line_to_byte(r_last + 1)
+        } else {
+            doc.len_bytes()
+        };
+        let styles = doc.highlight_range(b_start..b_end);
+        for &line_idx in &doc_lines[run_start_idx..=run_end_idx] {
+            let line_len = doc.line_cow(line_idx).len();
+            let rel_start = doc.line_to_byte(line_idx).saturating_sub(b_start);
+            out.push(
+                styles
+                    .get(rel_start..rel_start + line_len)
+                    .map(|s| s.to_vec())
+                    .unwrap_or_default(),
+            );
+        }
+        run_start_idx = run_end_idx + 1;
+    }
+    out
 }
 
 fn leading_indent_columns(text: &str) -> usize {

@@ -291,6 +291,7 @@ impl PyRustApp {
             show_indent_guides: self.settings.show_indent_guides,
             show_occurrence_highlights: self.settings.show_occurrence_highlights,
             show_gutter_git_diff: self.settings.show_gutter_git_diff,
+            show_code_folding: self.settings.show_code_folding,
             caret_blink: self.settings.caret_blink,
         }
     }
@@ -305,6 +306,13 @@ impl PyRustApp {
         self.terminal_manager
             .apply_preferred_shell(&self.settings.preferred_shell);
         self.packages_state.use_uv = self.uv_available && self.settings.use_uv_when_available;
+        if !self.settings.show_code_folding {
+            for doc in self.documents.values_mut() {
+                if let OpenDocument::Text(text_doc) = doc {
+                    text_doc.unfold_all();
+                }
+            }
+        }
     }
 
     fn open_settings_modal(&mut self) {
@@ -1310,6 +1318,7 @@ impl PyRustApp {
 
         if let Some(doc_id) = target_doc_id {
             if let Some(OpenDocument::Text(text_doc)) = self.documents.get_mut(&doc_id) {
+                text_doc.unfold_containing(loc.line as usize);
                 text_doc.set_cursor_line_col(loc.line as usize, loc.col as usize, false);
                 self.pending_focus_scroll = Some(doc_id);
                 self.autocomplete = None;
@@ -2635,6 +2644,72 @@ impl eframe::App for PyRustApp {
                         ui.close_menu();
                         self.open_quick_open(PaletteMode::GoToLine);
                     }
+                    ui.separator();
+                    ui.menu_button("Folding", |ui| {
+                        let enabled = self.settings.show_code_folding;
+                        if ui
+                            .add_enabled(enabled, egui::Button::new("Fold (Ctrl+Shift+[)"))
+                            .clicked()
+                        {
+                            ui.close_menu();
+                            if let Some(OpenDocument::Text(t)) =
+                                self.active_doc_id.and_then(|id| self.documents.get_mut(&id))
+                            {
+                                t.fold_at_cursor();
+                            }
+                            self.pending_focus_doc = self.active_doc_id;
+                        }
+                        if ui
+                            .add_enabled(enabled, egui::Button::new("Unfold (Ctrl+Shift+])"))
+                            .clicked()
+                        {
+                            ui.close_menu();
+                            if let Some(OpenDocument::Text(t)) =
+                                self.active_doc_id.and_then(|id| self.documents.get_mut(&id))
+                            {
+                                t.unfold_at_cursor();
+                            }
+                            self.pending_focus_doc = self.active_doc_id;
+                        }
+                        ui.separator();
+                        if ui
+                            .add_enabled(enabled, egui::Button::new("Fold All (Ctrl+Alt+[)"))
+                            .clicked()
+                        {
+                            ui.close_menu();
+                            if let Some(OpenDocument::Text(t)) =
+                                self.active_doc_id.and_then(|id| self.documents.get_mut(&id))
+                            {
+                                t.fold_all();
+                            }
+                            self.pending_focus_doc = self.active_doc_id;
+                        }
+                        if ui
+                            .add_enabled(enabled, egui::Button::new("Unfold All (Ctrl+Alt+])"))
+                            .clicked()
+                        {
+                            ui.close_menu();
+                            if let Some(OpenDocument::Text(t)) =
+                                self.active_doc_id.and_then(|id| self.documents.get_mut(&id))
+                            {
+                                t.unfold_all();
+                            }
+                            self.pending_focus_doc = self.active_doc_id;
+                        }
+                        ui.separator();
+                        if ui
+                            .add_enabled(enabled, egui::Button::new("Fold Functions & Classes"))
+                            .clicked()
+                        {
+                            ui.close_menu();
+                            if let Some(OpenDocument::Text(t)) =
+                                self.active_doc_id.and_then(|id| self.documents.get_mut(&id))
+                            {
+                                t.fold_functions_and_classes();
+                            }
+                            self.pending_focus_doc = self.active_doc_id;
+                        }
+                    });
                 });
 
                 // سمت راست نوار بالا: انتخاب سریع مفسر + ساخت .venv + دکمه Run/Stop
@@ -3571,6 +3646,7 @@ impl PyRustApp {
             } => {
                 if let Some(doc_id) = self.open_file(path) {
                     if let Some(OpenDocument::Text(text_doc)) = self.documents.get_mut(&doc_id) {
+                        text_doc.unfold_containing(line);
                         text_doc.set_cursor_line_col(line, col_char, false);
                         if match_len_chars > 0 {
                             text_doc.set_cursor_line_col(line, col_char + match_len_chars, true);
@@ -4054,6 +4130,7 @@ impl PyRustApp {
                 }
                 self.active_doc_id = Some(scratch_id);
                 if let Some(OpenDocument::Text(text_doc)) = self.documents.get_mut(&scratch_id) {
+                    text_doc.unfold_containing(line_1_based.saturating_sub(1));
                     text_doc.set_cursor_line_col(line_1_based.saturating_sub(1), 0, false);
                     self.pending_focus_scroll = Some(scratch_id);
                 }
@@ -4062,6 +4139,7 @@ impl PyRustApp {
         }
         if let Some(doc_id) = self.open_file(path) {
             if let Some(OpenDocument::Text(text_doc)) = self.documents.get_mut(&doc_id) {
+                text_doc.unfold_containing(line_1_based.saturating_sub(1));
                 text_doc.set_cursor_line_col(line_1_based.saturating_sub(1), 0, false);
                 self.pending_focus_scroll = Some(doc_id);
             }
