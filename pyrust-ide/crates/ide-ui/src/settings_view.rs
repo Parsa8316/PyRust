@@ -1,10 +1,14 @@
 use crate::icons::close_icon_button;
 use crate::theme::{DiscoveredFont, IdeTheme};
+use crate::ui_kit::{danger_button, primary_button, subtle_button, subtle_button_sized};
 use egui::{
     Align, Color32, FontId, Id, Key, Layout, Margin, Order, Pos2, Rect, RichText, Rounding, Sense,
     Stroke,
 };
-use ide_core::{AutoSaveMode, FileLabelDisplayMode, IdeSettings, ThemeId, WelcomeTabMode};
+use ide_core::{
+    AutoSaveMode, CustomFontInfo, CustomThemeFile, FileLabelDisplayMode, IconPackMeta, IdeSettings,
+    LocaleTable, ThemeId, UiLanguage, WelcomeTabMode,
+};
 use std::path::PathBuf;
 
 const HEADER_HEIGHT: f32 = 42.0;
@@ -17,6 +21,7 @@ pub enum SettingsCategory {
     Appearance,
     Editor,
     PythonTools,
+    LanguagePacks,
     Keymap,
 }
 
@@ -25,17 +30,29 @@ impl SettingsCategory {
         Self::Appearance,
         Self::Editor,
         Self::PythonTools,
+        Self::LanguagePacks,
         Self::Keymap,
     ];
 
-    fn label(self) -> &'static str {
+    fn label<'a>(self, locale: &'a LocaleTable) -> &'a str {
         match self {
-            Self::Appearance => "Appearance & Theme",
-            Self::Editor => "Editor",
-            Self::PythonTools => "Python & Tools",
-            Self::Keymap => "Keymap",
+            Self::Appearance => locale.get("settings.cat.appearance"),
+            Self::Editor => locale.get("settings.cat.editor"),
+            Self::PythonTools => locale.get("settings.cat.python_tools"),
+            Self::LanguagePacks => locale.get("settings.cat.language_packs"),
+            Self::Keymap => locale.get("settings.cat.keymap"),
         }
     }
+}
+
+pub struct SettingsPacksView<'a> {
+    pub custom_themes: &'a [CustomThemeFile],
+    pub custom_fonts: &'a [CustomFontInfo],
+    pub icon_packs: &'a [IconPackMeta],
+    pub locale: &'a LocaleTable,
+    pub persian_downloading: bool,
+    pub persian_status: Option<&'a str>,
+    pub pack_feedback: Option<(bool, &'a str)>,
 }
 
 pub struct SettingsModalState {
@@ -71,6 +88,16 @@ pub enum SettingsModalAction {
     CancelRestore,
     BrowseDefaultProjectsDir,
     OpenConfigFolder,
+    ImportTheme,
+    ExportThemeTemplate,
+    DeleteCustomTheme(String),
+    ImportFont,
+    DeleteCustomFont(String),
+    ImportIconPackZip,
+    ImportIconPackFolder,
+    DeleteIconPack(String),
+    DownloadPersianPack,
+    OpenPacksFolder,
 }
 
 fn should_close_on_outside_click(
@@ -245,6 +272,11 @@ const KEYMAP_ENTRIES: &[KeymapEntry] = &[
     },
     KeymapEntry {
         category: "Panels & Windows",
+        action: "Toggle Editor Panel",
+        shortcut: "Ctrl+Shift+J",
+    },
+    KeymapEntry {
+        category: "Panels & Windows",
         action: "Close Active Editor Tab",
         shortcut: "Ctrl+W",
     },
@@ -255,8 +287,10 @@ pub fn show_settings_modal(
     state: &mut SettingsModalState,
     theme: &IdeTheme,
     available_fonts: &[DiscoveredFont],
+    packs: &SettingsPacksView<'_>,
     config_dir: &PathBuf,
 ) -> SettingsModalAction {
+    let locale = packs.locale;
     let screen_rect = ctx.screen_rect();
     let modal_w = (screen_rect.width() - 48.0_f32).clamp(560.0_f32, 820.0_f32);
     let modal_h = (screen_rect.height() - 48.0_f32).clamp(420.0_f32, 580.0_f32);
@@ -335,7 +369,7 @@ pub fn show_settings_modal(
                             ui.set_min_height(HEADER_HEIGHT);
                             ui.horizontal(|ui| {
                                 ui.label(
-                                    RichText::new("Settings")
+                                    RichText::new(locale.get("settings.title"))
                                         .font(FontId::proportional(15.5_f32))
                                         .strong()
                                         .color(theme.text_primary),
@@ -426,7 +460,7 @@ pub fn show_settings_modal(
                                                     row_rect.center().y,
                                                 ),
                                                 egui::Align2::LEFT_CENTER,
-                                                cat.label(),
+                                                cat.label(locale),
                                                 FontId::proportional(13.0_f32),
                                                 if selected {
                                                     theme.text_primary
@@ -469,12 +503,18 @@ pub fn show_settings_modal(
                                             .show(ui, |ui| {
                                                 match state.category {
                                                     SettingsCategory::Appearance => {
-                                                        changed |= render_appearance_tab(
+                                                        let (c, act) = render_appearance_tab(
                                                             ui,
                                                             &mut state.draft,
                                                             theme,
                                                             available_fonts,
+                                                            packs,
                                                         );
+                                                        changed |= c;
+                                                        if !matches!(act, SettingsModalAction::None)
+                                                        {
+                                                            action = act;
+                                                        }
                                                     }
                                                     SettingsCategory::Editor => {
                                                         changed |= render_editor_tab(
@@ -489,6 +529,19 @@ pub fn show_settings_modal(
                                                             state,
                                                             theme,
                                                             config_dir,
+                                                        );
+                                                        changed |= c;
+                                                        if !matches!(act, SettingsModalAction::None)
+                                                        {
+                                                            action = act;
+                                                        }
+                                                    }
+                                                    SettingsCategory::LanguagePacks => {
+                                                        let (c, act) = render_language_packs_tab(
+                                                            ui,
+                                                            &mut state.draft,
+                                                            theme,
+                                                            packs,
                                                         );
                                                         changed |= c;
                                                         if !matches!(act, SettingsModalAction::None)
@@ -535,27 +588,31 @@ pub fn show_settings_modal(
                             ui.set_min_height(FOOTER_HEIGHT - 1.0_f32);
                             ui.horizontal(|ui| {
                                 ui.label(
-                                    RichText::new("Changes preview live; Cancel restores previous values.")
+                                    RichText::new(locale.get("settings.preview_note"))
                                         .small()
                                         .color(theme.text_muted),
                                 );
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    let save_btn = egui::Button::new(
-                                        RichText::new("Save & Close").color(Color32::WHITE),
+                                    if primary_button(
+                                        ui,
+                                        theme,
+                                        locale.get("settings.save_close"),
+                                        true,
+                                        egui::vec2(106.0_f32, 28.0_f32),
                                     )
-                                    .fill(theme.accent)
-                                    .rounding(Rounding::same(4.0_f32))
-                                    .min_size(egui::vec2(106.0_f32, 28.0_f32));
-                                    if ui.add(save_btn).clicked() {
+                                    .clicked()
+                                    {
                                         action = SettingsModalAction::SaveAndClose;
                                     }
                                     ui.add_space(6.0_f32);
-                                    if ui
-                                        .add(
-                                            egui::Button::new("Cancel")
-                                                .min_size(egui::vec2(76.0_f32, 28.0_f32)),
-                                        )
-                                        .clicked()
+                                    if subtle_button_sized(
+                                        ui,
+                                        theme,
+                                        locale.get("settings.cancel"),
+                                        true,
+                                        egui::vec2(76.0_f32, 28.0_f32),
+                                    )
+                                    .clicked()
                                     {
                                         action = SettingsModalAction::CancelRestore;
                                     }
@@ -593,16 +650,30 @@ fn render_appearance_tab(
     draft: &mut IdeSettings,
     theme: &IdeTheme,
     available_fonts: &[DiscoveredFont],
-) -> bool {
+    packs: &SettingsPacksView<'_>,
+) -> (bool, SettingsModalAction) {
     let mut changed = false;
-    render_section_heading(ui, "Theme", theme);
+    let mut action = SettingsModalAction::None;
+    let locale = packs.locale;
+
+    if let Some((ok, msg)) = packs.pack_feedback {
+        let fg = if ok {
+            Color32::from_rgb(106, 196, 120)
+        } else {
+            Color32::from_rgb(240, 118, 112)
+        };
+        ui.add(egui::Label::new(RichText::new(msg).small().color(fg)).wrap());
+        ui.add_space(6.0_f32);
+    }
+
+    render_section_heading(ui, locale.get("settings.theme"), theme);
 
     let card_w = ((ui.available_width() - 16.0_f32) / 2.0_f32).max(175.0_f32);
     for pair in ThemeId::ALL.chunks(2) {
         ui.horizontal(|ui| {
             for &theme_id in pair {
                 let preview = IdeTheme::from_id(theme_id);
-                let selected = draft.theme == theme_id;
+                let selected = draft.custom_theme_name.is_none() && draft.theme == theme_id;
                 let (rect, resp) =
                     ui.allocate_exact_size(egui::vec2(card_w, 50.0_f32), Sense::click());
                 let bg = if selected {
@@ -650,8 +721,9 @@ fn render_appearance_tab(
                     theme.text_primary,
                 );
 
-                if resp.clicked() && draft.theme != theme_id {
+                if resp.clicked() && (draft.custom_theme_name.is_some() || draft.theme != theme_id) {
                     draft.theme = theme_id;
+                    draft.custom_theme_name = None;
                     changed = true;
                 }
                 ui.add_space(6.0_f32);
@@ -660,31 +732,117 @@ fn render_appearance_tab(
         ui.add_space(6.0_f32);
     }
 
+    // Active / custom theme dropdown + import/export/delete controls
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0_f32;
+        let selected_label = draft
+            .custom_theme_name
+            .as_deref()
+            .map(|n| format!("{n} [Custom]"))
+            .unwrap_or_else(|| draft.theme.display_name().to_owned());
+        let prev_custom = draft.custom_theme_name.clone();
+        let prev_builtin = draft.theme;
+        egui::ComboBox::from_id_salt("settings_theme_combo")
+            .selected_text(selected_label)
+            .width(210.0_f32)
+            .show_ui(ui, |ui| {
+                for &tid in ThemeId::ALL {
+                    let is_sel = draft.custom_theme_name.is_none() && draft.theme == tid;
+                    if ui.selectable_label(is_sel, tid.display_name()).clicked() {
+                        draft.theme = tid;
+                        draft.custom_theme_name = None;
+                    }
+                }
+                if !packs.custom_themes.is_empty() {
+                    ui.separator();
+                    for ct in packs.custom_themes {
+                        let is_sel = draft.custom_theme_name.as_deref() == Some(ct.name.as_str());
+                        if ui
+                            .selectable_label(is_sel, format!("{} [Custom]", ct.name))
+                            .clicked()
+                        {
+                            draft.custom_theme_name = Some(ct.name.clone());
+                        }
+                    }
+                }
+            });
+        if draft.custom_theme_name != prev_custom || draft.theme != prev_builtin {
+            changed = true;
+        }
+        if subtle_button(ui, theme, "Import Theme (.json)...").clicked() {
+            action = SettingsModalAction::ImportTheme;
+        }
+        if subtle_button(ui, theme, "Export Template...").clicked() {
+            action = SettingsModalAction::ExportThemeTemplate;
+        }
+        if let Some(ref ct_name) = draft.custom_theme_name {
+            if danger_button(ui, theme, "Delete", true, egui::Vec2::ZERO).clicked() {
+                action = SettingsModalAction::DeleteCustomTheme(ct_name.clone());
+            }
+        }
+    });
+
     ui.add_space(10.0_f32);
     ui.separator();
     ui.add_space(10.0_f32);
-    render_section_heading(ui, "Typography", theme);
+    render_section_heading(ui, locale.get("settings.typography"), theme);
 
     ui.label(RichText::new("Editor coding font").color(theme.text_muted).small());
     let prev_font = draft.editor_font_family.clone();
-    egui::ComboBox::from_id_salt("settings_font_combo")
-        .selected_text(&draft.editor_font_family)
-        .width(240.0_f32)
-        .show_ui(ui, |ui| {
-            ui.selectable_value(&mut draft.editor_font_family, "Auto".to_owned(), "Auto (Best installed)");
-            for f in available_fonts {
+    let custom_font_selected = packs
+        .custom_fonts
+        .iter()
+        .find(|f| f.name == draft.editor_font_family || f.file_name == draft.editor_font_family)
+        .map(|f| f.name.clone());
+    let font_display = if let Some(ref cf) = custom_font_selected {
+        format!("{cf} [Custom]")
+    } else {
+        draft.editor_font_family.clone()
+    };
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0_f32;
+        egui::ComboBox::from_id_salt("settings_font_combo")
+            .selected_text(font_display)
+            .width(230.0_f32)
+            .show_ui(ui, |ui| {
                 ui.selectable_value(
                     &mut draft.editor_font_family,
-                    f.display_name.clone(),
-                    &f.display_name,
+                    "Auto".to_owned(),
+                    "Auto (Best installed)",
                 );
+                for f in available_fonts {
+                    ui.selectable_value(
+                        &mut draft.editor_font_family,
+                        f.display_name.clone(),
+                        &f.display_name,
+                    );
+                }
+                if !packs.custom_fonts.is_empty() {
+                    ui.separator();
+                    for cf in packs.custom_fonts {
+                        ui.selectable_value(
+                            &mut draft.editor_font_family,
+                            cf.name.clone(),
+                            format!("{} [Custom]", cf.name),
+                        );
+                    }
+                }
+                ui.separator();
+                ui.selectable_value(
+                    &mut draft.editor_font_family,
+                    "Built-in".to_owned(),
+                    "Built-in monospace",
+                );
+            });
+        if subtle_button(ui, theme, "Import Font (.ttf/.otf)...").clicked() {
+            action = SettingsModalAction::ImportFont;
+        }
+        if let Some(cf_name) = custom_font_selected {
+            if danger_button(ui, theme, "Delete", true, egui::Vec2::ZERO).clicked() {
+                action = SettingsModalAction::DeleteCustomFont(cf_name);
             }
-            ui.selectable_value(
-                &mut draft.editor_font_family,
-                "Built-in".to_owned(),
-                "Built-in monospace",
-            );
-        });
+        }
+    });
     if draft.editor_font_family != prev_font {
         changed = true;
     }
@@ -713,6 +871,69 @@ fn render_appearance_tab(
                 .text("Editor line height multiplier"),
         )
         .changed();
+
+    ui.add_space(10.0_f32);
+    ui.separator();
+    ui.add_space(10.0_f32);
+    render_section_heading(ui, locale.get("settings.icon_pack"), theme);
+
+    let prev_pack = draft.icon_pack.clone();
+    let active_pack_meta = packs
+        .icon_packs
+        .iter()
+        .find(|p| p.name == draft.icon_pack);
+    let pack_display = match active_pack_meta {
+        Some(meta) => format!("{} ({} icons)", meta.name, meta.icon_count),
+        None => "Built-in (Vector)".to_owned(),
+    };
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0_f32;
+        egui::ComboBox::from_id_salt("settings_icon_pack_combo")
+            .selected_text(pack_display)
+            .width(220.0_f32)
+            .show_ui(ui, |ui| {
+                ui.selectable_value(
+                    &mut draft.icon_pack,
+                    "Built-in".to_owned(),
+                    "Built-in (Vector)",
+                );
+                if !packs.icon_packs.is_empty() {
+                    ui.separator();
+                    for meta in packs.icon_packs {
+                        ui.selectable_value(
+                            &mut draft.icon_pack,
+                            meta.name.clone(),
+                            format!("{} ({} icons)", meta.name, meta.icon_count),
+                        );
+                    }
+                }
+            });
+        if subtle_button(ui, theme, "Import Icon Pack (.zip)...").clicked() {
+            action = SettingsModalAction::ImportIconPackZip;
+        }
+        if subtle_button(ui, theme, "Import Folder...").clicked() {
+            action = SettingsModalAction::ImportIconPackFolder;
+        }
+        if let Some(meta) = active_pack_meta {
+            if danger_button(ui, theme, "Delete", true, egui::Vec2::ZERO).clicked() {
+                action = SettingsModalAction::DeleteIconPack(meta.name.clone());
+            }
+        }
+    });
+    if draft.icon_pack != prev_pack {
+        changed = true;
+    }
+    if let Some(meta) = active_pack_meta {
+        ui.add_space(3.0_f32);
+        ui.add(
+            egui::Label::new(
+                RichText::new(format!("License: {}", meta.license))
+                    .small()
+                    .color(theme.text_muted),
+            )
+            .wrap(),
+        );
+    }
 
     ui.add_space(10.0_f32);
     ui.label(
@@ -752,7 +973,164 @@ fn render_appearance_tab(
         changed = true;
     }
 
-    changed
+    (changed, action)
+}
+
+fn render_language_packs_tab(
+    ui: &mut egui::Ui,
+    draft: &mut IdeSettings,
+    theme: &IdeTheme,
+    packs: &SettingsPacksView<'_>,
+) -> (bool, SettingsModalAction) {
+    let mut changed = false;
+    let mut action = SettingsModalAction::None;
+    let locale = packs.locale;
+
+    if let Some((ok, msg)) = packs.pack_feedback {
+        let fg = if ok {
+            Color32::from_rgb(106, 196, 120)
+        } else {
+            Color32::from_rgb(240, 118, 112)
+        };
+        ui.add(egui::Label::new(RichText::new(msg).small().color(fg)).wrap());
+        ui.add_space(6.0_f32);
+    }
+
+    render_section_heading(ui, locale.get("settings.language"), theme);
+    let prev_lang = draft.ui_language;
+    egui::ComboBox::from_id_salt("settings_ui_language_combo")
+        .selected_text(draft.ui_language.display_name())
+        .width(220.0_f32)
+        .show_ui(ui, |ui| {
+            for &lang in UiLanguage::ALL {
+                ui.selectable_value(&mut draft.ui_language, lang, lang.display_name());
+            }
+        });
+    if draft.ui_language != prev_lang {
+        changed = true;
+    }
+
+    ui.add_space(8.0_f32);
+    changed |= ui
+        .checkbox(
+            &mut draft.persian_font_enabled,
+            "Enable Persian font fallback (Vazirmatn / OS fonts)",
+        )
+        .changed();
+
+    if draft.ui_language == UiLanguage::Persian {
+        ui.add_space(6.0_f32);
+        ui.add(
+            egui::Label::new(
+                RichText::new(locale.get("settings.rtl_note"))
+                    .small()
+                    .color(Color32::from_rgb(236, 194, 106)),
+            )
+            .wrap(),
+        );
+    }
+
+    ui.add_space(10.0_f32);
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 8.0_f32;
+        let dl_label = if packs.persian_downloading {
+            "Downloading Persian Pack..."
+        } else {
+            locale.get("settings.download_persian_pack")
+        };
+        if primary_button(
+            ui,
+            theme,
+            dl_label,
+            !packs.persian_downloading,
+            egui::Vec2::ZERO,
+        )
+        .clicked()
+        {
+            action = SettingsModalAction::DownloadPersianPack;
+        }
+        if subtle_button(ui, theme, locale.get("settings.open_packs_folder")).clicked() {
+            action = SettingsModalAction::OpenPacksFolder;
+        }
+    });
+    if packs.persian_downloading {
+        ui.add_space(4.0_f32);
+        ui.horizontal(|ui| {
+            ui.spinner();
+            ui.label(
+                RichText::new("Fetching Vazirmatn-Regular.ttf via system curl...")
+                    .small()
+                    .color(theme.text_muted),
+            );
+        });
+    } else if let Some(status) = packs.persian_status {
+        ui.add_space(4.0_f32);
+        ui.add(
+            egui::Label::new(RichText::new(status).small().color(theme.text_muted)).wrap(),
+        );
+    }
+
+    ui.add_space(14.0_f32);
+    ui.separator();
+    ui.add_space(10.0_f32);
+    render_section_heading(ui, "Installed User Packs", theme);
+
+    ui.label(
+        RichText::new(format!(
+            "Custom Themes: {}  |  Custom Fonts: {}  |  Icon Packs: {}",
+            packs.custom_themes.len(),
+            packs.custom_fonts.len(),
+            packs.icon_packs.len()
+        ))
+        .small()
+        .color(theme.text_primary),
+    );
+    ui.add_space(8.0_f32);
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0_f32;
+        if subtle_button(ui, theme, "Import Theme (.json)...").clicked() {
+            action = SettingsModalAction::ImportTheme;
+        }
+        if subtle_button(ui, theme, "Import Font (.ttf/.otf)...").clicked() {
+            action = SettingsModalAction::ImportFont;
+        }
+        if subtle_button(ui, theme, "Import Icon Pack (.zip)...").clicked() {
+            action = SettingsModalAction::ImportIconPackZip;
+        }
+        if subtle_button(ui, theme, "Import Folder...").clicked() {
+            action = SettingsModalAction::ImportIconPackFolder;
+        }
+    });
+
+    if !packs.icon_packs.is_empty() {
+        ui.add_space(10.0_f32);
+        for meta in packs.icon_packs {
+            egui::Frame::none()
+                .fill(theme.panel_bg)
+                .stroke(Stroke::new(1.0_f32, theme.divider))
+                .rounding(Rounding::same(5.0_f32))
+                .inner_margin(Margin::same(8.0_f32))
+                .show(ui, |ui| {
+                    ui.label(
+                        RichText::new(format!("{} ({} icons)", meta.name, meta.icon_count))
+                            .small()
+                            .strong()
+                            .color(theme.text_primary),
+                    );
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(&meta.license)
+                                .small()
+                                .color(theme.text_muted),
+                        )
+                        .wrap(),
+                    );
+                });
+            ui.add_space(4.0_f32);
+        }
+    }
+
+    (changed, action)
 }
 
 fn render_editor_tab(
@@ -960,10 +1338,10 @@ fn render_python_tools_tab(
             };
             changed = true;
         }
-        if ui.button("Browse...").clicked() {
+        if subtle_button(ui, theme, "Browse...").clicked() {
             action = SettingsModalAction::BrowseDefaultProjectsDir;
         }
-        if draft.default_projects_dir.is_some() && ui.button("Clear").clicked() {
+        if draft.default_projects_dir.is_some() && subtle_button(ui, theme, "Clear").clicked() {
             draft.default_projects_dir = None;
             changed = true;
         }
@@ -984,12 +1362,12 @@ fn render_python_tools_tab(
     );
     ui.add_space(6.0_f32);
     ui.horizontal(|ui| {
-        if ui.button("Open Config Folder").clicked() {
+        if subtle_button(ui, theme, "Open Config Folder").clicked() {
             action = SettingsModalAction::OpenConfigFolder;
         }
         ui.add_space(8.0_f32);
         if !state.confirm_reset {
-            if ui.button("Reset to Defaults").clicked() {
+            if danger_button(ui, theme, "Reset to Defaults", true, egui::Vec2::ZERO).clicked() {
                 state.confirm_reset = true;
             }
         } else {
@@ -998,12 +1376,12 @@ fn render_python_tools_tab(
                     .small()
                     .color(Color32::from_rgb(235, 168, 72)),
             );
-            if ui.button("Confirm Reset").clicked() {
+            if danger_button(ui, theme, "Confirm Reset", true, egui::Vec2::ZERO).clicked() {
                 state.draft = IdeSettings::default();
                 state.confirm_reset = false;
                 changed = true;
             }
-            if ui.button("Cancel").clicked() {
+            if subtle_button(ui, theme, "Cancel").clicked() {
                 state.confirm_reset = false;
             }
         }

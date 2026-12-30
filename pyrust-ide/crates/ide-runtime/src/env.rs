@@ -105,28 +105,102 @@ pub fn inspect_interpreter_named(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .output()
-        .ok()?;
+        .ok();
 
-    if !output.status.success() {
-        return None;
-    }
-
-    let raw = if !output.stdout.is_empty() {
-        String::from_utf8_lossy(&output.stdout).trim().to_owned()
+    let version = if let Some(out) = output.filter(|o| o.status.success()) {
+        let raw = if !out.stdout.is_empty() {
+            String::from_utf8_lossy(&out.stdout).trim().to_owned()
+        } else {
+            String::from_utf8_lossy(&out.stderr).trim().to_owned()
+        };
+        if raw.starts_with("Python ") {
+            Some(raw)
+        } else {
+            None
+        }
     } else {
-        String::from_utf8_lossy(&output.stderr).trim().to_owned()
+        None
     };
 
-    if !raw.starts_with("Python ") {
-        return None;
-    }
+    let version = match version {
+        Some(v) => v,
+        None if kind == InterpreterKind::WorkspaceVenv => {
+            let cfg_path = path
+                .parent()
+                .and_then(Path::parent)
+                .map(|root| root.join("pyvenv.cfg"));
+            match cfg_path.filter(|p| p.is_file()) {
+                Some(cfg) => parse_pyvenv_cfg_version(&cfg)
+                    .map(|ver| format!("Python {ver} (venv)"))
+                    .unwrap_or_else(|| "Python (venv)".to_owned()),
+                None => return None,
+            }
+        }
+        None => return None,
+    };
 
     Some(PythonInterpreter {
         path,
-        version: raw,
+        version,
         kind,
         env_name,
     })
+}
+
+/// Parses `version = ...` or `version_info = ...` from a PEP 405 `pyvenv.cfg` file.
+pub fn parse_pyvenv_cfg_version(cfg_path: &Path) -> Option<String> {
+    let text = fs::read_to_string(cfg_path).ok()?;
+    let mut version_info_fallback = None;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        let Some((key, val)) = trimmed.split_once('=') else {
+            continue;
+        };
+        let key = key.trim().to_ascii_lowercase();
+        let val = val.trim();
+        if val.is_empty() {
+            continue;
+        }
+        if key == "version" {
+            return Some(clean_pyvenv_version(val));
+        }
+        if key == "version_info" && version_info_fallback.is_none() {
+            version_info_fallback = Some(clean_pyvenv_version(val));
+        }
+    }
+    version_info_fallback
+}
+
+fn clean_pyvenv_version(raw: &str) -> String {
+    let parts: Vec<&str> = raw.split('.').collect();
+    if parts.len() >= 3 && parts[..3].iter().all(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit())) {
+        format!("{}.{}.{}", parts[0], parts[1], parts[2])
+    } else if parts.len() >= 2 && parts[..2].iter().all(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit())) {
+        format!("{}.{}", parts[0], parts[1])
+    } else {
+        raw.to_owned()
+    }
+}
+
+/// Returns priority for workspace virtual environment names (lower is preferred).
+pub fn workspace_venv_priority(env_name: Option<&str>) -> u8 {
+    match env_name.map(|s| s.to_ascii_lowercase()).as_deref() {
+        Some(".venv") => 0,
+        Some("venv") => 1,
+        Some("env") => 2,
+        Some(".env") => 3,
+        _ => 4,
+    }
+}
+
+/// Returns the index of the highest-priority `WorkspaceVenv` in `interpreters`.
+pub fn select_best_workspace_venv_index(interpreters: &[PythonInterpreter]) -> Option<usize> {
+    interpreters
+        .iter()
+        .enumerate()
+        .filter(|(_, i)| i.kind == InterpreterKind::WorkspaceVenv)
+        .min_by_key(|(idx, i)| (workspace_venv_priority(i.env_name.as_deref()), *idx))
+        .map(|(idx, _)| idx)
 }
 
 /// Returns `true` if `dir` is a PEP 405 virtual environment root containing `pyvenv.cfg`.
@@ -172,12 +246,60 @@ pub fn base_interpreters(interpreters: &[PythonInterpreter]) -> Vec<PythonInterp
     bases
 }
 
-fn canonical_dedup_key(path: &Path) -> String {
-    let canon = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    let text = canon.to_string_lossy().replace('\\', "/");
+/// Normalizes a path lexically for deduplication **without following symlinks**.
+/// On Windows, strips `\\?\` / `\\?\UNC\`, normalizes separators to `/`, and lowercases.
+pub fn lexical_dedup_key(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    let stripped = if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{rest}")
+    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        rest.to_owned()
+    } else {
+        raw.into_owned()
+    };
+    let unified = stripped.replace('\\', "/");
+    let mut parts: Vec<&str> = Vec::new();
+    let leading_slash = unified.starts_with('/');
+    let is_unc = unified.starts_with("//");
+    for seg in unified.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            if let Some(&last) = parts.last() {
+                if !last.ends_with(':') && last != ".." {
+                    parts.pop();
+                    continue;
+                }
+            }
+            if !leading_slash {
+                parts.push("..");
+            }
+        } else {
+            parts.push(seg);
+        }
+    }
+    let mut out = if is_unc {
+        format!("//{}", parts.join("/"))
+    } else if leading_slash {
+        format!("/{}", parts.join("/"))
+    } else {
+        parts.join("/")
+    };
+    if out.len() == 2 && out.as_bytes()[1] == b':' {
+        out.push('/');
+    }
     #[cfg(windows)]
-    let text = text.to_ascii_lowercase();
-    text
+    let out = out.to_ascii_lowercase();
+    out
+}
+
+fn path_is_inside_key(candidate_key: &str, root_key: &str) -> bool {
+    let root = root_key.trim_end_matches('/');
+    candidate_key == root
+        || candidate_key
+            .strip_prefix(root)
+            .is_some_and(|rest| rest.starts_with('/'))
 }
 
 pub(crate) fn discover_venv_python_in_dir(dir: &Path) -> Option<PathBuf> {
@@ -218,7 +340,7 @@ pub fn discover_workspace_venvs(workspace: &Path) -> Vec<(PathBuf, String)> {
         if !py.is_file() {
             return;
         }
-        if seen_dirs.insert(canonical_dedup_key(&dir)) {
+        if seen_dirs.insert(lexical_dedup_key(&dir)) {
             found.push((py, label));
         }
     };
@@ -278,7 +400,7 @@ fn discover_conda_envs() -> Vec<(PathBuf, String)> {
         if !dir.is_dir() {
             return;
         }
-        let key = canonical_dedup_key(&dir);
+        let key = lexical_dedup_key(&dir);
         if !seen_roots.insert(key) {
             return;
         }
@@ -422,10 +544,10 @@ fn discover_poetry_envs() -> Vec<(PathBuf, String)> {
 pub fn discover_interpreters(workspace: &Path) -> Vec<PythonInterpreter> {
     let mut found = Vec::new();
     let mut seen = HashSet::new();
-    let ws_canon = canonical_dedup_key(workspace);
+    let ws_key = lexical_dedup_key(workspace);
 
     let mut try_push = |path: PathBuf, kind: InterpreterKind, env_name: Option<String>| {
-        let key = canonical_dedup_key(&path);
+        let key = lexical_dedup_key(&path);
         if !seen.insert(key) {
             return;
         }
@@ -446,7 +568,7 @@ pub fn discover_interpreters(workspace: &Path) -> Vec<PythonInterpreter> {
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_else(|| "venv".to_owned());
-            let kind = if canonical_dedup_key(&venv_env).starts_with(&ws_canon) {
+            let kind = if path_is_inside_key(&lexical_dedup_key(&venv_env), &ws_key) {
                 InterpreterKind::WorkspaceVenv
             } else {
                 InterpreterKind::ExternalVenv
@@ -517,6 +639,14 @@ pub fn discover_interpreters(workspace: &Path) -> Vec<PythonInterpreter> {
     found.sort_by(|a, b| {
         a.kind
             .cmp(&b.kind)
+            .then_with(|| {
+                if a.kind == InterpreterKind::WorkspaceVenv {
+                    workspace_venv_priority(a.env_name.as_deref())
+                        .cmp(&workspace_venv_priority(b.env_name.as_deref()))
+                } else {
+                    std::cmp::Ordering::Equal
+                }
+            })
             .then_with(|| a.env_name.cmp(&b.env_name))
             .then_with(|| a.path.cmp(&b.path))
     });
@@ -542,6 +672,7 @@ fn extract_windows_path(line: &str) -> Option<PathBuf> {
 
 pub fn discover_interpreters_async(
     workspace: PathBuf,
+    workspace_gen: u64,
     tx: Sender<RuntimeEvent>,
     repaint: RepaintFn,
 ) {
@@ -549,7 +680,10 @@ pub fn discover_interpreters_async(
         .name("ide-env-scan".into())
         .spawn(move || {
             let interpreters = discover_interpreters(&workspace);
-            let _ = tx.send(RuntimeEvent::InterpretersDiscovered(interpreters));
+            let _ = tx.send(RuntimeEvent::InterpretersDiscovered {
+                workspace_gen,
+                interpreters,
+            });
             repaint();
         })
         .ok();
@@ -821,5 +955,90 @@ mod tests {
         assert!(paths.contains(&backend_py));
 
         let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn lexical_dedup_keeps_venv_distinct_from_system_python() {
+        let venv = Path::new(r"C:\Projects\jalase1\.venv\Scripts\python.exe");
+        let sys = Path::new(r"C:\Python315\python.exe");
+        let venv_verbatim = Path::new(r"\\?\C:\Projects\jalase1\.venv/Scripts/python.exe");
+
+        assert_ne!(lexical_dedup_key(venv), lexical_dedup_key(sys));
+        assert_eq!(lexical_dedup_key(venv), lexical_dedup_key(venv_verbatim));
+        assert!(path_is_inside_key(
+            &lexical_dedup_key(venv),
+            &lexical_dedup_key(Path::new(r"C:\Projects\jalase1"))
+        ));
+        assert!(!path_is_inside_key(
+            &lexical_dedup_key(Path::new(r"C:\Projects\jalase10\.venv\Scripts\python.exe")),
+            &lexical_dedup_key(Path::new(r"C:\Projects\jalase1"))
+        ));
+    }
+
+    #[test]
+    fn pyvenv_cfg_version_fallback_and_workspace_venv_priority() {
+        let ws = make_temp_dir("cfg_fallback");
+        let venv_dir = ws.join(".venv");
+        let py = write_fake_venv(&venv_dir);
+
+        let version = parse_pyvenv_cfg_version(&venv_dir.join("pyvenv.cfg"));
+        assert_eq!(version.as_deref(), Some("3.12.0"));
+
+        // Fake empty python binary fails `--version`, yet workspace venv is still kept.
+        let info = inspect_interpreter_named(
+            py.clone(),
+            InterpreterKind::WorkspaceVenv,
+            Some(".venv".to_owned()),
+        )
+        .expect("workspace venv should fall back to pyvenv.cfg");
+        assert_eq!(info.version, "Python 3.12.0 (venv)");
+        assert_eq!(info.short_label(), "[.venv] Python 3.12.0 (venv)");
+
+        // `version_info` fallback works when `version` key is absent.
+        let cfg_info = ws.join("version_info.cfg");
+        fs::write(&cfg_info, "home = /usr/bin\nversion_info = 3.13.2.final.0\n").unwrap();
+        assert_eq!(
+            parse_pyvenv_cfg_version(&cfg_info).as_deref(),
+            Some("3.13.2")
+        );
+
+        let discovered = discover_interpreters(&ws);
+        let ws_idx = select_best_workspace_venv_index(&discovered)
+            .expect("discovered list must retain workspace .venv");
+        assert_eq!(discovered[ws_idx].path, py);
+        assert_eq!(discovered[0].kind, InterpreterKind::WorkspaceVenv);
+
+        let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn select_best_workspace_venv_prefers_dot_venv_over_other_names() {
+        let list = vec![
+            PythonInterpreter {
+                path: PathBuf::from("C:/Python315/python.exe"),
+                version: "Python 3.15.3".to_owned(),
+                kind: InterpreterKind::System,
+                env_name: None,
+            },
+            PythonInterpreter {
+                path: PathBuf::from("C:/proj/myenv/Scripts/python.exe"),
+                version: "Python 3.12.0".to_owned(),
+                kind: InterpreterKind::WorkspaceVenv,
+                env_name: Some("myenv".to_owned()),
+            },
+            PythonInterpreter {
+                path: PathBuf::from("C:/proj/venv/Scripts/python.exe"),
+                version: "Python 3.12.0".to_owned(),
+                kind: InterpreterKind::WorkspaceVenv,
+                env_name: Some("venv".to_owned()),
+            },
+            PythonInterpreter {
+                path: PathBuf::from("C:/proj/.venv/Scripts/python.exe"),
+                version: "Python 3.12.0".to_owned(),
+                kind: InterpreterKind::WorkspaceVenv,
+                env_name: Some(".venv".to_owned()),
+            },
+        ];
+        assert_eq!(select_best_workspace_venv_index(&list), Some(3));
     }
 }

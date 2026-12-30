@@ -1,5 +1,6 @@
 use crate::icons::close_icon_button;
 use crate::theme::IdeTheme;
+use crate::ui_kit::{danger_solid_button, primary_button, subtle_button_sized};
 use egui::{
     text::{CCursor, CCursorRange},
     Align, Color32, Id, Key, Layout, Margin, Order, Rect, Rounding, Sense, Stroke,
@@ -12,8 +13,6 @@ const MODAL_BORDER: Color32 = Color32::from_rgb(67, 69, 74);
 const DIVIDER_COLOR: Color32 = Color32::from_rgb(57, 59, 64);
 const INPUT_BG: Color32 = Color32::from_rgb(30, 31, 34);
 const INPUT_BORDER: Color32 = Color32::from_rgb(76, 82, 94);
-const ACCENT_BLUE: Color32 = Color32::from_rgb(53, 116, 240);
-const DANGER_RED: Color32 = Color32::from_rgb(212, 72, 68);
 const TEXT_BRIGHT: Color32 = Color32::from_rgb(228, 232, 238);
 const TEXT_MUTED: Color32 = Color32::from_rgb(148, 154, 166);
 const ERROR_COLOR: Color32 = Color32::from_rgb(240, 118, 112);
@@ -473,33 +472,35 @@ pub fn show_tree_dialog(
                         |ui| {
                             ui.add_space(12.0_f32);
                             let can_confirm = is_delete || validation.is_ok();
-                            let btn_fill = if is_delete { DANGER_RED } else { ACCENT_BLUE };
-                            let btn = egui::Button::new(
-                                egui::RichText::new(confirm_label)
-                                    .color(if can_confirm {
-                                        Color32::WHITE
-                                    } else {
-                                        TEXT_MUTED
-                                    })
-                                    .strong(),
-                            )
-                            .fill(if can_confirm {
-                                btn_fill
+                            let confirm_resp = if is_delete {
+                                danger_solid_button(
+                                    ui,
+                                    theme,
+                                    confirm_label,
+                                    can_confirm,
+                                    egui::vec2(82.0_f32, 26.0_f32),
+                                )
                             } else {
-                                Color32::from_rgb(56, 59, 66)
-                            })
-                            .min_size(egui::vec2(82.0_f32, 26.0_f32));
-
-                            if ui.add_enabled(can_confirm, btn).clicked() {
+                                primary_button(
+                                    ui,
+                                    theme,
+                                    confirm_label,
+                                    can_confirm,
+                                    egui::vec2(82.0_f32, 26.0_f32),
+                                )
+                            };
+                            if confirm_resp.clicked() {
                                 trigger_confirm = true;
                             }
                             ui.add_space(8.0_f32);
-                            if ui
-                                .add(
-                                    egui::Button::new("Cancel")
-                                        .min_size(egui::vec2(72.0_f32, 26.0_f32)),
-                                )
-                                .clicked()
+                            if subtle_button_sized(
+                                ui,
+                                theme,
+                                "Cancel",
+                                true,
+                                egui::vec2(72.0_f32, 26.0_f32),
+                            )
+                            .clicked()
                             {
                                 action = TreeDialogAction::Cancel;
                             }

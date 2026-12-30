@@ -1,5 +1,9 @@
 use crate::icons::close_icon_button_compact;
 use crate::theme::IdeTheme;
+use crate::ui_kit::{
+    danger_button, ghost_button, ghost_button_colored, primary_button, segmented_tab,
+    subtle_button, subtle_button_sized, toolbar_divider,
+};
 use egui::{Align, Color32, FontId, Layout, Margin, Pos2, Rect, RichText, Rounding, Sense, Stroke};
 use ide_core::{DiffLineKind, FileDiff, GitChangeKind, GitFileStatus, GitSnapshot};
 use std::path::PathBuf;
@@ -9,7 +13,6 @@ const PANEL_BG: Color32 = Color32::from_rgb(36, 38, 42);
 const DIVIDER: Color32 = Color32::from_rgb(55, 58, 64);
 const SELECTED_BG: Color32 = Color32::from_rgb(46, 67, 110);
 const HOVER_BG: Color32 = Color32::from_rgb(48, 51, 58);
-const ACCENT_BLUE: Color32 = Color32::from_rgb(53, 116, 240);
 const TEXT_BRIGHT: Color32 = Color32::from_rgb(225, 228, 234);
 const TEXT_MUTED: Color32 = Color32::from_rgb(142, 148, 160);
 const DIFF_ADD_BG: Color32 = Color32::from_rgb(30, 54, 38);
@@ -172,15 +175,14 @@ pub fn show_git_view(
                         .size(13.5_f32),
                 );
                 ui.add_space(10.0_f32);
-                let init_btn = egui::Button::new(
-                    RichText::new("Initialize Git Repository")
-                        .strong()
-                        .color(Color32::WHITE),
-                )
-                .fill(ACCENT_BLUE)
-                .rounding(Rounding::same(4.0_f32))
-                .min_size(egui::vec2(190.0_f32, 28.0_f32));
-                if ui.add_enabled(!is_busy, init_btn).clicked() {
+                let init_btn = primary_button(
+                    ui,
+                    theme,
+                    "Initialize Git Repository",
+                    !is_busy,
+                    egui::vec2(190.0_f32, 30.0_f32),
+                );
+                if init_btn.clicked() {
                     action = GitViewAction::InitRepo;
                 }
                 if let Some((ok, msg)) = &state.last_feedback {
@@ -218,13 +220,16 @@ pub fn show_git_view(
                     }
                 });
 
-            if ui
-                .small_button(if state.new_branch_open {
+            if subtle_button(
+                ui,
+                theme,
+                if state.new_branch_open {
                     "Cancel"
                 } else {
                     "+ Branch"
-                })
-                .clicked()
+                },
+            )
+            .clicked()
             {
                 state.new_branch_open = !state.new_branch_open;
                 state.new_branch_name.clear();
@@ -235,7 +240,14 @@ pub fn show_git_view(
                         .desired_width(110.0_f32)
                         .hint_text("new-branch"),
                 );
-                let create_clicked = ui.small_button("Create").clicked();
+                let create_clicked = primary_button(
+                    ui,
+                    theme,
+                    "Create",
+                    !state.new_branch_name.trim().is_empty(),
+                    egui::Vec2::ZERO,
+                )
+                .clicked();
                 let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                 if (create_clicked || enter) && !state.new_branch_name.trim().is_empty() {
                     action = GitViewAction::CreateBranch(state.new_branch_name.trim().to_owned());
@@ -245,26 +257,30 @@ pub fn show_git_view(
             }
         });
 
-        ui.separator();
+        toolbar_divider(ui, theme);
 
         let changes_active = state.sub_view == GitSubView::Changes;
         let log_active = state.sub_view == GitSubView::Log;
-        if ui
-            .selectable_label(changes_active, format!("Changes ({})", snap.total_changes()))
-            .clicked()
+        if segmented_tab(
+            ui,
+            theme,
+            format!("Changes ({})", snap.total_changes()),
+            changes_active,
+        )
+        .clicked()
         {
             state.sub_view = GitSubView::Changes;
         }
-        if ui.selectable_label(log_active, "Log").clicked() {
+        if segmented_tab(ui, theme, "Log", log_active).clicked() {
             state.sub_view = GitSubView::Log;
         }
 
-        ui.separator();
+        toolbar_divider(ui, theme);
 
         // Remote / Publish / Stash controls
         ui.add_enabled_ui(!is_busy, |ui| {
             if snap.summary.remote_url.is_some() {
-                if ui.small_button("Fetch").clicked() {
+                if ghost_button(ui, theme, "Fetch").clicked() {
                     action = GitViewAction::Fetch;
                 }
                 let pull_label = if snap.summary.behind > 0 {
@@ -272,7 +288,7 @@ pub fn show_git_view(
                 } else {
                     "Pull".to_owned()
                 };
-                if ui.small_button(pull_label).clicked() {
+                if ghost_button(ui, theme, pull_label).clicked() {
                     action = GitViewAction::Pull;
                 }
                 let push_label = if snap.summary.ahead > 0 {
@@ -280,7 +296,7 @@ pub fn show_git_view(
                 } else {
                     "Push".to_owned()
                 };
-                if ui.small_button(push_label).clicked() {
+                if ghost_button(ui, theme, push_label).clicked() {
                     action = GitViewAction::Push;
                 }
                 let sync_label = if snap.summary.ahead > 0 || snap.summary.behind > 0 {
@@ -288,12 +304,11 @@ pub fn show_git_view(
                 } else {
                     "Sync".to_owned()
                 };
-                if ui.small_button(sync_label).clicked() {
+                if ghost_button(ui, theme, sync_label).clicked() {
                     action = GitViewAction::Sync;
                 }
                 if let Some(ref gh_url) = snap.summary.github_web_url {
-                    if ui
-                        .small_button("GitHub")
+                    if ghost_button_colored(ui, theme, "GitHub", Some(theme.accent), true)
                         .on_hover_text(gh_url.as_str())
                         .clicked()
                     {
@@ -301,23 +316,19 @@ pub fn show_git_view(
                     }
                 }
             } else {
-                let publish_btn = egui::Button::new(
-                    RichText::new("Publish to GitHub...")
-                        .small()
-                        .strong()
-                        .color(Color32::WHITE),
-                )
-                .fill(ACCENT_BLUE)
-                .rounding(Rounding::same(3.0_f32));
-                if ui.add(publish_btn).clicked() {
+                if primary_button(ui, theme, "Publish to GitHub...", !is_busy, egui::Vec2::ZERO)
+                    .clicked()
+                {
                     action = GitViewAction::OpenPublishModal;
                 }
-                if ui.small_button("+ Remote...").clicked() {
+                if subtle_button(ui, theme, "+ Remote...").clicked() {
                     action = GitViewAction::OpenAddRemoteModal;
                 }
             }
 
-            if ui.small_button("Stash").clicked() {
+            toolbar_divider(ui, theme);
+
+            if ghost_button(ui, theme, "Stash").clicked() {
                 action = GitViewAction::StashPush;
             }
             let pop_label = if snap.summary.stash_count > 0 {
@@ -325,13 +336,12 @@ pub fn show_git_view(
             } else {
                 "Pop".to_owned()
             };
-            if ui
-                .add_enabled(snap.summary.stash_count > 0, egui::Button::new(pop_label).small())
+            if ghost_button_colored(ui, theme, pop_label, None, snap.summary.stash_count > 0)
                 .clicked()
             {
                 action = GitViewAction::StashPop;
             }
-            if ui.small_button("Refresh").clicked() {
+            if ghost_button(ui, theme, "Refresh").clicked() {
                 action = GitViewAction::Refresh;
             }
         });
@@ -375,7 +385,7 @@ pub fn show_git_view(
     ui.separator();
 
     match state.sub_view {
-        GitSubView::Changes => render_changes_view(ui, state, snap, is_busy, &mut action),
+        GitSubView::Changes => render_changes_view(ui, state, snap, theme, is_busy, &mut action),
         GitSubView::Log => render_log_view(ui, snap),
     }
 
@@ -386,6 +396,7 @@ fn render_changes_view(
     ui: &mut egui::Ui,
     state: &mut GitPanelState,
     snap: &GitSnapshot,
+    theme: &IdeTheme,
     is_busy: bool,
     action: &mut GitViewAction,
 ) {
@@ -451,7 +462,7 @@ fn render_changes_view(
                 );
                 if !staged.is_empty() {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui.add_enabled(!is_busy, egui::Button::new("Unstage All").small()).clicked() {
+                        if ghost_button_colored(ui, theme, "Unstage All", None, !is_busy).clicked() {
                             *action = GitViewAction::UnstageAll;
                         }
                     });
@@ -460,7 +471,7 @@ fn render_changes_view(
             for status in &staged {
                 let kind = status.staged.unwrap_or(GitChangeKind::Modified);
                 let is_sel = state.selected_file.as_ref().is_some_and(|(p, st)| *st && p == &status.rel_path);
-                render_status_row(ui, status, kind, true, is_sel, state, is_busy, action);
+                render_status_row(ui, status, kind, true, is_sel, state, theme, is_busy, action);
             }
 
             ui.add_space(6.0_f32);
@@ -474,7 +485,7 @@ fn render_changes_view(
                 );
                 if !unstaged.is_empty() {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui.add_enabled(!is_busy, egui::Button::new("Stage All").small()).clicked() {
+                        if ghost_button_colored(ui, theme, "Stage All", None, !is_busy).clicked() {
                             *action = GitViewAction::StageAll;
                         }
                     });
@@ -486,7 +497,7 @@ fn render_changes_view(
             for status in &unstaged {
                 let kind = status.unstaged.unwrap_or(GitChangeKind::Modified);
                 let is_sel = state.selected_file.as_ref().is_some_and(|(p, st)| !*st && p == &status.rel_path);
-                render_status_row(ui, status, kind, false, is_sel, state, is_busy, action);
+                render_status_row(ui, status, kind, false, is_sel, state, theme, is_busy, action);
             }
         });
 
@@ -536,15 +547,9 @@ fn render_changes_view(
             let auto_stage = state.stage_all
                 || (!snap.has_staged_changes() && snap.has_unstaged_changes());
 
-            let commit_btn = egui::Button::new(RichText::new("Commit").strong().color(Color32::WHITE))
-                .fill(if can_commit {
-                    ACCENT_BLUE
-                } else {
-                    Color32::from_rgb(65, 70, 80)
-                })
-                .rounding(Rounding::same(3.0_f32))
-                .min_size(egui::vec2(68.0_f32, 22.0_f32));
-            if ui.add_enabled(can_commit, commit_btn).clicked() {
+            if primary_button(ui, theme, "Commit", can_commit, egui::vec2(72.0_f32, 24.0_f32))
+                .clicked()
+            {
                 *action = GitViewAction::Commit {
                     message: state.commit_message.clone(),
                     amend: state.amend,
@@ -558,18 +563,33 @@ fn render_changes_view(
             } else {
                 "No remote configured — use Publish to GitHub"
             };
-            let cp_btn = egui::Button::new(RichText::new("Commit & Push").small())
-                .rounding(Rounding::same(3.0_f32))
-                .min_size(egui::vec2(96.0_f32, 22.0_f32));
             if has_remote {
-                if ui.add_enabled(can_commit, cp_btn).on_hover_text(cp_tooltip).clicked() {
+                if subtle_button_sized(
+                    ui,
+                    theme,
+                    "Commit & Push",
+                    can_commit,
+                    egui::vec2(96.0_f32, 24.0_f32),
+                )
+                .on_hover_text(cp_tooltip)
+                .clicked()
+                {
                     *action = GitViewAction::CommitAndPush {
                         message: state.commit_message.clone(),
                         amend: state.amend,
                         stage_all: auto_stage,
                     };
                 }
-            } else if ui.add(cp_btn).on_hover_text(cp_tooltip).clicked() {
+            } else if subtle_button_sized(
+                ui,
+                theme,
+                "Commit & Push",
+                true,
+                egui::vec2(96.0_f32, 24.0_f32),
+            )
+            .on_hover_text(cp_tooltip)
+            .clicked()
+            {
                 *action = GitViewAction::OpenPublishModal;
             }
         });
@@ -581,7 +601,7 @@ fn render_changes_view(
             .max_rect(right_rect.shrink(6.0_f32))
             .layout(Layout::top_down(Align::Min)),
     );
-    render_diff_pane(&mut right_ui, state, snap, action);
+    render_diff_pane(&mut right_ui, state, snap, theme, action);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -592,6 +612,7 @@ fn render_status_row(
     staged: bool,
     is_selected: bool,
     state: &mut GitPanelState,
+    theme: &IdeTheme,
     is_busy: bool,
     action: &mut GitViewAction,
 ) {
@@ -638,9 +659,8 @@ fn render_status_row(
     }
 
     row_ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-        ui.spacing_mut().item_spacing.x = 3.0_f32;
-        if ui
-            .small_button("Open")
+        ui.spacing_mut().item_spacing.x = 2.0_f32;
+        if ghost_button(ui, theme, "Open")
             .on_hover_text("Open file in editor")
             .clicked()
             && status.abs_path.exists()
@@ -649,15 +669,24 @@ fn render_status_row(
         }
         ui.add_enabled_ui(!is_busy, |ui| {
             if staged {
-                if ui.small_button("-").on_hover_text("Unstage").clicked() {
+                if ghost_button_colored(ui, theme, "-", None, !is_busy)
+                    .on_hover_text("Unstage")
+                    .clicked()
+                {
                     *action = GitViewAction::Unstage(vec![status.rel_path.clone()]);
                 }
             } else {
-                if ui.small_button("Undo").on_hover_text("Discard changes").clicked() {
+                if danger_button(ui, theme, "Undo", !is_busy, egui::vec2(38.0_f32, 20.0_f32))
+                    .on_hover_text("Discard changes")
+                    .clicked()
+                {
                     state.confirm_discard =
                         Some((status.rel_path.clone(), kind == GitChangeKind::Untracked));
                 }
-                if ui.small_button("+").on_hover_text("Stage").clicked() {
+                if ghost_button_colored(ui, theme, "+", None, !is_busy)
+                    .on_hover_text("Stage")
+                    .clicked()
+                {
                     *action = GitViewAction::Stage(vec![status.rel_path.clone()]);
                 }
             }
@@ -679,14 +708,14 @@ fn render_status_row(
             ui.horizontal(|ui| {
                 ui.add_space(16.0_f32);
                 ui.label(RichText::new(prompt).small().color(COLOR_DELETED));
-                if ui.add_enabled(!is_busy, egui::Button::new("Confirm").small()).clicked() {
+                if danger_button(ui, theme, "Discard", !is_busy, egui::Vec2::ZERO).clicked() {
                     *action = GitViewAction::Discard {
                         rel_path: status.rel_path.clone(),
                         is_untracked,
                     };
                     state.confirm_discard = None;
                 }
-                if ui.small_button("Cancel").clicked() {
+                if subtle_button(ui, theme, "Cancel").clicked() {
                     state.confirm_discard = None;
                 }
             });
@@ -698,6 +727,7 @@ fn render_diff_pane(
     ui: &mut egui::Ui,
     state: &GitPanelState,
     snap: &GitSnapshot,
+    theme: &IdeTheme,
     action: &mut GitViewAction,
 ) {
     let Some((ref rel_path, staged)) = state.selected_file else {
@@ -717,7 +747,7 @@ fn render_diff_pane(
         ui.label(RichText::new(side).small().color(TEXT_MUTED));
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             let abs = snap.summary.repo_root.join(rel_path);
-            if abs.exists() && ui.small_button("Open File").clicked() {
+            if abs.exists() && subtle_button(ui, theme, "Open File").clicked() {
                 *action = GitViewAction::OpenFile(abs);
             }
         });

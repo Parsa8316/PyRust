@@ -1,6 +1,8 @@
 use crate::icons::close_icon_button_with_tooltip;
 use crate::theme::IdeTheme;
+use crate::ui_kit::{primary_button, subtle_button_sized};
 use egui::{Align, Color32, FontId, Layout, Pos2, Rect, RichText, Rounding, Shape, Stroke};
+use ide_core::LocaleTable;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WelcomeAction {
@@ -14,6 +16,7 @@ pub enum WelcomeAction {
 pub fn show_welcome_view(
     ui: &mut egui::Ui,
     theme: &IdeTheme,
+    locale: &LocaleTable,
     show_corner_close: bool,
     modal_open: bool,
 ) -> WelcomeAction {
@@ -65,7 +68,7 @@ pub fn show_welcome_view(
 
             ui.add_space(16.0_f32);
             ui.label(
-                RichText::new("PyRust IDE")
+                RichText::new(locale.get("welcome.title"))
                     .font(FontId::proportional(28.0_f32))
                     .strong()
                     .color(theme.text_primary),
@@ -80,11 +83,9 @@ pub fn show_welcome_view(
             ui.add_space(18.0_f32);
             ui.add(
                 egui::Label::new(
-                    RichText::new(
-                        "A fast, native Rust-powered Python IDE designed for minimal RAM usage and zero idle CPU. Built-in smart indexing, Git integration, interactive terminal, package management, and DAP debugging.",
-                    )
-                    .font(FontId::proportional(13.0_f32))
-                    .color(theme.text_muted),
+                    RichText::new(locale.get("welcome.description"))
+                        .font(FontId::proportional(13.0_f32))
+                        .color(theme.text_muted),
                 )
                 .wrap(),
             );
@@ -95,49 +96,50 @@ pub fn show_welcome_view(
                 let left_pad = ((ui.available_width() - total_btn_w) * 0.5_f32).max(0.0_f32);
                 ui.add_space(left_pad);
 
-                let open_folder_btn = egui::Button::new(
-                    RichText::new("Open Folder...")
-                        .strong()
-                        .color(Color32::WHITE),
+                if primary_button(
+                    ui,
+                    theme,
+                    locale.get("welcome.open_folder"),
+                    !modal_open,
+                    egui::vec2(136.0_f32, 34.0_f32),
                 )
-                .fill(theme.accent)
-                .stroke(Stroke::NONE)
-                .rounding(Rounding::same(5.0_f32))
-                .min_size(egui::vec2(136.0_f32, 34.0_f32));
-                if ui.add_enabled(!modal_open, open_folder_btn).clicked() {
+                .clicked()
+                {
                     action = WelcomeAction::OpenFolder;
                 }
 
                 ui.add_space(12.0_f32);
 
-                let open_file_btn = egui::Button::new(
-                    RichText::new("Open File...").color(theme.text_primary),
+                if subtle_button_sized(
+                    ui,
+                    theme,
+                    locale.get("welcome.open_file"),
+                    !modal_open,
+                    egui::vec2(116.0_f32, 34.0_f32),
                 )
-                .fill(theme.card_bg)
-                .stroke(Stroke::new(1.0_f32, theme.border))
-                .rounding(Rounding::same(5.0_f32))
-                .min_size(egui::vec2(116.0_f32, 34.0_f32));
-                if ui.add_enabled(!modal_open, open_file_btn).clicked() {
+                .clicked()
+                {
                     action = WelcomeAction::OpenFile;
                 }
 
                 ui.add_space(12.0_f32);
 
-                let new_proj_btn = egui::Button::new(
-                    RichText::new("New Project...").color(theme.text_primary),
+                if subtle_button_sized(
+                    ui,
+                    theme,
+                    locale.get("welcome.new_project"),
+                    !modal_open,
+                    egui::vec2(132.0_f32, 34.0_f32),
                 )
-                .fill(theme.card_bg)
-                .stroke(Stroke::new(1.0_f32, theme.border))
-                .rounding(Rounding::same(5.0_f32))
-                .min_size(egui::vec2(132.0_f32, 34.0_f32));
-                if ui.add_enabled(!modal_open, new_proj_btn).clicked() {
+                .clicked()
+                {
                     action = WelcomeAction::NewProject;
                 }
             });
 
             ui.add_space(28.0_f32);
             ui.label(
-                RichText::new("Ctrl+P Quick Open  |  Ctrl+Shift+F Find in Files  |  Ctrl+, Settings")
+                RichText::new(locale.get("welcome.shortcuts_hint"))
                     .font(FontId::monospace(11.5_f32))
                     .color(Color32::from_rgba_unmultiplied(
                         theme.text_muted.r(),

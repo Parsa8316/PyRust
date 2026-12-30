@@ -7,14 +7,16 @@ use crate::notebook_view::{show_notebook_editor, NotebookAction};
 use crate::packages_view::{show_packages_view, PackagesPanelState, PackagesViewAction};
 use crate::project_tree::{GitTreeDecorations, ProjectTree, ProjectTreeAction};
 use crate::search_view::{show_search_view, SearchPanelState, SearchViewAction};
+use crate::svg_icons::IconPackCache;
 use crate::terminal_view::TerminalManager;
 use crate::theme::IdeTheme;
+use crate::ui_kit::{danger_button, ghost_button_colored};
 use crate::welcome_view::{show_welcome_view, WelcomeAction};
 use egui::{Color32, Pos2, Rect, RichText};
 use egui_dock::{DockState, Node, NodeIndex, SurfaceIndex, TabViewer};
 use ide_core::{
     DefinitionLocation, Diagnostic, DiagnosticSeverity, FileLabelDisplayMode, GitSnapshot,
-    GutterDiffMark, WelcomeTabMode,
+    GutterDiffMark, LocaleTable, WelcomeTabMode,
 };
 use ide_debug::breakpoint_path_key;
 use ide_editor::OpenDocument;
@@ -75,8 +77,8 @@ pub enum TabCloseMode {
 pub enum TabContextAction {
     CloseToolTab(IdeTab),
     CollapseBottomPanel,
+    CollapseTopPanel,
     OpenPanelsHelp,
-    CloseEditorTab(u64),
     CloseEditorTabsBatch {
         surface: SurfaceIndex,
         node: NodeIndex,
@@ -219,6 +221,149 @@ pub fn has_any_bottom_tool(dock_state: &DockState<IdeTab>) -> bool {
     IdeTab::BOTTOM_TOOL_TABS
         .iter()
         .any(|t| dock_state.find_tab(t).is_some())
+}
+
+pub fn collect_top_panel_tabs(dock_state: &DockState<IdeTab>) -> (Vec<IdeTab>, Option<IdeTab>) {
+    let mut tabs = Vec::new();
+    let mut active = None;
+    for node in dock_state.main_surface().iter() {
+        if let Node::Leaf {
+            tabs: leaf_tabs,
+            active: active_idx,
+            ..
+        } = node
+        {
+            for (idx, t) in leaf_tabs.iter().enumerate() {
+                if matches!(t, IdeTab::Editor(_) | IdeTab::Welcome) && !tabs.contains(t) {
+                    tabs.push(t.clone());
+                    if idx == active_idx.0 && active.is_none() {
+                        active = Some(t.clone());
+                    }
+                }
+            }
+        }
+    }
+    (tabs, active)
+}
+
+/// Removes top editor/welcome tabs from `dock_state` without touching open documents,
+/// allowing the bottom panel to expand to full height beside `Project`.
+/// Returns `None` if no bottom tool tab is open (refusing to collapse into an empty void).
+pub fn remove_top_panel_tabs(
+    dock_state: &mut DockState<IdeTab>,
+) -> Option<(Vec<IdeTab>, Option<IdeTab>)> {
+    if !has_any_bottom_tool(dock_state) {
+        return None;
+    }
+    let (tabs, active) = collect_top_panel_tabs(dock_state);
+    if tabs.is_empty() {
+        return None;
+    }
+    for t in &tabs {
+        if let Some(loc) = dock_state.find_tab(t) {
+            dock_state.remove_tab(loc);
+        }
+    }
+    Some((tabs, active))
+}
+
+/// Restores saved top editor/welcome tabs above the bottom panel (75%/25% split)
+/// while keeping `Project` untouched on the left.
+pub fn restore_top_panel(
+    dock_state: &mut DockState<IdeTab>,
+    saved_tabs: &[IdeTab],
+    saved_active: Option<IdeTab>,
+    open_doc_ids: &HashSet<u64>,
+    allow_welcome: bool,
+) {
+    let mut to_restore: Vec<IdeTab> = saved_tabs
+        .iter()
+        .filter(|t| match t {
+            IdeTab::Editor(id) => open_doc_ids.contains(id),
+            IdeTab::Welcome => allow_welcome,
+            _ => false,
+        })
+        .cloned()
+        .collect();
+
+    if to_restore.is_empty() {
+        if let Some(&first_id) = open_doc_ids.iter().next() {
+            to_restore.push(IdeTab::Editor(first_id));
+        } else if allow_welcome {
+            to_restore.push(IdeTab::Welcome);
+        }
+    }
+    if to_restore.is_empty() {
+        return;
+    }
+
+    if let Some(editor_node) = find_main_editor_leaf(dock_state) {
+        dock_state.set_focused_node_and_surface((SurfaceIndex::main(), editor_node));
+        for t in &to_restore {
+            if dock_state.find_tab(t).is_none() {
+                dock_state.push_to_focused_leaf(t.clone());
+            }
+        }
+    } else if let Some(bottom_node) = find_main_bottom_leaf(dock_state) {
+        // Verified in egui_dock 0.14 (`tree/mod.rs`): `split_above` puts the new top node
+        // at `parent.left()` receiving `fraction` (0.75 = 75% Editor, 25% Bottom Panel).
+        let [_bottom, ed_node] = dock_state.main_surface_mut().split_above(
+            bottom_node,
+            0.75_f32,
+            to_restore.clone(),
+        );
+        dock_state.set_focused_node_and_surface((SurfaceIndex::main(), ed_node));
+    } else if let Some((surface, proj_node, _)) = dock_state.find_tab(&IdeTab::ProjectTree) {
+        if surface == SurfaceIndex::main() {
+            let [_left, ed_node] = dock_state.main_surface_mut().split_right(
+                proj_node,
+                0.22_f32,
+                to_restore.clone(),
+            );
+            dock_state.set_focused_node_and_surface((SurfaceIndex::main(), ed_node));
+        } else {
+            for t in &to_restore {
+                dock_state.push_to_focused_leaf(t.clone());
+            }
+        }
+    } else {
+        *dock_state = DockState::new(to_restore.clone());
+    }
+
+    if let Some(active) = saved_active {
+        if let Some(loc) = dock_state.find_tab(&active) {
+            dock_state.set_active_tab(loc);
+        }
+    } else if let Some(first) = to_restore.first() {
+        if let Some(loc) = dock_state.find_tab(first) {
+            dock_state.set_active_tab(loc);
+        }
+    }
+}
+
+pub fn top_editor_tab_bar_rect(dock_state: &DockState<IdeTab>) -> Option<Rect> {
+    for node in dock_state.main_surface().iter() {
+        if let Node::Leaf {
+            rect,
+            viewport,
+            tabs,
+            ..
+        } = node
+        {
+            if tabs
+                .iter()
+                .any(|t| matches!(t, IdeTab::Editor(_) | IdeTab::Welcome))
+                && viewport.is_positive()
+                && viewport.min.y > rect.min.y + 1.0_f32
+            {
+                return Some(Rect::from_min_max(
+                    rect.min,
+                    Pos2::new(rect.max.x, viewport.min.y),
+                ));
+            }
+        }
+    }
+    None
 }
 
 pub fn remove_bottom_tools(dock_state: &mut DockState<IdeTab>) -> (Vec<IdeTab>, Option<IdeTab>) {
@@ -632,6 +777,8 @@ pub struct IdeTabViewer<'a> {
     pub git_state: &'a mut GitPanelState,
     pub git_snapshot: Option<&'a GitSnapshot>,
     pub git_tree_decorations: &'a GitTreeDecorations,
+    pub icon_cache: &'a mut IconPackCache,
+    pub locale: &'a LocaleTable,
     pub search_state: &'a mut SearchPanelState,
     pub packages_state: &'a mut PackagesPanelState,
     pub active_interpreter: Option<&'a PythonInterpreter>,
@@ -646,6 +793,7 @@ pub struct IdeTabViewer<'a> {
     pub terminal_font_size: f32,
     pub file_label_display: FileLabelDisplayMode,
     pub welcome_tab_mode: WelcomeTabMode,
+    pub bottom_panel_open: bool,
     pub editor_leaf_positions: &'a HashMap<u64, (usize, usize)>,
     pub theme: &'a IdeTheme,
     pub modal_open: bool,
@@ -676,53 +824,57 @@ impl TabViewer for IdeTabViewer<'_> {
 
     fn title(&mut self, tab: &mut Self::Tab) -> egui::WidgetText {
         match tab {
-            IdeTab::ProjectTree => "Project".into(),
-            IdeTab::Welcome => "Welcome".into(),
+            IdeTab::ProjectTree => self.locale.get("tab.project").to_owned().into(),
+            IdeTab::Welcome => self.locale.get("tab.welcome").to_owned().into(),
             IdeTab::Editor(doc_id) => self
                 .documents
                 .get(doc_id)
                 .map(|d| d.tab_title())
                 .unwrap_or_else(|| "Untitled".to_owned())
                 .into(),
-            IdeTab::Run => "Run".into(),
+            IdeTab::Run => self.locale.get("tab.run").to_owned().into(),
             IdeTab::Debug => {
                 if self.debug_state.is_paused() {
-                    "Debug (paused)".into()
+                    self.locale.get("tab.debug_paused").to_owned().into()
                 } else {
-                    "Debug".into()
+                    self.locale.get("tab.debug").to_owned().into()
                 }
             }
-            IdeTab::Terminal => "Terminal".into(),
+            IdeTab::Terminal => self.locale.get("tab.terminal").to_owned().into(),
             IdeTab::Problems => {
                 let count: usize = self.diagnostics_by_doc.values().map(Vec::len).sum();
+                let base = self.locale.get("tab.problems");
                 if count > 0 {
-                    format!("Problems ({count})").into()
+                    format!("{base} ({count})").into()
                 } else {
-                    "Problems".into()
+                    base.to_owned().into()
                 }
             }
             IdeTab::Search => {
                 let count = self.search_state.active_match_count();
+                let base = self.locale.get("tab.find");
                 if count > 0 {
-                    format!("Find ({count})").into()
+                    format!("{base} ({count})").into()
                 } else {
-                    "Find".into()
+                    base.to_owned().into()
                 }
             }
             IdeTab::Git => {
                 let count = self.git_snapshot.map_or(0, GitSnapshot::total_changes);
+                let base = self.locale.get("tab.git");
                 if count > 0 {
-                    format!("Git ({count})").into()
+                    format!("{base} ({count})").into()
                 } else {
-                    "Git".into()
+                    base.to_owned().into()
                 }
             }
             IdeTab::Packages => {
                 let count = self.packages_state.loaded_count();
+                let base = self.locale.get("tab.packages");
                 if count > 0 {
-                    format!("Packages ({count})").into()
+                    format!("{base} ({count})").into()
                 } else {
-                    "Packages".into()
+                    base.to_owned().into()
                 }
             }
         }
@@ -732,6 +884,11 @@ impl TabViewer for IdeTabViewer<'_> {
         matches!(tab, IdeTab::Editor(_))
             || (matches!(tab, IdeTab::Welcome)
                 && self.welcome_tab_mode == WelcomeTabMode::ShowWithHeader)
+    }
+
+    fn allowed_in_windows(&self, _tab: &mut Self::Tab) -> bool {
+        // Prevent egui_dock from appending "Eject" to tab context menus or detaching tabs.
+        false
     }
 
     fn context_menu(
@@ -757,10 +914,8 @@ impl TabViewer for IdeTabViewer<'_> {
                     .get(&doc_id)
                     .is_some_and(|d| d.path().is_some());
 
-                if ui.button("Close (Ctrl+W)").clicked() {
-                    self.actions.tab_context_action = Some(TabContextAction::CloseEditorTab(doc_id));
-                    ui.close_menu();
-                }
+                // Note: egui_dock appends its own built-in "Close" item below `context_menu`
+                // for closeable tabs, so we do not emit a duplicate "Close" here.
                 if ui
                     .add_enabled(has_others, egui::Button::new("Close Others"))
                     .clicked()
@@ -827,9 +982,25 @@ impl TabViewer for IdeTabViewer<'_> {
                         Some(TabContextAction::RevealEditorPath(doc_id));
                     ui.close_menu();
                 }
+                if self.bottom_panel_open {
+                    ui.separator();
+                    if ui.button("Collapse Editor Panel (Ctrl+Shift+J)").clicked() {
+                        self.actions.tab_context_action = Some(TabContextAction::CollapseTopPanel);
+                        ui.close_menu();
+                    }
+                }
+                ui.separator();
             }
             IdeTab::Welcome => {
-                if ui.button("Close").clicked() {
+                if self.bottom_panel_open
+                    && ui.button("Collapse Editor Panel (Ctrl+Shift+J)").clicked()
+                {
+                    self.actions.tab_context_action = Some(TabContextAction::CollapseTopPanel);
+                    ui.close_menu();
+                }
+                if self.welcome_tab_mode == WelcomeTabMode::ShowWithHeader {
+                    ui.separator();
+                } else if ui.button("Close").clicked() {
                     self.actions.tab_context_action = Some(TabContextAction::CloseWelcomeTab);
                     ui.close_menu();
                 }
@@ -863,6 +1034,7 @@ impl TabViewer for IdeTabViewer<'_> {
                     ui,
                     self.active_file_path,
                     self.git_tree_decorations,
+                    self.icon_cache,
                     self.file_label_display,
                     self.theme,
                     self.modal_open,
@@ -872,7 +1044,13 @@ impl TabViewer for IdeTabViewer<'_> {
             IdeTab::Welcome => {
                 let show_corner_close =
                     self.welcome_tab_mode == WelcomeTabMode::ShowWithoutHeader;
-                let act = show_welcome_view(ui, self.theme, show_corner_close, self.modal_open);
+                let act = show_welcome_view(
+                    ui,
+                    self.theme,
+                    self.locale,
+                    show_corner_close,
+                    self.modal_open,
+                );
                 if act != WelcomeAction::None {
                     self.actions.welcome_action = Some(act);
                 }
@@ -1006,14 +1184,24 @@ impl TabViewer for IdeTabViewer<'_> {
                         ui.label(
                             RichText::new("● Running").color(Color32::from_rgb(106, 196, 120)),
                         );
-                        if ui.small_button("■ Stop").clicked() {
+                        if danger_button(
+                            ui,
+                            self.theme,
+                            "■ Stop",
+                            !self.modal_open,
+                            egui::Vec2::ZERO,
+                        )
+                        .clicked()
+                        {
                             self.actions.stop_script = true;
                         }
                     } else {
                         ui.label(RichText::new("Idle").weak());
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.small_button("Clear").clicked() {
+                        if ghost_button_colored(ui, self.theme, "Clear", None, !self.modal_open)
+                            .clicked()
+                        {
                             self.actions.clear_terminal = true;
                         }
                     });
@@ -1036,7 +1224,13 @@ impl TabViewer for IdeTabViewer<'_> {
                     });
             }
             IdeTab::Debug => {
-                let act = show_debug_view(ui, self.debug_state, self.breakpoints, self.modal_open);
+                let act = show_debug_view(
+                    ui,
+                    self.debug_state,
+                    self.breakpoints,
+                    self.modal_open,
+                    self.theme,
+                );
                 if !matches!(act, DebugViewAction::None) {
                     self.actions.debug_action = Some(act);
                 }
@@ -1073,7 +1267,9 @@ impl TabViewer for IdeTabViewer<'_> {
                     }
                 }
                 entries.sort_by(|(_, na, a), (_, nb, b)| {
-                    na.cmp(nb)
+                    a.severity
+                        .cmp(&b.severity)
+                        .then_with(|| na.cmp(nb))
                         .then_with(|| a.line.cmp(&b.line))
                         .then_with(|| a.col.cmp(&b.col))
                 });
@@ -1092,26 +1288,45 @@ impl TabViewer for IdeTabViewer<'_> {
                                 format!("{file_label}  Ln {}:Col {}", diag.line + 1, diag.col + 1);
                             let (severity, severity_color) = match diag.severity {
                                 DiagnosticSeverity::Error => {
-                                    ("ERROR", Color32::from_rgb(235, 87, 87))
+                                    ("ERROR", Color32::from_rgb(0xF7, 0x54, 0x64))
                                 }
                                 DiagnosticSeverity::Warning => {
-                                    ("WARN", Color32::from_rgb(226, 180, 90))
+                                    ("WARN", Color32::from_rgb(0xE5, 0xB5, 0x67))
+                                }
+                                DiagnosticSeverity::Info => {
+                                    ("INFO", Color32::from_rgb(0x90, 0x99, 0xA8))
                                 }
                             };
                             let row = ui.horizontal(|ui| {
-                                ui.label(RichText::new("●").color(Color32::from_rgb(235, 87, 87)));
+                                let (dot_rect, _) = ui.allocate_exact_size(
+                                    egui::vec2(10.0_f32, 14.0_f32),
+                                    egui::Sense::hover(),
+                                );
+                                ui.painter().circle_filled(
+                                    dot_rect.center(),
+                                    3.2_f32,
+                                    severity_color,
+                                );
                                 ui.label(
                                     RichText::new(severity)
                                         .small()
                                         .strong()
                                         .color(severity_color),
                                 );
+                                if let Some(code) = diag.code.as_deref() {
+                                    ui.label(
+                                        RichText::new(format!("[{code}]"))
+                                            .small()
+                                            .monospace()
+                                            .color(self.theme.text_muted),
+                                    );
+                                }
                                 let text = format!("{loc_label}  {}", diag.message);
                                 ui.add(egui::SelectableLabel::new(
                                     false,
                                     RichText::new(text)
                                         .monospace()
-                                        .color(Color32::from_rgb(225, 228, 234)),
+                                        .color(self.theme.text_primary),
                                 ))
                             });
                             if row.inner.clicked() {
@@ -1127,7 +1342,7 @@ impl TabViewer for IdeTabViewer<'_> {
                     });
             }
             IdeTab::Search => {
-                let act = show_search_view(ui, self.search_state, self.modal_open);
+                let act = show_search_view(ui, self.search_state, self.modal_open, self.theme);
                 if !matches!(act, SearchViewAction::None) {
                     self.actions.search_action = Some(act);
                 }
@@ -1149,6 +1364,7 @@ impl TabViewer for IdeTabViewer<'_> {
                     self.packages_running,
                     self.creating_venv,
                     self.modal_open,
+                    self.theme,
                 );
                 if !matches!(act, PackagesViewAction::None) {
                     self.actions.packages_action = Some(act);
@@ -1166,10 +1382,11 @@ mod tests {
     use crate::packages_view::PackagesPanelState;
     use crate::project_tree::{GitTreeDecorations, ProjectTree};
     use crate::search_view::SearchPanelState;
+    use crate::svg_icons::IconPackCache;
     use crate::terminal_view::TerminalManager;
     use crate::theme::IdeTheme;
     use egui_dock::{Node, SurfaceIndex, TabViewer};
-    use ide_core::ThemeId;
+    use ide_core::{LocaleTable, ThemeId};
     use ide_editor::{Document, OpenDocument};
     use ide_terminal::TerminalEnvConfig;
     use std::collections::{HashMap, HashSet};
@@ -1186,6 +1403,8 @@ mod tests {
         let marks = HashMap::new();
         let mut git_state = GitPanelState::default();
         let git_deco = GitTreeDecorations::default();
+        let mut icon_cache = IconPackCache::new();
+        let locale = LocaleTable::default();
         let mut search_state = SearchPanelState::default();
         let mut packages_state = PackagesPanelState::new(false);
         let mut debug_state = DebugPanelState::default();
@@ -1224,6 +1443,8 @@ mod tests {
                 git_state: &mut git_state,
                 git_snapshot: None,
                 git_tree_decorations: &git_deco,
+                icon_cache: &mut icon_cache,
+                locale: &locale,
                 search_state: &mut search_state,
                 packages_state: &mut packages_state,
                 active_interpreter: None,
@@ -1238,6 +1459,7 @@ mod tests {
                 terminal_font_size: 13.5,
                 file_label_display: ide_core::FileLabelDisplayMode::IconAndType,
                 welcome_tab_mode: ide_core::WelcomeTabMode::ShowWithoutHeader,
+                bottom_panel_open: true,
                 editor_leaf_positions: &editor_leaf_positions,
                 theme: &theme,
                 modal_open: false,
@@ -1279,6 +1501,8 @@ mod tests {
                 git_state: &mut git_state,
                 git_snapshot: None,
                 git_tree_decorations: &git_deco,
+                icon_cache: &mut icon_cache,
+                locale: &locale,
                 search_state: &mut search_state,
                 packages_state: &mut packages_state,
                 active_interpreter: None,
@@ -1293,6 +1517,7 @@ mod tests {
                 terminal_font_size: 13.5,
                 file_label_display: ide_core::FileLabelDisplayMode::IconAndType,
                 welcome_tab_mode: ide_core::WelcomeTabMode::ShowWithoutHeader,
+                bottom_panel_open: true,
                 editor_leaf_positions: &editor_leaf_positions,
                 theme: &theme,
                 modal_open: false,
@@ -1494,5 +1719,52 @@ mod tests {
         assert!(super::remove_welcome_tab(&mut dock));
         assert!(dock.find_tab(&IdeTab::Welcome).is_none());
         assert!(!super::remove_welcome_tab(&mut dock));
+    }
+
+    #[test]
+    fn collapse_and_restore_top_editor_panel_preserves_project_and_restores_vertical_split() {
+        let mut dock = create_default_layout(Some(1));
+        insert_editor_tab(&mut dock, 2, std::iter::once(1));
+        let loc2 = dock.find_tab(&IdeTab::Editor(2)).unwrap();
+        dock.set_active_tab(loc2);
+
+        let (saved_tabs, saved_active) =
+            super::remove_top_panel_tabs(&mut dock).expect("top panel should collapse when bottom is open");
+        assert_eq!(saved_tabs, vec![IdeTab::Editor(1), IdeTab::Editor(2)]);
+        assert_eq!(saved_active, Some(IdeTab::Editor(2)));
+        assert!(dock.find_tab(&IdeTab::Editor(1)).is_none());
+        assert!(dock.find_tab(&IdeTab::Editor(2)).is_none());
+        assert!(dock.find_tab(&IdeTab::ProjectTree).is_some());
+        assert!(super::has_any_bottom_tool(&dock));
+
+        // Simulate open documents remaining alive in memory and restore.
+        let open_ids: HashSet<u64> = [1, 2].into_iter().collect();
+        super::restore_top_panel(&mut dock, &saved_tabs, saved_active, &open_ids, true);
+
+        let (_, proj_node, _) = dock.find_tab(&IdeTab::ProjectTree).unwrap();
+        let (_, ed1_node, _) = dock.find_tab(&IdeTab::Editor(1)).unwrap();
+        let (_, ed2_node, _) = dock.find_tab(&IdeTab::Editor(2)).unwrap();
+        let (_, term_node, _) = dock.find_tab(&IdeTab::Terminal).unwrap();
+        assert_eq!(ed1_node, ed2_node);
+
+        // Editor must sit directly above Bottom Panel (75% / 25%) beside Project (22%).
+        let v_parent = ed1_node.parent().unwrap();
+        assert_eq!(Some(v_parent), term_node.parent());
+        assert_eq!(ed1_node, v_parent.left());
+        assert_eq!(term_node, v_parent.right());
+        match dock.main_surface()[v_parent] {
+            Node::Vertical { fraction, .. } => {
+                assert!((fraction - 0.75_f32).abs() < f32::EPSILON);
+            }
+            ref other => panic!("expected vertical split, got {other:?}"),
+        }
+        let h_parent = proj_node.parent().unwrap();
+        assert_eq!(h_parent, v_parent.parent().unwrap());
+        assert_eq!(proj_node, h_parent.left());
+        assert_eq!(v_parent, h_parent.right());
+
+        // Refusing to collapse top when bottom panel is already closed.
+        let _ = super::remove_bottom_tools(&mut dock);
+        assert!(super::remove_top_panel_tabs(&mut dock).is_none());
     }
 }

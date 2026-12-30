@@ -221,22 +221,63 @@ pub fn copy_entry(src: &Path, target_dir: &Path) -> Result<PathBuf, String> {
     Ok(dest)
 }
 
+/// Formats a Windows `explorer.exe /select,"..."` argument without verbatim prefixes or CRT over-quoting.
+pub fn format_windows_explorer_select_arg(path: &Path) -> String {
+    let cleaned = normalize_windows_display_path(path);
+    format!("/select,\"{cleaned}\"")
+}
+
+fn normalize_windows_display_path(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    let without_verbatim = if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{rest}")
+    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        rest.to_owned()
+    } else {
+        raw.into_owned()
+    };
+    let mut cleaned = without_verbatim.replace('/', r"\");
+    while cleaned.ends_with('\\') {
+        let bytes = cleaned.as_bytes();
+        let is_drive_root = bytes.len() == 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':';
+        let is_unc_root = cleaned == r"\\";
+        if is_drive_root || is_unc_root {
+            break;
+        }
+        cleaned.pop();
+    }
+    cleaned
+}
+
 /// Opens the OS file manager highlighting `path` (or its parent folder if unavailable).
 pub fn reveal_in_file_manager(path: &Path) -> Result<(), String> {
     #[cfg(target_os = "windows")]
     {
-        use std::ffi::OsString;
-        let mut cmd = Command::new("explorer.exe");
-        if path.exists() {
-            let mut arg = OsString::from("/select,");
-            arg.push(path.as_os_str());
-            cmd.arg(arg);
-        } else if let Some(parent) = path.parent() {
-            cmd.arg(parent);
+        use std::os::windows::process::CommandExt;
+
+        let resolved = if path.is_absolute() {
+            path.to_path_buf()
         } else {
-            cmd.arg(path);
-        }
-        cmd.spawn()
+            std::env::current_dir()
+                .map(|cwd| cwd.join(path))
+                .unwrap_or_else(|_| path.to_path_buf())
+        };
+        let target = if resolved.exists() {
+            resolved
+        } else {
+            resolved
+                .ancestors()
+                .skip(1)
+                .find(|ancestor| ancestor.exists())
+                .map(Path::to_path_buf)
+                .unwrap_or(resolved)
+        };
+        let select_arg = format_windows_explorer_select_arg(&target);
+        // `explorer.exe` is a GUI subsystem binary, so do not pass CREATE_NO_WINDOW.
+        // Use `raw_arg` so Windows CRT quoting does not wrap `/select,"..."` in outer quotes.
+        Command::new("explorer.exe")
+            .raw_arg(select_arg)
+            .spawn()
             .map(|_| ())
             .map_err(|e| format!("Failed to launch File Explorer: {e}"))
     }
@@ -302,6 +343,9 @@ fn strip_windows_verbatim(path: PathBuf) -> PathBuf {
     #[cfg(windows)]
     {
         let s = path.to_string_lossy();
+        if let Some(stripped) = s.strip_prefix(r"\\?\UNC\") {
+            return PathBuf::from(format!(r"\\{stripped}"));
+        }
         if let Some(stripped) = s.strip_prefix(r"\\?\") {
             return PathBuf::from(stripped);
         }
@@ -539,5 +583,37 @@ mod tests {
 
         delete_entry(&src_dir).expect("delete non-empty directory");
         assert!(!src_dir.exists());
+    }
+
+    #[test]
+    fn formats_windows_explorer_select_arg_cleanly() {
+        assert_eq!(
+            format_windows_explorer_select_arg(Path::new(r"C:\Users\P A R S A\Desktop\main.py")),
+            r#"/select,"C:\Users\P A R S A\Desktop\main.py""#
+        );
+        assert_eq!(
+            format_windows_explorer_select_arg(Path::new(
+                r"\\?\C:\Users\P A R S A\Desktop\main.py"
+            )),
+            r#"/select,"C:\Users\P A R S A\Desktop\main.py""#
+        );
+        assert_eq!(
+            format_windows_explorer_select_arg(Path::new(
+                r"\\?\UNC\fileserver\share\project\app.py"
+            )),
+            r#"/select,"\\fileserver\share\project\app.py""#
+        );
+        assert_eq!(
+            format_windows_explorer_select_arg(Path::new("C:/Users/Alice/my proj/")),
+            r#"/select,"C:\Users\Alice\my proj""#
+        );
+        assert_eq!(
+            format_windows_explorer_select_arg(Path::new("C:/")),
+            r#"/select,"C:\""#
+        );
+        assert_eq!(
+            format_windows_explorer_select_arg(Path::new(r"\\?\C:\پروژه تست\فایل.py")),
+            r#"/select,"C:\پروژه تست\فایل.py""#
+        );
     }
 }

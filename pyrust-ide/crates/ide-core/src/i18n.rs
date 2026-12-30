@@ -1,0 +1,271 @@
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, HashMap};
+use std::fs;
+use std::path::{Path, PathBuf};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum UiLanguage {
+    #[default]
+    English,
+    Persian,
+}
+
+impl UiLanguage {
+    pub const ALL: &[UiLanguage] = &[Self::English, Self::Persian];
+
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::English => "en",
+            Self::Persian => "fa",
+        }
+    }
+
+    pub fn display_name(self) -> &'static str {
+        match self {
+            Self::English => "English",
+            Self::Persian => "Persian (فارسی)",
+        }
+    }
+}
+
+/// Complete built-in `(key, english, persian)` dictionary.
+/// Kept compact and static so English and fallback Persian lookups allocate zero memory.
+const DICTIONARY: &[(&str, &str, &str)] = &[
+    // Top menus
+    ("menu.file", "File", "فایل"),
+    ("menu.run", "Run", "اجرا"),
+    ("menu.navigate", "Navigate", "پیمایش"),
+    ("menu.view", "View", "نمایش"),
+    ("menu.help", "Help", "راهنما"),
+    ("menu.new_project", "New Project... (Ctrl+Alt+N)", "پروژه جدید... (Ctrl+Alt+N)"),
+    ("menu.open_folder", "Open Folder...", "باز کردن پوشه..."),
+    ("menu.recent_projects", "Recent Projects", "پروژه‌های اخیر"),
+    ("menu.clear_recent", "Clear Recent", "پاک کردن اخیرها"),
+    ("menu.no_recent", "No recent projects", "پروژه اخیری وجود ندارد"),
+    ("menu.save", "Save (Ctrl+S)", "ذخیره (Ctrl+S)"),
+    ("menu.settings", "Settings... (Ctrl+,)", "تنظیمات... (Ctrl+,)"),
+    ("menu.quit", "Quit", "خروج"),
+    ("menu.run_active", "Run Active File / Cell (F5)", "اجرای فایل / سلول فعال (F5)"),
+    ("menu.debug_active", "Debug Active Target (Shift+F9)", "دیباگ هدف فعال (Shift+F9)"),
+    ("menu.stop_script", "Stop Script", "توقف اسکریپت"),
+    ("menu.create_venv", "Create .venv in Workspace", "ساخت .venv در محیط کاری"),
+    ("menu.browse_python", "Browse Python Interpreter...", "انتخاب مفسر پایتون..."),
+    ("menu.open_terminal", "Open Terminal (Alt+F12)", "باز کردن ترمینال (Alt+F12)"),
+    ("menu.rescan_interpreters", "Rescan Interpreters", "اسکن مجدد مفسرها"),
+    ("menu.go_to_file", "Go to File... (Ctrl+P / Ctrl+Shift+N)", "رفتن به فایل... (Ctrl+P)"),
+    ("menu.go_to_symbol", "Go to Symbol... (Ctrl+Shift+O)", "رفتن به نماد... (Ctrl+Shift+O)"),
+    ("menu.file_structure", "File Structure... (Ctrl+F12)", "ساختار فایل... (Ctrl+F12)"),
+    ("menu.find_in_files", "Find in Files... (Ctrl+Shift+F)", "جست‌وجو در فایل‌ها... (Ctrl+Shift+F)"),
+    ("menu.replace_in_files", "Replace in Files... (Ctrl+Shift+R)", "جایگزینی در فایل‌ها... (Ctrl+Shift+R)"),
+    ("menu.go_to_line", "Go to Line... (Ctrl+G)", "رفتن به خط... (Ctrl+G)"),
+    ("menu.folding", "Folding", "جمع‌کردن کد"),
+    ("menu.tool_windows", "Tool Windows", "پنجره‌های ابزار"),
+    ("menu.collapse_bottom", "Collapse Bottom Panel (Ctrl+J)", "جمع‌کردن پنل پایین (Ctrl+J)"),
+    ("menu.show_bottom", "Show Bottom Panel (Ctrl+J)", "نمایش پنل پایین (Ctrl+J)"),
+    ("menu.collapse_editor", "Collapse Editor Panel (Ctrl+Shift+J)", "جمع‌کردن پنل ادیتور (Ctrl+Shift+J)"),
+    ("menu.show_editor", "Show Editor Panel (Ctrl+Shift+J)", "نمایش پنل ادیتور (Ctrl+Shift+J)"),
+    ("menu.reset_layout", "Reset Default Layout", "بازنشانی چیدمان پیش‌فرض"),
+    ("menu.panels_help", "How to Reopen Closed Panels...", "راهنمای بازگردانی پنل‌ها..."),
+    ("menu.keymap", "Keyboard Shortcuts (Keymap)", "میانبرهای صفحه‌کلید"),
+    ("menu.about_licenses", "About & Licenses...", "درباره و مجوزها..."),
+    // Dock tab titles
+    ("tab.project", "Project", "پروژه"),
+    ("tab.run", "Run", "اجرا"),
+    ("tab.debug", "Debug", "دیباگ"),
+    ("tab.debug_paused", "Debug (paused)", "دیباگ (متوقف)"),
+    ("tab.terminal", "Terminal", "ترمینال"),
+    ("tab.problems", "Problems", "خطاها"),
+    ("tab.find", "Find", "جست‌وجو"),
+    ("tab.git", "Git", "گیت"),
+    ("tab.packages", "Packages", "بسته‌ها"),
+    ("tab.welcome", "Welcome", "خوش آمدید"),
+    // Welcome view
+    ("welcome.title", "PyRust IDE", "محیط توسعه PyRust"),
+    (
+        "welcome.description",
+        "A fast, native Rust-powered Python IDE designed for minimal RAM usage and zero idle CPU. Built-in smart indexing, Git integration, interactive terminal, package management, and DAP debugging.",
+        "یک محیط توسعه پایتون سریع و بومی با Rust با مصرف رم بسیار کم و پردازنده نزدیک به صفر در حالت بیکار؛ همراه با ایندکس هوشمند، گیت، ترمینال، مدیریت بسته‌ها و دیباگر.",
+    ),
+    ("welcome.open_folder", "Open Folder...", "باز کردن پوشه..."),
+    ("welcome.open_file", "Open File...", "باز کردن فایل..."),
+    ("welcome.new_project", "New Project...", "پروژه جدید..."),
+    (
+        "welcome.shortcuts_hint",
+        "Ctrl+P Quick Open  |  Ctrl+Shift+F Find in Files  |  Ctrl+, Settings",
+        "Ctrl+P بازکردن سریع  |  Ctrl+Shift+F جست‌وجو  |  Ctrl+, تنظیمات",
+    ),
+    // Settings
+    ("settings.title", "Settings", "تنظیمات"),
+    ("settings.cat.appearance", "Appearance & Theme", "ظاهر و پوسته"),
+    ("settings.cat.editor", "Editor", "ویرایشگر"),
+    ("settings.cat.python_tools", "Python & Tools", "پایتون و ابزارها"),
+    ("settings.cat.language_packs", "Language & Packs", "زبان و بسته‌ها"),
+    ("settings.cat.keymap", "Keymap", "میانبرها"),
+    ("settings.save_close", "Save & Close", "ذخیره و بستن"),
+    ("settings.cancel", "Cancel", "انصراف"),
+    (
+        "settings.preview_note",
+        "Changes preview live; Cancel restores previous values.",
+        "تغییرات زنده پیش‌نمایش می‌شوند؛ انصراف مقادیر قبلی را برمی‌گرداند.",
+    ),
+    ("settings.theme", "Theme", "پوسته"),
+    ("settings.typography", "Typography", "تایپوگرافی و فونت"),
+    ("settings.icon_pack", "Icon Pack", "بسته آیکون"),
+    ("settings.language", "Language", "زبان رابط"),
+    ("settings.download_persian_pack", "Download Persian Pack (Vazirmatn Font + FA)", "دانلود بسته فارسی (فونت وزیرمتن + ترجمه)"),
+    ("settings.open_packs_folder", "Open Packs Folder", "باز کردن پوشه پک‌ها"),
+    (
+        "settings.rtl_note",
+        "Note: Right-to-left (RTL) text shaping in egui is experimental; some Persian labels may appear reversed/disconnected.",
+        "توجه: شکل‌دهی راست‌به‌چپ (RTL) در egui آزمایشی است؛ برخی متون فارسی ممکن است برعکس یا جدا نمایش داده شوند.",
+    ),
+    // Common buttons
+    ("btn.open_folder", "Open Folder", "باز کردن پوشه"),
+    ("btn.open_file", "Open File", "باز کردن فایل"),
+    ("btn.new_project", "New Project", "پروژه جدید"),
+    ("btn.refresh", "Refresh", "تازه‌سازی"),
+    ("btn.install", "Install", "نصب"),
+    ("btn.commit", "Commit", "کامیت"),
+    ("btn.push", "Push", "ارسال"),
+    ("btn.pull", "Pull", "دریافت"),
+    ("btn.sync", "Sync", "همگام‌سازی"),
+    ("btn.clear", "Clear", "پاک کردن"),
+    ("btn.cancel", "Cancel", "انصراف"),
+    ("btn.delete", "Delete", "حذف"),
+    ("btn.close", "Close", "بستن"),
+    ("btn.got_it", "Got it", "متوجه شدم"),
+];
+
+/// Fast zero-allocation static lookup returning built-in English or Persian text.
+pub fn tr(lang: UiLanguage, key: &str) -> &'static str {
+    for &(k, en, fa) in DICTIONARY {
+        if k == key {
+            return match lang {
+                UiLanguage::English => en,
+                UiLanguage::Persian => fa,
+            };
+        }
+    }
+    ""
+}
+
+/// Generates the full pretty-printed Persian (`fa.json`) locale file content.
+pub fn builtin_persian_locale_json() -> String {
+    let mut map = BTreeMap::new();
+    for &(k, _en, fa) in DICTIONARY {
+        map.insert(k, fa);
+    }
+    serde_json::to_string_pretty(&map).unwrap_or_else(|_| "{}".to_owned())
+}
+
+/// Runtime locale table combining built-in translations with optional `packs/locales/fa.json`.
+#[derive(Debug, Clone)]
+pub struct LocaleTable {
+    lang: UiLanguage,
+    overrides: HashMap<String, String>,
+}
+
+impl Default for LocaleTable {
+    fn default() -> Self {
+        Self::new(UiLanguage::English)
+    }
+}
+
+impl LocaleTable {
+    pub fn new(lang: UiLanguage) -> Self {
+        Self {
+            lang,
+            overrides: HashMap::new(),
+        }
+    }
+
+    pub fn load_with_locales_dir(lang: UiLanguage, locales_dir: &Path) -> Self {
+        let mut overrides = HashMap::new();
+        if lang == UiLanguage::Persian {
+            let file = locales_dir.join("fa.json");
+            if let Ok(raw) = fs::read_to_string(&file) {
+                if let Ok(parsed) = serde_json::from_str::<HashMap<String, String>>(&raw) {
+                    overrides = parsed;
+                }
+            }
+        }
+        Self { lang, overrides }
+    }
+
+    pub fn language(&self) -> UiLanguage {
+        self.lang
+    }
+
+    pub fn get<'a>(&'a self, key: &'a str) -> &'a str {
+        if let Some(custom) = self.overrides.get(key) {
+            if !custom.is_empty() {
+                return custom.as_str();
+            }
+        }
+        let fallback = tr(self.lang, key);
+        if !fallback.is_empty() {
+            return fallback;
+        }
+        let en = tr(UiLanguage::English, key);
+        if !en.is_empty() {
+            en
+        } else {
+            key
+        }
+    }
+
+    pub fn persian_locale_file(locales_dir: &Path) -> PathBuf {
+        locales_dir.join("fa.json")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn static_translation_lookup_covers_english_and_persian() {
+        assert_eq!(tr(UiLanguage::English, "menu.file"), "File");
+        assert_eq!(tr(UiLanguage::Persian, "menu.file"), "فایل");
+        assert_eq!(tr(UiLanguage::English, "tab.packages"), "Packages");
+        assert_eq!(tr(UiLanguage::Persian, "tab.packages"), "بسته‌ها");
+        assert_eq!(tr(UiLanguage::English, "btn.commit"), "Commit");
+        assert_eq!(tr(UiLanguage::Persian, "btn.commit"), "کامیت");
+        assert_eq!(tr(UiLanguage::English, "settings.save_close"), "Save & Close");
+        assert_eq!(tr(UiLanguage::Persian, "settings.save_close"), "ذخیره و بستن");
+        assert_eq!(tr(UiLanguage::English, "nonexistent.key"), "");
+    }
+
+    #[test]
+    fn locale_table_merges_fa_json_override_and_falls_back_cleanly() {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!("pyrust_i18n_{}_{nonce}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let fa_json = builtin_persian_locale_json();
+        let parsed: HashMap<String, String> = serde_json::from_str(&fa_json).unwrap();
+        assert_eq!(parsed.get("menu.file").map(String::as_str), Some("فایل"));
+        assert!(parsed.len() >= 40);
+
+        fs::write(
+            dir.join("fa.json"),
+            r#"{"menu.file": "پرونده", "custom.greeting": "سلام"}"#,
+        )
+        .unwrap();
+
+        let table = LocaleTable::load_with_locales_dir(UiLanguage::Persian, &dir);
+        assert_eq!(table.get("menu.file"), "پرونده");
+        assert_eq!(table.get("custom.greeting"), "سلام");
+        // Missing key in fa.json falls back to built-in Persian.
+        assert_eq!(table.get("menu.run"), "اجرا");
+        // Completely unknown key echoes key safely.
+        assert_eq!(table.get("totally.unknown"), "totally.unknown");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

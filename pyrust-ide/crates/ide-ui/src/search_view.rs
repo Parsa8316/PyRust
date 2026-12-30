@@ -1,5 +1,6 @@
 use crate::icons::close_icon_button;
 use crate::theme::IdeTheme;
+use crate::ui_kit::{ghost_button_colored, primary_button, subtle_button_sized};
 use egui::{
     text::LayoutJob, Align, Color32, FontId, Id, Key, Layout, Margin, Order, Pos2, Rect, RichText,
     Rounding, Sense, Stroke, TextFormat,
@@ -18,7 +19,6 @@ const HOVER_BG: Color32 = Color32::from_rgb(40, 43, 49);
 const PILL_ACTIVE_BG: Color32 = Color32::from_rgb(46, 67, 110);
 const PILL_ACTIVE_BORDER: Color32 = Color32::from_rgb(86, 168, 245);
 const PILL_INACTIVE_BG: Color32 = Color32::from_rgb(38, 40, 45);
-const ACCENT_BLUE: Color32 = Color32::from_rgb(53, 116, 240);
 const MATCH_BG: Color32 = Color32::from_rgb(46, 67, 110);
 const MATCH_FG: Color32 = Color32::from_rgb(124, 196, 255);
 const TEXT_BRIGHT: Color32 = Color32::from_rgb(228, 232, 238);
@@ -174,6 +174,7 @@ pub fn show_search_view(
     ui: &mut egui::Ui,
     state: &mut SearchPanelState,
     modal_open: bool,
+    theme: &IdeTheme,
 ) -> SearchViewAction {
     let mut action = SearchViewAction::None;
     let query_input_id = Id::new("pyrust_search_query_input");
@@ -206,8 +207,7 @@ pub fn show_search_view(
         |ui| {
             ui.spacing_mut().item_spacing.x = 5.0_f32;
             let chevron = if state.replace_expanded { "v" } else { ">" };
-            if ui
-                .add_enabled(!modal_open, egui::Button::new(chevron).small())
+            if ghost_button_colored(ui, theme, chevron, None, !modal_open)
                 .on_hover_text("Toggle Replace (Ctrl+Shift+R)")
                 .clicked()
             {
@@ -356,25 +356,14 @@ pub fn show_search_view(
                         .summary
                         .as_ref()
                         .is_some_and(|s| s.error.is_none() && s.total_matches > 0);
-                if ui
-                    .add_enabled(
-                        can_replace_all,
-                        egui::Button::new(
-                            RichText::new("Replace All")
-                                .small()
-                                .color(if can_replace_all {
-                                    Color32::WHITE
-                                } else {
-                                    TEXT_MUTED
-                                }),
-                        )
-                        .fill(if can_replace_all {
-                            ACCENT_BLUE
-                        } else {
-                            PILL_INACTIVE_BG
-                        }),
-                    )
-                    .clicked()
+                if primary_button(
+                    ui,
+                    theme,
+                    "Replace All",
+                    can_replace_all,
+                    egui::vec2(88.0_f32, 24.0_f32),
+                )
+                .clicked()
                 {
                     action = SearchViewAction::RequestReplaceAll;
                 }
@@ -533,6 +522,7 @@ pub fn show_search_view(
                     is_collapsed,
                     replace_expanded,
                     modal_open,
+                    theme,
                     &mut toggle_file,
                     &mut action,
                 );
@@ -603,7 +593,15 @@ pub fn show_search_view(
                                 .max_rect(btn_rect)
                                 .layout(Layout::centered_and_justified(egui::Direction::LeftToRight)),
                         );
-                        if child.small_button("Replace").clicked() {
+                        if subtle_button_sized(
+                            &mut child,
+                            theme,
+                            "Replace",
+                            true,
+                            egui::vec2(52.0_f32, 18.0_f32),
+                        )
+                        .clicked()
+                        {
                             action = SearchViewAction::ReplaceSingle {
                                 path: file_res.path.clone(),
                                 byte_range: mat.file_byte_range,
@@ -783,15 +781,14 @@ pub fn show_replace_all_confirm_modal(
                         Layout::right_to_left(Align::Center),
                         |ui| {
                             ui.add_space(12.0_f32);
-                            if ui
-                                .add(
-                                    egui::Button::new(
-                                        RichText::new("Replace All").color(Color32::WHITE).strong(),
-                                    )
-                                    .fill(ACCENT_BLUE)
-                                    .min_size(egui::vec2(96.0_f32, 26.0_f32)),
-                                )
-                                .clicked()
+                            if primary_button(
+                                ui,
+                                theme,
+                                "Replace All",
+                                true,
+                                egui::vec2(96.0_f32, 26.0_f32),
+                            )
+                            .clicked()
                             {
                                 action = ReplaceConfirmAction::Confirm {
                                     target_files: state.target_files.clone(),
@@ -800,12 +797,14 @@ pub fn show_replace_all_confirm_modal(
                                 };
                             }
                             ui.add_space(8.0_f32);
-                            if ui
-                                .add(
-                                    egui::Button::new("Cancel")
-                                        .min_size(egui::vec2(72.0_f32, 26.0_f32)),
-                                )
-                                .clicked()
+                            if subtle_button_sized(
+                                ui,
+                                theme,
+                                "Cancel",
+                                true,
+                                egui::vec2(72.0_f32, 26.0_f32),
+                            )
+                            .clicked()
                             {
                                 action = ReplaceConfirmAction::Cancel;
                             }
@@ -828,12 +827,14 @@ fn should_close_on_outside_click(
     !just_opened && !popup_open && primary_pressed && interact_pos.is_some_and(|p| !card_rect.contains(p))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_file_header(
     ui: &mut egui::Ui,
     file_res: &FileSearchResults,
     is_collapsed: bool,
     replace_expanded: bool,
     modal_open: bool,
+    theme: &IdeTheme,
     toggle_file: &mut Option<PathBuf>,
     action: &mut SearchViewAction,
 ) {
@@ -891,7 +892,15 @@ fn render_file_header(
                 .max_rect(btn_rect)
                 .layout(Layout::centered_and_justified(egui::Direction::LeftToRight)),
         );
-        if child.small_button("Replace File").clicked() {
+        if subtle_button_sized(
+            &mut child,
+            theme,
+            "Replace File",
+            true,
+            egui::vec2(80.0_f32, 18.0_f32),
+        )
+        .clicked()
+        {
             *action = SearchViewAction::ReplaceFile {
                 path: file_res.path.clone(),
             };

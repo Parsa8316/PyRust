@@ -1,5 +1,6 @@
 use crate::git_view::git_status_color;
 use crate::icons::{entry_icon_kind, icon_button, paint_entry_icon, ToolIcon};
+use crate::svg_icons::IconPackCache;
 use crate::theme::IdeTheme;
 use egui::{Color32, Event, Id, Key, Order, Pos2, Rect, RichText, Rounding, Sense, Stroke};
 use ide_core::{FileLabelDisplayMode, GitChangeKind};
@@ -85,6 +86,7 @@ struct RenderContext<'a> {
     active_scope_is_dir_sel: bool,
     active_scope_depth: usize,
     git_decorations: &'a GitTreeDecorations,
+    icon_cache: &'a mut IconPackCache,
     file_label_display: FileLabelDisplayMode,
     theme: &'a IdeTheme,
     modal_open: bool,
@@ -277,6 +279,7 @@ impl ProjectTree {
         ui: &mut egui::Ui,
         active_file: Option<&Path>,
         git_decorations: &GitTreeDecorations,
+        icon_cache: &mut IconPackCache,
         file_label_display: FileLabelDisplayMode,
         theme: &IdeTheme,
         modal_open: bool,
@@ -413,6 +416,7 @@ impl ProjectTree {
             active_scope_is_dir_sel,
             active_scope_depth,
             git_decorations,
+            icon_cache,
             file_label_display,
             theme,
             modal_open,
@@ -827,17 +831,34 @@ impl ProjectTree {
                 let mut cursor_x = base_x + 12.0_f32;
                 if show_icon {
                     let icon_rect = Rect::from_center_size(
-                        Pos2::new(cursor_x + 7.0_f32, center_y),
-                        egui::vec2(14.0_f32, 14.0_f32),
+                        Pos2::new(cursor_x + 8.0_f32, center_y),
+                        egui::vec2(16.0_f32, 16.0_f32),
                     );
-                    paint_entry_icon(
-                        ui.painter(),
-                        icon_rect,
-                        entry_icon_kind(&entry.path, true, is_expanded),
-                        theme,
-                        is_cut,
-                    );
-                    cursor_x += 18.0_f32;
+                    if let Some(tex) =
+                        rctx.icon_cache
+                            .get_or_load(ui.ctx(), &entry.path, true, is_expanded)
+                    {
+                        let tint = if is_cut {
+                            Color32::from_rgba_unmultiplied(255, 255, 255, 115)
+                        } else {
+                            Color32::WHITE
+                        };
+                        ui.painter().image(
+                            tex.id(),
+                            icon_rect,
+                            Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0_f32, 1.0_f32)),
+                            tint,
+                        );
+                    } else {
+                        paint_entry_icon(
+                            ui.painter(),
+                            icon_rect.shrink(1.0_f32),
+                            entry_icon_kind(&entry.path, true, is_expanded),
+                            theme,
+                            is_cut,
+                        );
+                    }
+                    cursor_x += 20.0_f32;
                 }
                 let label = if dir_dirty {
                     format!("{} *", entry.name)
@@ -870,17 +891,34 @@ impl ProjectTree {
                 let mut cursor_x = base_x + 12.0_f32;
                 if show_icon {
                     let icon_rect = Rect::from_center_size(
-                        Pos2::new(cursor_x + 7.0_f32, center_y),
-                        egui::vec2(14.0_f32, 14.0_f32),
+                        Pos2::new(cursor_x + 8.0_f32, center_y),
+                        egui::vec2(16.0_f32, 16.0_f32),
                     );
-                    paint_entry_icon(
-                        ui.painter(),
-                        icon_rect,
-                        entry_icon_kind(&entry.path, false, false),
-                        theme,
-                        is_cut,
-                    );
-                    cursor_x += 18.0_f32;
+                    if let Some(tex) =
+                        rctx.icon_cache
+                            .get_or_load(ui.ctx(), &entry.path, false, false)
+                    {
+                        let tint = if is_cut {
+                            Color32::from_rgba_unmultiplied(255, 255, 255, 115)
+                        } else {
+                            Color32::WHITE
+                        };
+                        ui.painter().image(
+                            tex.id(),
+                            icon_rect,
+                            Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0_f32, 1.0_f32)),
+                            tint,
+                        );
+                    } else {
+                        paint_entry_icon(
+                            ui.painter(),
+                            icon_rect.shrink(1.0_f32),
+                            entry_icon_kind(&entry.path, false, false),
+                            theme,
+                            is_cut,
+                        );
+                    }
+                    cursor_x += 20.0_f32;
                 }
                 if show_type_badge {
                     let tag_galley =

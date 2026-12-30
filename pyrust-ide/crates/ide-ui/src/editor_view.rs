@@ -5,7 +5,7 @@ use egui::{
     Color32, CursorIcon, Event, EventFilter, FontId, Galley, Id, Key, Order, PointerButton, Pos2,
     Rect, Rounding, Sense, Stroke, TextFormat,
 };
-use ide_core::{CompletionItem, CompletionKind, Diagnostic, GutterDiffMark};
+use ide_core::{CompletionItem, CompletionKind, Diagnostic, DiagnosticSeverity, GutterDiffMark};
 use ide_editor::{Document, HighlightKind};
 use std::collections::BTreeSet;
 use std::ops::Range;
@@ -27,7 +27,9 @@ const INDENT_BLANK_SCAN_LIMIT: usize = 40;
 const POPUP_WIDTH: f32 = 380.0;
 const POPUP_MAX_HEIGHT: f32 = 240.0;
 
-const ERROR_COLOR: Color32 = Color32::from_rgb(235, 87, 87);
+const ERROR_COLOR: Color32 = Color32::from_rgb(0xF7, 0x54, 0x64);
+const WARNING_COLOR: Color32 = Color32::from_rgb(0xE5, 0xB5, 0x67);
+const INFO_COLOR: Color32 = Color32::from_rgb(0x90, 0x99, 0xA8);
 
 #[derive(Debug, Clone, Copy)]
 pub struct EditorViewConfig {
@@ -1767,7 +1769,7 @@ fn render_lines_block(
         Stroke::new(1.0_f32, theme.gutter_divider),
     );
 
-    let mut hovered_diag_msg: Option<&str> = None;
+    let mut hovered_diag: Option<&Diagnostic> = None;
     let mut hovered_fold_tooltip: Option<String> = None;
     let caret_height = (font_id.size * 1.25_f32).clamp(12.0_f32, row_height - 2.0_f32);
 
@@ -2099,16 +2101,19 @@ fn render_lines_block(
             }
         }
 
-        // Exact Galley-aligned red wavy underlines for live syntax diagnostics.
+        // Exact Galley-aligned squiggly/dotted underlines for live diagnostics.
         if !diagnostics.is_empty() {
-            let mut line_has_diag = false;
+            let mut line_top_severity: Option<DiagnosticSeverity> = None;
             for diag in diagnostics {
                 let d_start = diag.line as usize;
                 let d_end = diag.end_line as usize;
                 if line_idx < d_start || line_idx > d_end {
                     continue;
                 }
-                line_has_diag = true;
+                line_top_severity = Some(match line_top_severity {
+                    Some(prev) if prev <= diag.severity => prev,
+                    _ => diag.severity,
+                });
                 let from_col = if line_idx == d_start {
                     diag.col as usize
                 } else {
@@ -2120,28 +2125,49 @@ fn render_lines_block(
                     layout.line_len_chars
                 };
                 let to_col = raw_to_col.max(from_col + 1);
-                let x0 = layout.x_for_col(from_col, text_x);
+                let x0 = if from_col >= layout.line_len_chars && layout.line_len_chars > 0 {
+                    layout.x_for_col(layout.line_len_chars, text_x)
+                } else {
+                    layout.x_for_col(from_col.min(layout.line_len_chars), text_x)
+                };
                 let x1 = if to_col > layout.line_len_chars {
                     layout.x_for_col(layout.line_len_chars, text_x) + space_width
                 } else {
-                    layout.x_for_col(to_col, text_x).max(x0 + space_width * 0.6_f32)
+                    layout
+                        .x_for_col(to_col, text_x)
+                        .max(x0 + space_width * 0.6_f32)
                 };
                 let uy = (text_y + font_row_height - 1.0_f32).min(y + row_height - 2.0_f32);
-                draw_squiggly_underline(&painter, x0, x1, uy, ERROR_COLOR);
+                match diag.severity {
+                    DiagnosticSeverity::Error => {
+                        draw_squiggly_underline(&painter, x0, x1, uy, ERROR_COLOR);
+                    }
+                    DiagnosticSeverity::Warning => {
+                        draw_squiggly_underline(&painter, x0, x1, uy, WARNING_COLOR);
+                    }
+                    DiagnosticSeverity::Info => {
+                        draw_dotted_underline(&painter, x0, x1, uy, INFO_COLOR);
+                    }
+                }
 
                 if let Some(hp) = hover_pos {
                     let hit = Rect::from_min_max(Pos2::new(x0, y), Pos2::new(x1, y + row_height));
                     if hit.contains(hp) {
-                        hovered_diag_msg = Some(diag.message.as_str());
+                        let replace = hovered_diag
+                            .is_none_or(|prev| diag.severity < prev.severity);
+                        if replace {
+                            hovered_diag = Some(diag);
+                        }
                     }
                 }
             }
 
-            if line_has_diag {
+            if let Some(sev) = line_top_severity {
+                let dot_color = diagnostic_severity_color(sev);
                 painter.circle_filled(
                     Pos2::new(rect.left() + 8.0_f32, line_center_y),
                     2.4_f32,
-                    ERROR_COLOR,
+                    dot_color,
                 );
             }
         }
@@ -2168,15 +2194,33 @@ fn render_lines_block(
         }
     }
 
-    if let Some(msg) = hovered_diag_msg.filter(|_| !input_blocked) {
+    if let Some(diag) = hovered_diag.filter(|_| !input_blocked) {
+        let (badge, sev_color) = diagnostic_severity_badge(diag.severity);
         egui::show_tooltip_at_pointer(
             ui.ctx(),
             ui.layer_id(),
             Id::new(("diag_tooltip", editor_id)),
             |ui| {
+                ui.set_max_width(480.0_f32);
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new(badge)
+                            .color(sev_color)
+                            .strong()
+                            .small(),
+                    );
+                    if let Some(code) = diag.code.as_deref() {
+                        ui.label(
+                            egui::RichText::new(format!("[{code}]"))
+                                .color(theme.text_muted)
+                                .monospace()
+                                .small(),
+                        );
+                    }
+                });
                 ui.label(
-                    egui::RichText::new(msg)
-                        .color(Color32::from_rgb(245, 165, 160))
+                    egui::RichText::new(diag.message.as_str())
+                        .color(theme.text_primary)
                         .small(),
                 );
             },
@@ -2397,6 +2441,31 @@ fn compute_active_indent_guide(
     }
 
     Some((active_level, start, end))
+}
+
+fn diagnostic_severity_color(severity: DiagnosticSeverity) -> Color32 {
+    match severity {
+        DiagnosticSeverity::Error => ERROR_COLOR,
+        DiagnosticSeverity::Warning => WARNING_COLOR,
+        DiagnosticSeverity::Info => INFO_COLOR,
+    }
+}
+
+fn diagnostic_severity_badge(severity: DiagnosticSeverity) -> (&'static str, Color32) {
+    match severity {
+        DiagnosticSeverity::Error => ("ERROR", ERROR_COLOR),
+        DiagnosticSeverity::Warning => ("WARNING", WARNING_COLOR),
+        DiagnosticSeverity::Info => ("INFO", INFO_COLOR),
+    }
+}
+
+fn draw_dotted_underline(painter: &egui::Painter, x0: f32, x1: f32, y: f32, color: Color32) {
+    let mut x = x0;
+    while x < x1 {
+        let seg_end = (x + 2.0_f32).min(x1);
+        painter.line_segment([Pos2::new(x, y), Pos2::new(seg_end, y)], Stroke::new(1.2_f32, color));
+        x += 4.5_f32;
+    }
 }
 
 fn draw_squiggly_underline(painter: &egui::Painter, x0: f32, x1: f32, y: f32, color: Color32) {

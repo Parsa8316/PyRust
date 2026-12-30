@@ -1,5 +1,5 @@
 use egui::{Color32, FontData, FontDefinitions, FontFamily, Stroke, Visuals};
-use ide_core::ThemeId;
+use ide_core::{parse_hex_color, CustomFontInfo, CustomThemeFile, ThemeId, VAZIRMATN_FILENAME};
 use ide_editor::HighlightKind;
 use std::fs;
 use std::path::PathBuf;
@@ -84,6 +84,111 @@ impl IdeTheme {
             ThemeId::NordDark => Self::nord_dark(),
             ThemeId::TokyoNight => Self::tokyo_night(),
             ThemeId::JetBrainsLight => Self::jetbrains_light(),
+        }
+    }
+
+    pub fn from_custom(custom: &CustomThemeFile) -> Self {
+        let mut base = if custom.is_light {
+            Self::jetbrains_light()
+        } else {
+            Self::jetbrains_dark()
+        };
+        let c = &custom.colors;
+        let apply = |field: &mut Color32, hex: &str| {
+            if let Ok([r, g, b, a]) = parse_hex_color(hex) {
+                *field = if a == 255 {
+                    Color32::from_rgb(r, g, b)
+                } else {
+                    Color32::from_rgba_unmultiplied(r, g, b, a)
+                };
+            }
+        };
+        base.is_light = custom.is_light;
+        apply(&mut base.chrome_bg, &c.chrome_bg);
+        apply(&mut base.panel_bg, &c.panel_bg);
+        apply(&mut base.card_bg, &c.card_bg);
+        apply(&mut base.input_bg, &c.input_bg);
+        apply(&mut base.border, &c.border);
+        apply(&mut base.divider, &c.divider);
+        apply(&mut base.hover_bg, &c.hover_bg);
+        apply(&mut base.selected_bg, &c.selected_bg);
+        apply(&mut base.text_primary, &c.text_primary);
+        apply(&mut base.text_muted, &c.text_muted);
+        apply(&mut base.accent, &c.accent);
+        apply(&mut base.editor_bg, &c.editor_bg);
+        apply(&mut base.cell_bg, &c.cell_bg);
+        apply(&mut base.gutter_bg, &c.gutter_bg);
+        apply(&mut base.gutter_divider, &c.gutter_divider);
+        apply(&mut base.active_line_bg, &c.active_line_bg);
+        apply(&mut base.active_line_num, &c.active_line_num);
+        apply(&mut base.inactive_line_num, &c.inactive_line_num);
+        apply(&mut base.selection_bg, &c.selection_bg);
+        apply(&mut base.caret, &c.caret);
+        base.caret_unfocused = Color32::from_rgba_unmultiplied(
+            base.caret.r(),
+            base.caret.g(),
+            base.caret.b(),
+            90,
+        );
+        apply(&mut base.syn_plain, &c.syn_plain);
+        apply(&mut base.syn_keyword, &c.syn_keyword);
+        apply(&mut base.syn_string, &c.syn_string);
+        apply(&mut base.syn_comment, &c.syn_comment);
+        apply(&mut base.syn_number, &c.syn_number);
+        apply(&mut base.syn_function, &c.syn_function);
+        apply(&mut base.syn_builtin, &c.syn_builtin);
+        apply(&mut base.syn_type, &c.syn_type);
+        apply(&mut base.syn_parameter, &c.syn_parameter);
+        apply(&mut base.syn_constant, &c.syn_constant);
+        apply(&mut base.syn_decorator, &c.syn_decorator);
+        apply(&mut base.term_bg, &c.term_bg);
+        apply(&mut base.term_fg, &c.term_fg);
+        apply(&mut base.term_cursor, &c.term_cursor);
+        base
+    }
+
+    pub fn to_custom_file(&self, name: &str) -> CustomThemeFile {
+        use ide_core::{format_hex_color, CustomThemeColors};
+        let hex = |c: Color32| format_hex_color([c.r(), c.g(), c.b(), c.a()]);
+        CustomThemeFile {
+            name: name.to_owned(),
+            is_light: self.is_light,
+            colors: CustomThemeColors {
+                chrome_bg: hex(self.chrome_bg),
+                panel_bg: hex(self.panel_bg),
+                card_bg: hex(self.card_bg),
+                input_bg: hex(self.input_bg),
+                border: hex(self.border),
+                divider: hex(self.divider),
+                hover_bg: hex(self.hover_bg),
+                selected_bg: hex(self.selected_bg),
+                text_primary: hex(self.text_primary),
+                text_muted: hex(self.text_muted),
+                accent: hex(self.accent),
+                editor_bg: hex(self.editor_bg),
+                cell_bg: hex(self.cell_bg),
+                gutter_bg: hex(self.gutter_bg),
+                gutter_divider: hex(self.gutter_divider),
+                active_line_bg: hex(self.active_line_bg),
+                active_line_num: hex(self.active_line_num),
+                inactive_line_num: hex(self.inactive_line_num),
+                selection_bg: hex(self.selection_bg),
+                caret: hex(self.caret),
+                syn_plain: hex(self.syn_plain),
+                syn_keyword: hex(self.syn_keyword),
+                syn_string: hex(self.syn_string),
+                syn_comment: hex(self.syn_comment),
+                syn_number: hex(self.syn_number),
+                syn_function: hex(self.syn_function),
+                syn_builtin: hex(self.syn_builtin),
+                syn_type: hex(self.syn_type),
+                syn_parameter: hex(self.syn_parameter),
+                syn_constant: hex(self.syn_constant),
+                syn_decorator: hex(self.syn_decorator),
+                term_bg: hex(self.term_bg),
+                term_fg: hex(self.term_fg),
+                term_cursor: hex(self.term_cursor),
+            },
         }
     }
 
@@ -455,9 +560,76 @@ pub fn apply_theme_to_egui(ctx: &egui::Context, theme: &IdeTheme) {
     visuals.faint_bg_color = theme.active_line_bg;
     visuals.selection.bg_fill = theme.selected_bg;
     visuals.selection.stroke = Stroke::new(1.0_f32, theme.accent);
+
+    let rounding = egui::Rounding::same(5.0_f32);
+    let subtle_border = Color32::from_rgba_unmultiplied(
+        theme.border.r(),
+        theme.border.g(),
+        theme.border.b(),
+        if theme.is_light { 165 } else { 125 },
+    );
+    let subtle_hover_fill = if theme.is_light {
+        Color32::from_rgba_unmultiplied(24, 32, 48, 16)
+    } else {
+        Color32::from_rgba_unmultiplied(255, 255, 255, 18)
+    };
+    let subtle_active_fill = if theme.is_light {
+        Color32::from_rgba_unmultiplied(24, 32, 48, 28)
+    } else {
+        Color32::from_rgba_unmultiplied(255, 255, 255, 28)
+    };
+    let subtle_idle_fill = if theme.is_light {
+        Color32::from_rgb(246, 247, 249)
+    } else {
+        Color32::from_rgba_unmultiplied(255, 255, 255, 8)
+    };
+
     visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, theme.divider);
     visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, theme.text_primary);
+    visuals.widgets.noninteractive.rounding = rounding;
+
+    visuals.widgets.inactive.weak_bg_fill = subtle_idle_fill;
+    visuals.widgets.inactive.bg_fill = subtle_idle_fill;
+    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, subtle_border);
+    visuals.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, theme.text_primary);
+    visuals.widgets.inactive.rounding = rounding;
+
+    visuals.widgets.hovered.weak_bg_fill = subtle_hover_fill;
+    visuals.widgets.hovered.bg_fill = theme.hover_bg;
+    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, theme.border);
+    visuals.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, theme.text_primary);
+    visuals.widgets.hovered.rounding = rounding;
+    visuals.widgets.hovered.expansion = 0.0_f32;
+
+    visuals.widgets.active.weak_bg_fill = subtle_active_fill;
+    visuals.widgets.active.bg_fill = theme.selected_bg;
+    visuals.widgets.active.bg_stroke = Stroke::new(1.0_f32, theme.accent);
+    visuals.widgets.active.fg_stroke = Stroke::new(1.0_f32, theme.text_primary);
+    visuals.widgets.active.rounding = rounding;
+    visuals.widgets.active.expansion = 0.0_f32;
+
+    visuals.widgets.open.weak_bg_fill = subtle_hover_fill;
+    visuals.widgets.open.bg_fill = theme.hover_bg;
+    visuals.widgets.open.bg_stroke = Stroke::new(1.0_f32, theme.accent);
+    visuals.widgets.open.fg_stroke = Stroke::new(1.0_f32, theme.text_primary);
+    visuals.widgets.open.rounding = rounding;
+
+    visuals.window_rounding = egui::Rounding::same(6.0_f32);
+    visuals.menu_rounding = egui::Rounding::same(6.0_f32);
+    visuals.popup_shadow = egui::epaint::Shadow {
+        offset: egui::vec2(0.0_f32, 6.0_f32),
+        blur: 16.0_f32,
+        spread: 0.0_f32,
+        color: Color32::from_rgba_unmultiplied(0, 0, 0, if theme.is_light { 36 } else { 115 }),
+    };
+
     ctx.set_visuals(visuals);
+    ctx.style_mut(|style| {
+        style.spacing.button_padding = egui::vec2(8.0_f32, 4.0_f32);
+        style.spacing.combo_height = 240.0_f32;
+        style.spacing.interact_size.y = 22.0_f32;
+        style.spacing.menu_margin = egui::Margin::same(6.0_f32);
+    });
 }
 
 pub fn discover_system_coding_fonts() -> Vec<DiscoveredFont> {
@@ -529,14 +701,75 @@ fn find_font_file(dirs: &[PathBuf], file_name: &str) -> Option<PathBuf> {
     None
 }
 
+pub fn find_persian_fallback_font(custom_fonts: &[CustomFontInfo]) -> Option<PathBuf> {
+    // Prefer downloaded/imported Vazirmatn font first.
+    if let Some(exact) = custom_fonts
+        .iter()
+        .find(|f| f.file_name.eq_ignore_ascii_case(VAZIRMATN_FILENAME))
+    {
+        return Some(exact.path.clone());
+    }
+    if let Some(vazir) = custom_fonts
+        .iter()
+        .find(|f| f.name.to_ascii_lowercase().contains("vazir"))
+    {
+        return Some(vazir.path.clone());
+    }
+
+    let mut dirs = Vec::new();
+    #[cfg(target_os = "windows")]
+    {
+        dirs.push(PathBuf::from(r"C:\Windows\Fonts"));
+        if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+            dirs.push(PathBuf::from(local).join(r"Microsoft\Windows\Fonts"));
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        dirs.push(PathBuf::from("/System/Library/Fonts"));
+        dirs.push(PathBuf::from("/Library/Fonts"));
+        if let Some(home) = std::env::var_os("HOME") {
+            dirs.push(PathBuf::from(home).join("Library/Fonts"));
+        }
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        dirs.push(PathBuf::from("/usr/share/fonts"));
+        dirs.push(PathBuf::from("/usr/local/share/fonts"));
+        if let Some(home) = std::env::var_os("HOME") {
+            dirs.push(PathBuf::from(home).join(".local/share/fonts"));
+            dirs.push(PathBuf::from(home).join(".fonts"));
+        }
+    }
+
+    for candidate in [
+        "Vazirmatn-Regular.ttf",
+        "tahoma.ttf",
+        "segoeui.ttf",
+        "arial.ttf",
+        "DejaVuSans.ttf",
+        "NotoSansArabic-Regular.ttf",
+    ] {
+        if let Some(p) = find_font_file(&dirs, candidate) {
+            return Some(p);
+        }
+    }
+    None
+}
+
 pub fn apply_editor_font(
     ctx: &egui::Context,
     font_choice: &str,
     available_fonts: &[DiscoveredFont],
+    custom_fonts: &[CustomFontInfo],
+    persian_fallback_enabled: bool,
 ) {
     let mut fonts = FontDefinitions::default();
     if font_choice != "Built-in" {
-        let selected = if font_choice == "Auto" {
+        let selected_custom = custom_fonts
+            .iter()
+            .find(|f| f.name == font_choice || f.file_name == font_choice);
+        let selected_system = if font_choice == "Auto" {
             available_fonts.first()
         } else {
             available_fonts
@@ -544,7 +777,18 @@ pub fn apply_editor_font(
                 .find(|f| f.display_name == font_choice)
                 .or_else(|| available_fonts.first())
         };
-        if let Some(font) = selected {
+
+        if let Some(custom) = selected_custom {
+            if let Ok(bytes) = fs::read(&custom.path) {
+                let key = format!("custom:{}", custom.name);
+                fonts.font_data.insert(key.clone(), FontData::from_owned(bytes));
+                fonts
+                    .families
+                    .entry(FontFamily::Monospace)
+                    .or_default()
+                    .insert(0, key);
+            }
+        } else if let Some(font) = selected_system {
             if let Ok(bytes) = fs::read(&font.path) {
                 let key = font.display_name.clone();
                 fonts.font_data.insert(key.clone(), FontData::from_owned(bytes));
@@ -553,6 +797,27 @@ pub fn apply_editor_font(
                     .entry(FontFamily::Monospace)
                     .or_default()
                     .insert(0, key);
+            }
+        }
+    }
+
+    // Append Persian/Arabic glyph fallback at the END of both families so Latin/monospace
+    // metrics stay intact while Persian filenames, UI labels, and comments remain readable.
+    if persian_fallback_enabled {
+        if let Some(fa_path) = find_persian_fallback_font(custom_fonts) {
+            if let Ok(bytes) = fs::read(&fa_path) {
+                let key = "pyrust_persian_fallback".to_owned();
+                fonts.font_data.insert(key.clone(), FontData::from_owned(bytes));
+                fonts
+                    .families
+                    .entry(FontFamily::Proportional)
+                    .or_default()
+                    .push(key.clone());
+                fonts
+                    .families
+                    .entry(FontFamily::Monospace)
+                    .or_default()
+                    .push(key);
             }
         }
     }

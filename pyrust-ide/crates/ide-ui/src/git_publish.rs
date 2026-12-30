@@ -1,5 +1,6 @@
 use crate::icons::close_icon_button;
 use crate::theme::IdeTheme;
+use crate::ui_kit::{primary_button, segmented_tab, subtle_button, subtle_button_sized};
 use egui::{
     Align, Color32, FontId, Id, Key, Layout, Margin, Order, Pos2, Rect, Rounding, Sense,
     Stroke,
@@ -12,9 +13,6 @@ const MODAL_BORDER: Color32 = Color32::from_rgb(67, 69, 74);
 const DIVIDER_COLOR: Color32 = Color32::from_rgb(57, 59, 64);
 const INPUT_BG: Color32 = Color32::from_rgb(30, 31, 34);
 const INPUT_BORDER: Color32 = Color32::from_rgb(76, 82, 94);
-const SELECTED_BG: Color32 = Color32::from_rgb(46, 67, 110);
-const SELECTED_BORDER: Color32 = Color32::from_rgb(86, 168, 245);
-const ACCENT_BLUE: Color32 = Color32::from_rgb(53, 116, 240);
 const TEXT_BRIGHT: Color32 = Color32::from_rgb(228, 232, 238);
 const TEXT_MUTED: Color32 = Color32::from_rgb(148, 154, 166);
 const OK_GREEN: Color32 = Color32::from_rgb(106, 171, 115);
@@ -251,30 +249,9 @@ pub fn show_git_publish_modal(
                                                                 ),
                                                             ] {
                                                                 let active = state.tab == tab;
-                                                                let btn = egui::Button::new(
-                                                                    egui::RichText::new(label)
-                                                                        .small()
-                                                                        .color(if active {
-                                                                            TEXT_BRIGHT
-                                                                        } else {
-                                                                            TEXT_MUTED
-                                                                        }),
-                                                                )
-                                                                .fill(if active {
-                                                                    SELECTED_BG
-                                                                } else {
-                                                                    Color32::from_rgb(52, 55, 61)
-                                                                })
-                                                                .stroke(Stroke::new(
-                                                                    1.0_f32,
-                                                                    if active {
-                                                                        SELECTED_BORDER
-                                                                    } else {
-                                                                        MODAL_BORDER
-                                                                    },
-                                                                ))
-                                                                .rounding(Rounding::same(4.0_f32));
-                                                                if ui.add(btn).clicked() {
+                                                                if segmented_tab(ui, theme, label, active)
+                                                                    .clicked()
+                                                                {
                                                                     state.tab = tab;
                                                                     state.error_text = None;
                                                                 }
@@ -287,6 +264,7 @@ pub fn show_git_publish_modal(
                                                             render_gh_tab(
                                                                 ui,
                                                                 state,
+                                                                theme,
                                                                 inner_w,
                                                                 has_commits,
                                                                 repo_name_err.as_deref(),
@@ -347,19 +325,15 @@ pub fn show_git_publish_modal(
                                                 && !state.checking_gh
                                                 && gh_authenticated
                                                 && repo_name_err.is_none();
-                                            let btn = egui::Button::new(
-                                                egui::RichText::new("Publish to GitHub")
-                                                    .strong()
-                                                    .color(Color32::WHITE),
+                                            if primary_button(
+                                                ui,
+                                                theme,
+                                                "Publish to GitHub",
+                                                can_publish,
+                                                egui::vec2(138.0_f32, 28.0_f32),
                                             )
-                                            .fill(if can_publish {
-                                                ACCENT_BLUE
-                                            } else {
-                                                Color32::from_rgb(65, 70, 80)
-                                            })
-                                            .rounding(Rounding::same(4.0_f32))
-                                            .min_size(egui::vec2(138.0_f32, 28.0_f32));
-                                            if ui.add_enabled(can_publish, btn).clicked() {
+                                            .clicked()
+                                            {
                                                 state.error_text = None;
                                                 action = GitPublishAction::Publish {
                                                     repo_name: state.repo_name.trim().to_owned(),
@@ -372,19 +346,15 @@ pub fn show_git_publish_modal(
                                         }
                                         GitPublishTab::ManualRemote => {
                                             let can_add = !state.busy && remote_err.is_none();
-                                            let btn = egui::Button::new(
-                                                egui::RichText::new("Add Remote")
-                                                    .strong()
-                                                    .color(Color32::WHITE),
+                                            if primary_button(
+                                                ui,
+                                                theme,
+                                                "Add Remote",
+                                                can_add,
+                                                egui::vec2(104.0_f32, 28.0_f32),
                                             )
-                                            .fill(if can_add {
-                                                ACCENT_BLUE
-                                            } else {
-                                                Color32::from_rgb(65, 70, 80)
-                                            })
-                                            .rounding(Rounding::same(4.0_f32))
-                                            .min_size(egui::vec2(104.0_f32, 28.0_f32));
-                                            if ui.add_enabled(can_add, btn).clicked() {
+                                            .clicked()
+                                            {
                                                 state.error_text = None;
                                                 action = GitPublishAction::AddRemote {
                                                     name: state.remote_name.trim().to_owned(),
@@ -394,12 +364,15 @@ pub fn show_git_publish_modal(
                                         }
                                     }
 
-                                    let cancel = egui::Button::new(
-                                        egui::RichText::new("Cancel").color(TEXT_BRIGHT),
+                                    if subtle_button_sized(
+                                        ui,
+                                        theme,
+                                        "Cancel",
+                                        !state.busy,
+                                        egui::vec2(76.0_f32, 28.0_f32),
                                     )
-                                    .rounding(Rounding::same(4.0_f32))
-                                    .min_size(egui::vec2(76.0_f32, 28.0_f32));
-                                    if ui.add_enabled(!state.busy, cancel).clicked() {
+                                    .clicked()
+                                    {
                                         action = GitPublishAction::Close;
                                     }
                                 },
@@ -416,6 +389,7 @@ pub fn show_git_publish_modal(
 fn render_gh_tab(
     ui: &mut egui::Ui,
     state: &mut GitPublishState,
+    theme: &IdeTheme,
     inner_w: f32,
     has_commits: bool,
     repo_name_err: Option<&str>,
@@ -450,7 +424,7 @@ fn render_gh_tab(
                 }
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if ui.add_enabled(!state.busy, egui::Button::new("Recheck").small()).clicked() {
+                if subtle_button(ui, theme, "Recheck").clicked() {
                     state.checking_gh = true;
                     *action = GitPublishAction::RecheckGh;
                 }

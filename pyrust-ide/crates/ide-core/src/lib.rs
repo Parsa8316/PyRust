@@ -1,12 +1,24 @@
 pub mod fs_ops;
 pub mod fuzzy;
 pub mod git;
+pub mod i18n;
+pub mod packs;
 pub mod settings;
 pub use fs_ops::{
-    copy_entry, create_file, create_folder, delete_entry, is_same_or_descendant, move_entry,
-    rename_entry, reveal_in_file_manager, validate_entry_name,
+    copy_entry, create_file, create_folder, delete_entry, format_windows_explorer_select_arg,
+    is_same_or_descendant, move_entry, rename_entry, reveal_in_file_manager, validate_entry_name,
 };
 pub use fuzzy::{fuzzy_match, FuzzyMatch};
+pub use i18n::{builtin_persian_locale_json, tr, LocaleTable, UiLanguage};
+pub use packs::{
+    delete_custom_font, delete_custom_theme, delete_icon_pack, download_persian_pack,
+    export_theme_json, fonts_dir, format_hex_color, icons_dir, import_font_file,
+    import_icon_pack_folder, import_icon_pack_zip, list_custom_fonts, list_custom_themes,
+    list_icon_packs, locales_dir, packs_dir, parse_hex_color, safe_zip_entry_components,
+    themes_dir, validate_and_import_theme, validate_font_bytes, CustomFontInfo,
+    CustomThemeColors, CustomThemeFile, IconPackMeta, PersianPackResult, VAZIRMATN_FILENAME,
+    VAZIRMATN_REGULAR_URL,
+};
 pub use settings::{
     config_dir, load_session, load_session_from_path, load_settings, load_settings_from_path,
     save_session, save_session_to_path, save_settings, save_settings_to_path, session_path,
@@ -26,6 +38,7 @@ use std::sync::Arc;
 pub enum DiagnosticSeverity {
     Error,
     Warning,
+    Info,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -43,6 +56,7 @@ pub struct Diagnostic {
     pub start_byte: u32,
     pub end_byte: u32,
     pub severity: DiagnosticSeverity,
+    pub code: Option<String>,
     pub message: String,
 }
 

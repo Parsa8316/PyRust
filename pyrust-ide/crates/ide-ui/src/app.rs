@@ -2,9 +2,10 @@ use crate::debug_view::{DebugPanelState, DebugViewAction};
 use crate::dock::{
     bottom_panel_tab_bar_rect, create_default_layout, editor_leaf_positions, editor_tabs_to_close,
     ensure_tool_window_open, ensure_welcome_tab, has_any_bottom_tool, has_any_editor_tab,
-    insert_editor_tab, remove_bottom_tools, remove_welcome_tab,
-    reset_default_layout_keeping_editors, restore_bottom_panel, sole_welcome_header_strip,
-    DockActions, IdeTab, IdeTabViewer, TabContextAction, TerminalEntry,
+    insert_editor_tab, remove_bottom_tools, remove_top_panel_tabs, remove_welcome_tab,
+    reset_default_layout_keeping_editors, restore_bottom_panel, restore_top_panel,
+    sole_welcome_header_strip, top_editor_tab_bar_rect, DockActions, IdeTab, IdeTabViewer,
+    TabContextAction, TerminalEntry,
 };
 use crate::editor_view::{
     AutocompleteAction, AutocompletePopupState, EditorViewConfig, FindBarState,
@@ -12,7 +13,10 @@ use crate::editor_view::{
 };
 use crate::git_publish::{show_git_publish_modal, GitPublishAction, GitPublishState, GitPublishTab};
 use crate::git_view::{GitPanelState, GitViewAction};
-use crate::help_view::{show_panels_help_modal, PanelsHelpAction, PanelsHelpState};
+use crate::help_view::{
+    show_about_licenses_modal, show_panels_help_modal, AboutLicensesAction, AboutLicensesState,
+    PanelsHelpAction, PanelsHelpState,
+};
 use crate::icons::{icon_button, ToolIcon};
 use crate::new_project::{show_new_project_modal, EnvMode, NewProjectAction, NewProjectState};
 use crate::notebook_view::NotebookAction;
@@ -28,22 +32,29 @@ use crate::search_view::{
 };
 use crate::settings_view::{
     show_settings_modal, SettingsCategory, SettingsModalAction, SettingsModalState,
+    SettingsPacksView,
 };
+use crate::svg_icons::IconPackCache;
 use crate::terminal_view::TerminalManager;
 use crate::theme::{
     apply_editor_font, apply_theme_to_egui, discover_system_coding_fonts, DiscoveredFont, IdeTheme,
 };
 use crate::tree_dialog::{show_tree_dialog, TreeDialogAction, TreeDialogState};
+use crate::ui_kit::{danger_button, ghost_button_colored, subtle_button_sized};
 use crate::welcome_view::WelcomeAction;
 use crossbeam_channel::{Receiver, Sender};
 use egui::{Color32, RichText};
 use egui_dock::{DockArea, DockState, Style};
 use ide_core::{
-    config_dir, copy_entry, create_file, create_folder, delete_entry, is_same_or_descendant,
-    load_session, load_settings, move_entry, rename_entry, reveal_in_file_manager, save_session,
-    save_settings, AutoSaveMode, BackendCommand, BackendEvent, DefinitionLocation, Diagnostic,
-    GitChangeKind, GitCommand, GitEvent, GitSnapshot, GutterDiffMark, IdeSession, IdeSettings,
-    InterpreterEnv, QuickOpenMode, WelcomeTabMode, WorkspaceSession,
+    config_dir, copy_entry, create_file, create_folder, delete_custom_font, delete_custom_theme,
+    delete_entry, delete_icon_pack, download_persian_pack, export_theme_json, import_font_file,
+    import_icon_pack_folder, import_icon_pack_zip, is_same_or_descendant, list_custom_fonts,
+    list_custom_themes, list_icon_packs, load_session, load_settings, locales_dir, move_entry,
+    packs_dir, rename_entry, reveal_in_file_manager, save_session, save_settings,
+    validate_and_import_theme, AutoSaveMode, BackendCommand, BackendEvent, CustomFontInfo,
+    CustomThemeFile, DefinitionLocation, Diagnostic, GitChangeKind, GitCommand, GitEvent,
+    GitSnapshot, GutterDiffMark, IconPackMeta, IdeSession, IdeSettings, InterpreterEnv,
+    LocaleTable, PersianPackResult, QuickOpenMode, UiLanguage, WelcomeTabMode, WorkspaceSession,
 };
 use ide_debug::{
     breakpoint_path_key, DebugCommand, DebugEvent, DebugSession, DebugState, OutputCategory,
@@ -58,10 +69,10 @@ use ide_python::{extract_cold_file_symbols, scan_workspace_imported_packages, An
 use ide_runtime::{
     base_interpreters, check_outdated_packages_async, create_project_async, create_venv_async,
     detect_run_configs, detect_uv_executable, discover_interpreters_async, inspect_interpreter,
-    list_installed_packages_async, parse_package_specs, probe_interpreter_env_async,
-    InterpreterKind, KernelOutput, NotebookKernel, PackageActionKind, PackageManager,
-    ProjectTemplate, PythonInterpreter, RepaintFn, RunConfig, RuntimeEvent, ScriptRunner,
-    ScriptTarget, TerminalLineKind,
+    is_pyvenv_dir, lexical_dedup_key, list_installed_packages_async, parse_package_specs,
+    probe_interpreter_env_async, select_best_workspace_venv_index, InterpreterKind, KernelOutput,
+    NotebookKernel, PackageActionKind, PackageManager, ProjectTemplate, PythonInterpreter,
+    RepaintFn, RunConfig, RuntimeEvent, ScriptRunner, ScriptTarget, TerminalLineKind,
 };
 use ide_search::{
     replace_in_text, replace_single_range, SearchCommand, SearchEvent, SearchOptions, SearchWorker,
@@ -106,15 +117,30 @@ pub struct PyRustApp {
     tree_dialog: Option<TreeDialogState>,
     settings_modal: Option<SettingsModalState>,
     panels_help: Option<PanelsHelpState>,
+    about_licenses: Option<AboutLicensesState>,
     bottom_panel_collapsed: bool,
     saved_bottom_tabs: Vec<IdeTab>,
     saved_bottom_active: Option<IdeTab>,
+    top_panel_collapsed: bool,
+    saved_top_tabs: Vec<IdeTab>,
+    saved_top_active: Option<IdeTab>,
     settings: IdeSettings,
     session: IdeSession,
     theme: IdeTheme,
     available_fonts: Vec<DiscoveredFont>,
+    custom_themes: Vec<CustomThemeFile>,
+    custom_fonts: Vec<CustomFontInfo>,
+    icon_packs: Vec<IconPackMeta>,
+    icon_cache: IconPackCache,
+    locale: LocaleTable,
     applied_font_family: String,
+    applied_persian_fallback: bool,
+    applied_ui_language: UiLanguage,
     applied_welcome_mode: WelcomeTabMode,
+    pack_feedback: Option<(bool, String)>,
+    persian_download_running: bool,
+    persian_download_status: Option<String>,
+    persian_rx: Option<Receiver<Result<PersianPackResult, String>>>,
     pending_restore_interpreter: Option<PathBuf>,
     pending_restore_run_config: Option<String>,
     last_dirty_edit_at: Option<Instant>,
@@ -130,6 +156,8 @@ pub struct PyRustApp {
     // وضعیت مفسر، اجرای اسکریپت و کرنل نوت‌بوک‌ها
     interpreters: Vec<PythonInterpreter>,
     selected_interpreter: Option<usize>,
+    env_scan_gen: u64,
+    user_picked_interpreter: Option<PathBuf>,
     active_env: Option<InterpreterEnv>,
     cold_index_status: Option<String>,
     uv_path: Option<PathBuf>,
@@ -160,16 +188,41 @@ pub struct PyRustApp {
 
 impl PyRustApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
-        let settings = load_settings();
+        let mut settings = load_settings();
         let mut session = load_session();
         let available_fonts = discover_system_coding_fonts();
-        let theme = IdeTheme::from_id(settings.theme);
+        let custom_themes = list_custom_themes();
+        let custom_fonts = list_custom_fonts();
+        let icon_packs = list_icon_packs();
+        let locale = LocaleTable::load_with_locales_dir(settings.ui_language, &locales_dir());
+        let theme = resolve_theme_from_settings(&settings, &custom_themes);
+        if settings
+            .custom_theme_name
+            .as_deref()
+            .is_some_and(|n| !custom_themes.iter().any(|ct| ct.name == n))
+        {
+            settings.custom_theme_name = None;
+        }
+        let mut icon_cache = IconPackCache::new();
+        let active_pack = icon_packs
+            .iter()
+            .find(|p| p.name == settings.icon_pack)
+            .cloned();
+        icon_cache.sync_pack(active_pack, theme.is_light);
 
         apply_theme_to_egui(&cc.egui_ctx, &theme);
         // Reserve Ctrl+= / Ctrl++ / Ctrl+- / Ctrl+0 for editor font zoom instead of scaling all chrome.
         cc.egui_ctx.options_mut(|o| o.zoom_with_keyboard = false);
-        apply_editor_font(&cc.egui_ctx, &settings.editor_font_family, &available_fonts);
+        apply_editor_font(
+            &cc.egui_ctx,
+            &settings.editor_font_family,
+            &available_fonts,
+            &custom_fonts,
+            settings.persian_font_enabled,
+        );
         let applied_font_family = settings.editor_font_family.clone();
+        let applied_persian_fallback = settings.persian_font_enabled;
+        let applied_ui_language = settings.ui_language;
         let applied_welcome_mode = settings.welcome_tab_mode;
 
         let (cmd_tx, cmd_rx) = crossbeam_channel::unbounded::<BackendCommand>();
@@ -200,8 +253,10 @@ impl PyRustApp {
         let initial_run_configs = detect_run_configs(&initial_dir);
         let uv_path = detect_uv_executable();
         let uv_available = uv_path.is_some();
+        let initial_env_scan_gen = 1_u64;
         discover_interpreters_async(
             initial_dir.clone(),
+            initial_env_scan_gen,
             runtime_tx.clone(),
             Arc::clone(&repaint),
         );
@@ -241,9 +296,13 @@ impl PyRustApp {
             tree_dialog: None,
             settings_modal: None,
             panels_help: None,
+            about_licenses: None,
             bottom_panel_collapsed: false,
             saved_bottom_tabs: Vec::new(),
             saved_bottom_active: None,
+            top_panel_collapsed: false,
+            saved_top_tabs: Vec::new(),
+            saved_top_active: None,
             pending_restore_interpreter: saved_ws
                 .as_ref()
                 .and_then(|ws| ws.selected_interpreter.clone()),
@@ -254,8 +313,19 @@ impl PyRustApp {
             was_window_focused: true,
             recent_files: Vec::new(),
             applied_font_family,
+            applied_persian_fallback,
+            applied_ui_language,
             applied_welcome_mode,
             available_fonts,
+            custom_themes,
+            custom_fonts,
+            icon_packs,
+            icon_cache,
+            locale,
+            pack_feedback: None,
+            persian_download_running: false,
+            persian_download_status: None,
+            persian_rx: None,
             theme,
             settings,
             session,
@@ -267,6 +337,8 @@ impl PyRustApp {
             pending_focus_doc: None,
             interpreters: Vec::new(),
             selected_interpreter: None,
+            env_scan_gen: initial_env_scan_gen,
+            user_picked_interpreter: None,
             active_env: None,
             cold_index_status: None,
             uv_path,
@@ -316,12 +388,40 @@ impl PyRustApp {
         }
     }
 
+    fn sync_icon_pack_cache(&mut self) {
+        let active_pack = self
+            .icon_packs
+            .iter()
+            .find(|p| p.name == self.settings.icon_pack)
+            .cloned();
+        self.icon_cache.sync_pack(active_pack, self.theme.is_light);
+    }
+
+    fn reload_locale(&mut self) {
+        self.locale =
+            LocaleTable::load_with_locales_dir(self.settings.ui_language, &locales_dir());
+        self.applied_ui_language = self.settings.ui_language;
+    }
+
     fn apply_live_settings(&mut self, ctx: &egui::Context) {
-        self.theme = IdeTheme::from_id(self.settings.theme);
+        self.theme = resolve_theme_from_settings(&self.settings, &self.custom_themes);
         apply_theme_to_egui(ctx, &self.theme);
-        if self.applied_font_family != self.settings.editor_font_family {
-            apply_editor_font(ctx, &self.settings.editor_font_family, &self.available_fonts);
+        self.sync_icon_pack_cache();
+        if self.applied_font_family != self.settings.editor_font_family
+            || self.applied_persian_fallback != self.settings.persian_font_enabled
+        {
+            apply_editor_font(
+                ctx,
+                &self.settings.editor_font_family,
+                &self.available_fonts,
+                &self.custom_fonts,
+                self.settings.persian_font_enabled,
+            );
             self.applied_font_family = self.settings.editor_font_family.clone();
+            self.applied_persian_fallback = self.settings.persian_font_enabled;
+        }
+        if self.applied_ui_language != self.settings.ui_language {
+            self.reload_locale();
         }
         self.terminal_manager
             .apply_preferred_shell(&self.settings.preferred_shell);
@@ -350,16 +450,27 @@ impl PyRustApp {
     fn open_settings_modal(&mut self) {
         self.close_quick_open(false);
         self.dismiss_autocomplete(None);
+        self.pack_feedback = None;
+        self.custom_themes = list_custom_themes();
+        self.custom_fonts = list_custom_fonts();
+        self.icon_packs = list_icon_packs();
         self.settings_modal = Some(SettingsModalState::open(&self.settings));
     }
 
     fn open_settings_modal_at(&mut self, category: SettingsCategory) {
         self.close_quick_open(false);
         self.dismiss_autocomplete(None);
+        self.pack_feedback = None;
+        self.custom_themes = list_custom_themes();
+        self.custom_fonts = list_custom_fonts();
+        self.icon_packs = list_icon_packs();
         self.settings_modal = Some(SettingsModalState::open_at_category(&self.settings, category));
     }
 
     fn collapse_bottom_panel(&mut self) {
+        if self.top_panel_collapsed {
+            self.expand_top_panel();
+        }
         if self.bottom_panel_collapsed && !has_any_bottom_tool(&self.dock_state) {
             return;
         }
@@ -385,6 +496,46 @@ impl PyRustApp {
         }
     }
 
+    fn collapse_top_panel(&mut self) {
+        if self.top_panel_collapsed {
+            return;
+        }
+        if self.bottom_panel_collapsed || !has_any_bottom_tool(&self.dock_state) {
+            return;
+        }
+        if let Some((tabs, active)) = remove_top_panel_tabs(&mut self.dock_state) {
+            self.saved_top_tabs = tabs;
+            self.saved_top_active = active;
+            self.top_panel_collapsed = true;
+            self.dismiss_autocomplete(None);
+        }
+    }
+
+    fn expand_top_panel(&mut self) {
+        if !self.top_panel_collapsed {
+            return;
+        }
+        let open_ids: HashSet<u64> = self.documents.keys().copied().collect();
+        let allow_welcome = self.settings.welcome_tab_mode != WelcomeTabMode::Disabled;
+        restore_top_panel(
+            &mut self.dock_state,
+            &self.saved_top_tabs,
+            self.saved_top_active.take(),
+            &open_ids,
+            allow_welcome,
+        );
+        self.saved_top_tabs.clear();
+        self.top_panel_collapsed = false;
+    }
+
+    fn toggle_top_panel(&mut self) {
+        if self.top_panel_collapsed {
+            self.expand_top_panel();
+        } else {
+            self.collapse_top_panel();
+        }
+    }
+
     fn ensure_tool_tab(&mut self, tab: IdeTab) {
         let is_bottom = tab.is_bottom_tool();
         ensure_tool_window_open(&mut self.dock_state, tab, &mut self.saved_bottom_tabs);
@@ -398,6 +549,9 @@ impl PyRustApp {
             self.dock_state.remove_tab(loc);
         }
         if tab.is_bottom_tool() && !has_any_bottom_tool(&self.dock_state) {
+            if self.top_panel_collapsed {
+                self.expand_top_panel();
+            }
             self.bottom_panel_collapsed = true;
         }
     }
@@ -412,6 +566,9 @@ impl PyRustApp {
         self.bottom_panel_collapsed = false;
         self.saved_bottom_tabs = IdeTab::BOTTOM_TOOL_TABS.to_vec();
         self.saved_bottom_active = Some(IdeTab::Run);
+        self.top_panel_collapsed = false;
+        self.saved_top_tabs.clear();
+        self.saved_top_active = None;
         self.status_text = "Reset layout to defaults".to_owned();
     }
 
@@ -426,6 +583,10 @@ impl PyRustApp {
     fn close_editor_doc(&mut self, doc_id: u64) {
         if let Some(loc) = self.dock_state.find_tab(&IdeTab::Editor(doc_id)) {
             self.dock_state.remove_tab(loc);
+        }
+        self.saved_top_tabs.retain(|t| t != &IdeTab::Editor(doc_id));
+        if self.saved_top_active == Some(IdeTab::Editor(doc_id)) {
+            self.saved_top_active = None;
         }
         self.documents.remove(&doc_id);
         if let Some(kernel) = self.kernels.remove(&doc_id) {
@@ -442,7 +603,8 @@ impl PyRustApp {
         if self.active_doc_id == Some(doc_id) {
             self.active_doc_id = self.documents.keys().next().copied();
         }
-        if self.documents.is_empty()
+        if !self.top_panel_collapsed
+            && self.documents.is_empty()
             && !has_any_editor_tab(&self.dock_state)
             && self.settings.welcome_tab_mode != WelcomeTabMode::Disabled
         {
@@ -532,7 +694,9 @@ impl PyRustApp {
             .and_then(|id| self.documents.get(&id))
             .and_then(|d| d.path())
             .map(normalize_path);
-        let selected_interpreter = self.current_interpreter().map(|i| normalize_path(&i.path));
+        let selected_interpreter = self
+            .current_interpreter()
+            .map(|i| lexical_normalize_path(&i.path));
         let selected_run_config_label = self
             .run_configs
             .get(self.selected_run_config)
@@ -638,6 +802,9 @@ impl PyRustApp {
             self.diagnostics_by_doc.clear();
             self.gutter_marks_by_doc.clear();
             self.active_doc_id = None;
+            self.top_panel_collapsed = false;
+            self.saved_top_tabs.clear();
+            self.saved_top_active = None;
             self.dock_state = create_default_layout(None);
         }
 
@@ -661,6 +828,11 @@ impl PyRustApp {
         self.pending_restore_run_config = saved_ws
             .as_ref()
             .and_then(|ws| ws.selected_run_config_label.clone());
+        self.user_picked_interpreter = None;
+        self.interpreters.clear();
+        self.selected_interpreter = None;
+        self.active_env = None;
+        self.packages_state.invalidate_for_interpreter_change();
 
         let open_paths: HashSet<PathBuf> = self
             .documents
@@ -691,8 +863,10 @@ impl PyRustApp {
             false,
         );
         self.queue_gutter_diff_for_all_open();
+        self.env_scan_gen = self.env_scan_gen.wrapping_add(1);
         discover_interpreters_async(
             norm_folder,
+            self.env_scan_gen,
             self.runtime_tx.clone(),
             Arc::clone(&self.repaint),
         );
@@ -959,14 +1133,28 @@ impl PyRustApp {
 
         if let Some(path) = dialog.pick_file() {
             if let Some(info) = inspect_interpreter(path.clone(), InterpreterKind::Custom) {
-                if let Some(existing) = self.interpreters.iter().position(|i| i.path == info.path) {
+                let info_key = lexical_dedup_key(&info.path);
+                let prev_key = self
+                    .current_interpreter()
+                    .map(|i| lexical_dedup_key(&i.path));
+                if let Some(existing) = self
+                    .interpreters
+                    .iter()
+                    .position(|i| lexical_dedup_key(&i.path) == info_key)
+                {
                     self.selected_interpreter = Some(existing);
                 } else {
                     self.interpreters.push(info.clone());
                     self.selected_interpreter = Some(self.interpreters.len() - 1);
                 }
+                self.user_picked_interpreter = Some(info.path.clone());
+                if prev_key.as_deref() != Some(info_key.as_str()) {
+                    self.active_env = None;
+                    self.packages_state.invalidate_for_interpreter_change();
+                }
                 self.status_text = format!("Selected interpreter: {}", info.short_label());
                 self.trigger_probe_current_interpreter();
+                self.snapshot_and_save_session();
             } else {
                 let msg = format!("Not a valid Python interpreter: {}", path.display());
                 self.status_text = msg.clone();
@@ -1314,12 +1502,20 @@ impl PyRustApp {
         }
     }
 
+    fn has_workspace_venv(&self) -> bool {
+        self.interpreters
+            .iter()
+            .any(|i| i.kind == InterpreterKind::WorkspaceVenv)
+            || is_pyvenv_dir(&self.workspace_root.join(".venv"))
+    }
+
     fn trigger_probe_current_interpreter(&mut self) {
         if let Some(interp) = self.current_interpreter().cloned() {
+            let interp_key = lexical_dedup_key(&interp.path);
             let already_probed = self
                 .active_env
                 .as_ref()
-                .is_some_and(|env| normalize_path(&env.python_path) == normalize_path(&interp.path));
+                .is_some_and(|env| lexical_dedup_key(&env.python_path) == interp_key);
             if !already_probed {
                 probe_interpreter_env_async(
                     interp,
@@ -1351,6 +1547,9 @@ impl PyRustApp {
     }
 
     fn open_file_with_mode(&mut self, path: PathBuf, force_read_only: bool) -> Option<u64> {
+        if self.top_panel_collapsed {
+            self.expand_top_panel();
+        }
         let path = normalize_path(&path);
         let read_only = force_read_only || self.is_library_path(&path);
         if let Some((&existing_id, _)) = self.documents.iter().find(|(_, doc)| {
@@ -1411,6 +1610,9 @@ impl PyRustApp {
     }
 
     fn jump_to_location(&mut self, loc: DefinitionLocation) {
+        if self.top_panel_collapsed {
+            self.expand_top_panel();
+        }
         let target_doc_id =
             if let Some(id) = loc.doc_id.filter(|id| self.documents.contains_key(id)) {
                 if loc.is_external_library {
@@ -1681,42 +1883,69 @@ impl PyRustApp {
 
         while let Ok(event) = self.runtime_rx.try_recv() {
             match event {
-                RuntimeEvent::InterpretersDiscovered(list) => {
-                    let prev_path = self.current_interpreter().map(|i| i.path.clone());
+                RuntimeEvent::InterpretersDiscovered {
+                    workspace_gen,
+                    interpreters: list,
+                } => {
+                    if workspace_gen != self.env_scan_gen {
+                        continue;
+                    }
+                    let prev_key = self
+                        .current_interpreter()
+                        .map(|i| lexical_dedup_key(&i.path));
                     let restore_path = self.pending_restore_interpreter.take();
+                    let user_pick_key = self
+                        .user_picked_interpreter
+                        .as_deref()
+                        .map(lexical_dedup_key);
                     self.interpreters = list;
-                    // Restore saved session interpreter first, then workspace .venv, then previous/first.
-                    if let Some(target) = restore_path.as_deref() {
-                        let target_norm = normalize_path(target);
-                        if let Some(idx) = self
-                            .interpreters
-                            .iter()
-                            .position(|i| normalize_path(&i.path) == target_norm)
-                        {
-                            self.selected_interpreter = Some(idx);
-                        } else if let Some(venv_idx) = self
-                            .interpreters
-                            .iter()
-                            .position(|i| i.kind == InterpreterKind::WorkspaceVenv)
-                        {
-                            self.selected_interpreter = Some(venv_idx);
-                        } else {
-                            self.selected_interpreter = (!self.interpreters.is_empty()).then_some(0);
-                        }
-                    } else if let Some(venv_idx) = self
-                        .interpreters
-                        .iter()
-                        .position(|i| i.kind == InterpreterKind::WorkspaceVenv)
-                    {
-                        self.selected_interpreter = Some(venv_idx);
-                    } else if let Some(prev) = prev_path {
-                        self.selected_interpreter = self
-                            .interpreters
-                            .iter()
-                            .position(|i| i.path == prev)
-                            .or_else(|| (!self.interpreters.is_empty()).then_some(0));
-                    } else {
-                        self.selected_interpreter = (!self.interpreters.is_empty()).then_some(0);
+                    let best_ws_venv = select_best_workspace_venv_index(&self.interpreters);
+
+                    // Priority:
+                    // 1. Explicit interpreter picked by the user in this session (if still found).
+                    // 2. Saved session interpreter ONLY if inside workspace, non-System, or no workspace venv exists.
+                    // 3. Highest-priority WorkspaceVenv (.venv > venv > env > .env > other pyvenv.cfg).
+                    // 4. Previous interpreter if still present, else first discovered interpreter.
+                    let chosen = user_pick_key
+                        .as_deref()
+                        .and_then(|pk| {
+                            self.interpreters
+                                .iter()
+                                .position(|i| lexical_dedup_key(&i.path) == pk)
+                        })
+                        .or_else(|| {
+                            restore_path.as_deref().and_then(|target| {
+                                let target_key = lexical_dedup_key(target);
+                                let idx = self
+                                    .interpreters
+                                    .iter()
+                                    .position(|i| lexical_dedup_key(&i.path) == target_key)?;
+                                let interp = &self.interpreters[idx];
+                                let allowed = is_path_inside_workspace(
+                                    &interp.path,
+                                    &self.workspace_root,
+                                ) || interp.kind != InterpreterKind::System
+                                    || best_ws_venv.is_none();
+                                allowed.then_some(idx)
+                            })
+                        })
+                        .or(best_ws_venv)
+                        .or_else(|| {
+                            prev_key.as_deref().and_then(|pk| {
+                                self.interpreters
+                                    .iter()
+                                    .position(|i| lexical_dedup_key(&i.path) == pk)
+                            })
+                        })
+                        .or_else(|| (!self.interpreters.is_empty()).then_some(0));
+
+                    self.selected_interpreter = chosen;
+                    let new_key = self
+                        .current_interpreter()
+                        .map(|i| lexical_dedup_key(&i.path));
+                    if new_key != prev_key {
+                        self.active_env = None;
+                        self.packages_state.invalidate_for_interpreter_change();
                     }
 
                     self.status_text = match self.current_interpreter() {
@@ -1727,21 +1956,31 @@ impl PyRustApp {
                 }
                 RuntimeEvent::InterpreterEnvReady(env_opt) => {
                     if let Some(env) = env_opt {
-                        self.active_env = Some(env.clone());
-                        let _ = self.cmd_tx.send(BackendCommand::SetInterpreter(env));
+                        let matches_current = self.current_interpreter().is_some_and(|i| {
+                            lexical_dedup_key(&i.path) == lexical_dedup_key(&env.python_path)
+                        });
+                        if matches_current {
+                            self.active_env = Some(env.clone());
+                            let _ = self.cmd_tx.send(BackendCommand::SetInterpreter(env));
+                        }
                     }
                 }
                 RuntimeEvent::VenvCreated(res) => {
                     self.creating_venv = false;
                     match res {
                         Ok(info) => {
-                            self.interpreters.retain(|i| i.path != info.path);
+                            let info_key = lexical_dedup_key(&info.path);
+                            self.interpreters
+                                .retain(|i| lexical_dedup_key(&i.path) != info_key);
                             self.interpreters.insert(0, info.clone());
                             self.selected_interpreter = Some(0);
+                            self.user_picked_interpreter = Some(info.path.clone());
                             self.project_tree.refresh();
                             self.status_text = format!("Active: {}", info.short_label());
                             self.active_env = None;
+                            self.packages_state.invalidate_for_interpreter_change();
                             self.trigger_probe_current_interpreter();
+                            self.snapshot_and_save_session();
                         }
                         Err(err) => {
                             self.status_text = format!("venv error: {err}");
@@ -1782,6 +2021,9 @@ impl PyRustApp {
                         self.quick_open = None;
                         self.recent_files.clear();
                         self.active_doc_id = None;
+                        self.top_panel_collapsed = false;
+                        self.saved_top_tabs.clear();
+                        self.saved_top_active = None;
                         self.dock_state = create_default_layout(None);
 
                         let norm_root = normalize_path(&created.project_dir);
@@ -1796,15 +2038,23 @@ impl PyRustApp {
                             .cmd_tx
                             .send(BackendCommand::OpenWorkspace(norm_root.clone()));
 
+                        self.user_picked_interpreter = None;
+                        self.interpreters.clear();
+                        self.selected_interpreter = None;
+                        self.active_env = None;
+                        self.packages_state.invalidate_for_interpreter_change();
                         if let Some(interp) = created.interpreter {
-                            self.interpreters.retain(|i| i.path != interp.path);
+                            let info_key = lexical_dedup_key(&interp.path);
+                            self.interpreters
+                                .retain(|i| lexical_dedup_key(&i.path) != info_key);
                             self.interpreters.insert(0, interp);
                             self.selected_interpreter = Some(0);
-                            self.active_env = None;
                             self.trigger_probe_current_interpreter();
                         }
+                        self.env_scan_gen = self.env_scan_gen.wrapping_add(1);
                         discover_interpreters_async(
                             norm_root.clone(),
+                            self.env_scan_gen,
                             self.runtime_tx.clone(),
                             Arc::clone(&self.repaint),
                         );
@@ -1886,10 +2136,18 @@ impl PyRustApp {
                         self.packages_state.checking_outdated = false;
                     }
                 }
-                RuntimeEvent::PackageLogLine { kind, text } => {
-                    self.packages_state.push_log(kind, text);
+                RuntimeEvent::PackageLogLine {
+                    kind,
+                    text,
+                    replace_last,
+                } => {
+                    self.packages_state.push_log(kind, text, replace_last);
+                }
+                RuntimeEvent::PackageProgress(progress) => {
+                    self.packages_state.set_progress(progress);
                 }
                 RuntimeEvent::PackageOperationFinished(res) => {
+                    self.packages_state.set_progress(None);
                     self.packages_state.last_feedback = Some((res.ok, res.summary.clone()));
                     self.status_text = res.summary.clone();
                     if res.ok {
@@ -2123,6 +2381,40 @@ impl PyRustApp {
                 }
             }
         }
+
+        let mut finished_persian: Option<Result<PersianPackResult, String>> = None;
+        if let Some(ref rx) = self.persian_rx {
+            if let Ok(res) = rx.try_recv() {
+                finished_persian = Some(res);
+            }
+        }
+        if let Some(res) = finished_persian {
+            self.persian_rx = None;
+            self.persian_download_running = false;
+            match res {
+                Ok(ok) => {
+                    self.custom_fonts = list_custom_fonts();
+                    self.reload_locale();
+                    let status = match ok.font_error {
+                        None => "Downloaded Persian locale (fa.json) and Vazirmatn font.".to_owned(),
+                        Some(err) => format!(
+                            "Installed fa.json; Vazirmatn download failed ({err}). Using OS Persian font fallback."
+                        ),
+                    };
+                    self.persian_download_status = Some(status.clone());
+                    self.pack_feedback = Some((true, status.clone()));
+                    self.status_text = status;
+                    // Mark font fallback dirty so next live update reloads Vazirmatn immediately.
+                    self.applied_persian_fallback = !self.settings.persian_font_enabled;
+                }
+                Err(err) => {
+                    let msg = format!("Persian pack failed: {err}");
+                    self.persian_download_status = Some(msg.clone());
+                    self.pack_feedback = Some((false, msg.clone()));
+                    self.status_text = msg;
+                }
+            }
+        }
     }
 }
 
@@ -2137,6 +2429,7 @@ impl eframe::App for PyRustApp {
             && self.replace_confirm.is_none()
             && self.packages_confirm.is_none()
             && self.panels_help.is_none()
+            && self.about_licenses.is_none()
             && self.quick_open.is_none()
             && ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Comma))
         {
@@ -2157,6 +2450,7 @@ impl eframe::App for PyRustApp {
             && self.replace_confirm.is_none()
             && self.packages_confirm.is_none()
             && self.panels_help.is_none()
+            && self.about_licenses.is_none()
             && self.settings_modal.is_none()
             && ctx.input_mut(|i| {
                 i.consume_key(
@@ -2175,6 +2469,7 @@ impl eframe::App for PyRustApp {
             && self.replace_confirm.is_none()
             && self.packages_confirm.is_none()
             && self.panels_help.is_none()
+            && self.about_licenses.is_none()
             && self.settings_modal.is_none()
         {
             if ctx.input_mut(|i| i.consume_key(egui::Modifiers::ALT, egui::Key::F12)) {
@@ -2224,11 +2519,20 @@ impl eframe::App for PyRustApp {
             || self.replace_confirm.is_some()
             || self.packages_confirm.is_some()
             || self.settings_modal.is_some()
-            || self.panels_help.is_some();
+            || self.panels_help.is_some()
+            || self.about_licenses.is_some();
 
         // میانبرهای سراسری
         if !modal_open {
-            if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::J)) {
+            // Check Ctrl+Shift+J before Ctrl+J so Shift isn't swallowed by the non-shifted shortcut.
+            if ctx.input_mut(|i| {
+                i.consume_key(
+                    egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
+                    egui::Key::J,
+                )
+            }) {
+                self.toggle_top_panel();
+            } else if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::J)) {
                 self.toggle_bottom_panel();
             }
             if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::W)) {
@@ -2600,15 +2904,31 @@ impl eframe::App for PyRustApp {
         // Render Settings modal BEFORE DockArea with strict single-area z-order safety.
         if let Some(mut sm_state) = self.settings_modal.take() {
             let cfg_dir = config_dir();
+            let packs_view = SettingsPacksView {
+                custom_themes: &self.custom_themes,
+                custom_fonts: &self.custom_fonts,
+                icon_packs: &self.icon_packs,
+                locale: &self.locale,
+                persian_downloading: self.persian_download_running,
+                persian_status: self.persian_download_status.as_deref(),
+                pack_feedback: self
+                    .pack_feedback
+                    .as_ref()
+                    .map(|(ok, msg)| (*ok, msg.as_str())),
+            };
             let sm_action = show_settings_modal(
                 ctx,
                 &mut sm_state,
                 &self.theme,
                 &self.available_fonts,
+                &packs_view,
                 &cfg_dir,
             );
             match sm_action {
                 SettingsModalAction::None => {
+                    if self.applied_persian_fallback != self.settings.persian_font_enabled {
+                        self.apply_live_settings(ctx);
+                    }
                     self.settings_modal = Some(sm_state);
                 }
                 SettingsModalAction::LiveChanged => {
@@ -2648,6 +2968,207 @@ impl eframe::App for PyRustApp {
                     }
                     self.settings_modal = Some(sm_state);
                 }
+                SettingsModalAction::ImportTheme => {
+                    if let Some(src) = rfd::FileDialog::new()
+                        .set_title("Import Theme JSON")
+                        .add_filter("Theme JSON", &["json"])
+                        .pick_file()
+                    {
+                        match validate_and_import_theme(&src) {
+                            Ok(imported) => {
+                                self.custom_themes = list_custom_themes();
+                                sm_state.draft.custom_theme_name = Some(imported.name.clone());
+                                self.settings = sm_state.draft.clone().sanitized();
+                                self.apply_live_settings(ctx);
+                                self.pack_feedback =
+                                    Some((true, format!("Imported theme '{}'.", imported.name)));
+                            }
+                            Err(err) => {
+                                self.pack_feedback = Some((false, err));
+                            }
+                        }
+                    }
+                    self.settings_modal = Some(sm_state);
+                }
+                SettingsModalAction::ExportThemeTemplate => {
+                    let default_name = format!(
+                        "{}.json",
+                        self.settings
+                            .custom_theme_name
+                            .as_deref()
+                            .unwrap_or(self.settings.theme.display_name())
+                            .to_ascii_lowercase()
+                            .replace(' ', "-")
+                    );
+                    if let Some(dest) = rfd::FileDialog::new()
+                        .set_title("Export Theme Template")
+                        .set_file_name(&default_name)
+                        .add_filter("Theme JSON", &["json"])
+                        .save_file()
+                    {
+                        let template = self.theme.to_custom_file("My Custom Theme");
+                        match export_theme_json(&template, &dest) {
+                            Ok(()) => {
+                                self.pack_feedback = Some((
+                                    true,
+                                    format!("Exported theme template to {}.", dest.display()),
+                                ));
+                            }
+                            Err(err) => self.pack_feedback = Some((false, err)),
+                        }
+                    }
+                    self.settings_modal = Some(sm_state);
+                }
+                SettingsModalAction::DeleteCustomTheme(name) => {
+                    match delete_custom_theme(&name) {
+                        Ok(()) => {
+                            self.custom_themes = list_custom_themes();
+                            if sm_state.draft.custom_theme_name.as_deref() == Some(name.as_str()) {
+                                sm_state.draft.custom_theme_name = None;
+                            }
+                            self.settings = sm_state.draft.clone().sanitized();
+                            self.apply_live_settings(ctx);
+                            self.pack_feedback = Some((true, format!("Deleted theme '{name}'.")));
+                        }
+                        Err(err) => self.pack_feedback = Some((false, err)),
+                    }
+                    self.settings_modal = Some(sm_state);
+                }
+                SettingsModalAction::ImportFont => {
+                    if let Some(src) = rfd::FileDialog::new()
+                        .set_title("Import Coding / UI Font")
+                        .add_filter("Fonts", &["ttf", "otf"])
+                        .pick_file()
+                    {
+                        match import_font_file(&src) {
+                            Ok(dest) => {
+                                self.custom_fonts = list_custom_fonts();
+                                let font_name = dest
+                                    .file_stem()
+                                    .map(|s| s.to_string_lossy().into_owned())
+                                    .unwrap_or_else(|| "Custom".to_owned());
+                                sm_state.draft.editor_font_family = font_name.clone();
+                                self.settings = sm_state.draft.clone().sanitized();
+                                self.applied_font_family.clear();
+                                self.apply_live_settings(ctx);
+                                self.pack_feedback =
+                                    Some((true, format!("Imported font '{font_name}'.")));
+                            }
+                            Err(err) => self.pack_feedback = Some((false, err)),
+                        }
+                    }
+                    self.settings_modal = Some(sm_state);
+                }
+                SettingsModalAction::DeleteCustomFont(name) => {
+                    match delete_custom_font(&name) {
+                        Ok(()) => {
+                            self.custom_fonts = list_custom_fonts();
+                            if sm_state.draft.editor_font_family == name {
+                                sm_state.draft.editor_font_family = "Auto".to_owned();
+                            }
+                            self.settings = sm_state.draft.clone().sanitized();
+                            self.applied_font_family.clear();
+                            self.apply_live_settings(ctx);
+                            self.pack_feedback = Some((true, format!("Deleted font '{name}'.")));
+                        }
+                        Err(err) => self.pack_feedback = Some((false, err)),
+                    }
+                    self.settings_modal = Some(sm_state);
+                }
+                SettingsModalAction::ImportIconPackZip => {
+                    if let Some(zip_path) = rfd::FileDialog::new()
+                        .set_title("Import Icon Pack (.zip)")
+                        .add_filter("Icon Pack Zip", &["zip"])
+                        .pick_file()
+                    {
+                        match import_icon_pack_zip(&zip_path, None) {
+                            Ok(meta) => {
+                                self.icon_packs = list_icon_packs();
+                                sm_state.draft.icon_pack = meta.name.clone();
+                                self.settings = sm_state.draft.clone().sanitized();
+                                self.apply_live_settings(ctx);
+                                self.pack_feedback = Some((
+                                    true,
+                                    format!(
+                                        "Imported icon pack '{}' ({} icons).",
+                                        meta.name, meta.icon_count
+                                    ),
+                                ));
+                            }
+                            Err(err) => self.pack_feedback = Some((false, err)),
+                        }
+                    }
+                    self.settings_modal = Some(sm_state);
+                }
+                SettingsModalAction::ImportIconPackFolder => {
+                    if let Some(folder) = rfd::FileDialog::new()
+                        .set_title("Import Icon Pack Folder")
+                        .pick_folder()
+                    {
+                        match import_icon_pack_folder(&folder, None) {
+                            Ok(meta) => {
+                                self.icon_packs = list_icon_packs();
+                                sm_state.draft.icon_pack = meta.name.clone();
+                                self.settings = sm_state.draft.clone().sanitized();
+                                self.apply_live_settings(ctx);
+                                self.pack_feedback = Some((
+                                    true,
+                                    format!(
+                                        "Imported icon pack '{}' ({} icons).",
+                                        meta.name, meta.icon_count
+                                    ),
+                                ));
+                            }
+                            Err(err) => self.pack_feedback = Some((false, err)),
+                        }
+                    }
+                    self.settings_modal = Some(sm_state);
+                }
+                SettingsModalAction::DeleteIconPack(name) => {
+                    match delete_icon_pack(&name) {
+                        Ok(()) => {
+                            self.icon_packs = list_icon_packs();
+                            if sm_state.draft.icon_pack == name {
+                                sm_state.draft.icon_pack = "Built-in".to_owned();
+                            }
+                            self.settings = sm_state.draft.clone().sanitized();
+                            self.apply_live_settings(ctx);
+                            self.pack_feedback =
+                                Some((true, format!("Deleted icon pack '{name}'.")));
+                        }
+                        Err(err) => self.pack_feedback = Some((false, err)),
+                    }
+                    self.settings_modal = Some(sm_state);
+                }
+                SettingsModalAction::DownloadPersianPack => {
+                    if !self.persian_download_running {
+                        let (tx, rx) =
+                            crossbeam_channel::bounded::<Result<PersianPackResult, String>>(1);
+                        self.persian_rx = Some(rx);
+                        self.persian_download_running = true;
+                        self.persian_download_status = None;
+                        self.pack_feedback = None;
+                        let repaint = Arc::clone(&self.repaint);
+                        thread::Builder::new()
+                            .name("ide-persian-pack".to_owned())
+                            .spawn(move || {
+                                let res = download_persian_pack();
+                                let _ = tx.send(res);
+                                repaint();
+                            })
+                            .ok();
+                    }
+                    self.settings_modal = Some(sm_state);
+                }
+                SettingsModalAction::OpenPacksFolder => {
+                    let pdir = packs_dir();
+                    let _ = std::fs::create_dir_all(&pdir);
+                    if let Err(err) = reveal_in_file_manager(&pdir) {
+                        self.pack_feedback =
+                            Some((false, format!("Cannot open packs folder: {err}")));
+                    }
+                    self.settings_modal = Some(sm_state);
+                }
             }
         }
 
@@ -2664,6 +3185,19 @@ impl eframe::App for PyRustApp {
             }
         }
 
+        // Render About & Licenses modal BEFORE DockArea with single-area z-order safety.
+        if let Some(mut about_state) = self.about_licenses.take() {
+            match show_about_licenses_modal(ctx, &mut about_state, &self.icon_packs, &self.theme) {
+                AboutLicensesAction::None => {
+                    self.about_licenses = Some(about_state);
+                }
+                AboutLicensesAction::Close => {
+                    self.pending_focus_doc = self.active_doc_id;
+                    ctx.request_repaint();
+                }
+            }
+        }
+
         let script_running = self.script_runner.is_running();
 
         // ۱. نوار منو و نوار ابزار اجرا (شبیه PyCharm)
@@ -2672,24 +3206,31 @@ impl eframe::App for PyRustApp {
         let mut open_settings_clicked = false;
         let mut open_keymap_clicked = false;
         let mut open_panels_help_clicked = false;
+        let mut open_about_licenses_clicked = false;
         let mut toggle_tool_tabs: Vec<(IdeTab, bool)> = Vec::new();
         let mut toggle_bottom_clicked = false;
+        let mut toggle_top_clicked = false;
         let mut reset_layout_clicked = false;
+        let menu_file_lbl = self.locale.get("menu.file").to_owned();
+        let menu_run_lbl = self.locale.get("menu.run").to_owned();
+        let menu_nav_lbl = self.locale.get("menu.navigate").to_owned();
+        let menu_view_lbl = self.locale.get("menu.view").to_owned();
+        let menu_help_lbl = self.locale.get("menu.help").to_owned();
         egui::TopBottomPanel::top("top_bar").show(ctx, |ui| {
             egui::menu::bar(ui, |ui| {
-                ui.menu_button("File", |ui| {
-                    if ui.button("New Project... (Ctrl+Alt+N)").clicked() {
+                ui.menu_button(menu_file_lbl, |ui| {
+                    if ui.button(self.locale.get("menu.new_project")).clicked() {
                         ui.close_menu();
                         self.open_new_project_modal();
                     }
-                    if ui.button("Open Folder...").clicked() {
+                    if ui.button(self.locale.get("menu.open_folder")).clicked() {
                         ui.close_menu();
                         self.open_folder_dialog();
                     }
-                    ui.menu_button("Recent Projects", |ui| {
+                    ui.menu_button(self.locale.get("menu.recent_projects"), |ui| {
                         let recents = self.session.recent_workspaces.clone();
                         if recents.is_empty() {
-                            ui.label(RichText::new("No recent projects").weak().small());
+                            ui.label(RichText::new(self.locale.get("menu.no_recent")).weak().small());
                         } else {
                             for path in recents {
                                 let label = path
@@ -2702,38 +3243,41 @@ impl eframe::App for PyRustApp {
                                 }
                             }
                             ui.separator();
-                            if ui.button("Clear Recent").clicked() {
+                            if ui.button(self.locale.get("menu.clear_recent")).clicked() {
                                 ui.close_menu();
                                 clear_recent_clicked = true;
                             }
                         }
                     });
-                    if ui.button("Save (Ctrl+S)").clicked() {
+                    if ui.button(self.locale.get("menu.save")).clicked() {
                         ui.close_menu();
                         self.save_active_document();
                     }
                     ui.separator();
-                    if ui.button("Settings... (Ctrl+,)").clicked() {
+                    if ui.button(self.locale.get("menu.settings")).clicked() {
                         ui.close_menu();
                         open_settings_clicked = true;
                     }
                     ui.separator();
-                    if ui.button("Quit").clicked() {
+                    if ui.button(self.locale.get("menu.quit")).clicked() {
                         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                     }
                 });
 
-                ui.menu_button("Run", |ui| {
-                    if ui.button("Run Active File / Cell (F5)").clicked() {
+                ui.menu_button(menu_run_lbl, |ui| {
+                    if ui.button(self.locale.get("menu.run_active")).clicked() {
                         ui.close_menu();
                         self.run_active();
                     }
-                    if ui.button("Debug Active Target (Shift+F9)").clicked() {
+                    if ui.button(self.locale.get("menu.debug_active")).clicked() {
                         ui.close_menu();
                         self.debug_active();
                     }
                     if ui
-                        .add_enabled(script_running, egui::Button::new("Stop Script"))
+                        .add_enabled(
+                            script_running,
+                            egui::Button::new(self.locale.get("menu.stop_script")),
+                        )
                         .clicked()
                     {
                         ui.close_menu();
@@ -2743,60 +3287,62 @@ impl eframe::App for PyRustApp {
                     if ui
                         .add_enabled(
                             !self.creating_venv,
-                            egui::Button::new("Create .venv in Workspace"),
+                            egui::Button::new(self.locale.get("menu.create_venv")),
                         )
                         .clicked()
                     {
                         ui.close_menu();
                         self.trigger_create_venv();
                     }
-                    if ui.button("Browse Python Interpreter...").clicked() {
+                    if ui.button(self.locale.get("menu.browse_python")).clicked() {
                         ui.close_menu();
                         self.browse_custom_interpreter();
                     }
-                    if ui.button("Open Terminal (Alt+F12)").clicked() {
+                    if ui.button(self.locale.get("menu.open_terminal")).clicked() {
                         ui.close_menu();
                         self.open_interactive_terminal();
                     }
-                    if ui.button("Rescan Interpreters").clicked() {
+                    if ui.button(self.locale.get("menu.rescan_interpreters")).clicked() {
                         ui.close_menu();
+                        self.env_scan_gen = self.env_scan_gen.wrapping_add(1);
                         discover_interpreters_async(
                             self.workspace_root.clone(),
+                            self.env_scan_gen,
                             self.runtime_tx.clone(),
                             Arc::clone(&self.repaint),
                         );
                     }
                 });
 
-                ui.menu_button("Navigate", |ui| {
-                    if ui.button("Go to File... (Ctrl+P / Ctrl+Shift+N)").clicked() {
+                ui.menu_button(menu_nav_lbl, |ui| {
+                    if ui.button(self.locale.get("menu.go_to_file")).clicked() {
                         ui.close_menu();
                         self.open_quick_open(PaletteMode::Files);
                     }
-                    if ui.button("Go to Symbol... (Ctrl+Shift+O)").clicked() {
+                    if ui.button(self.locale.get("menu.go_to_symbol")).clicked() {
                         ui.close_menu();
                         self.open_quick_open(PaletteMode::WorkspaceSymbols);
                     }
-                    if ui.button("File Structure... (Ctrl+F12)").clicked() {
+                    if ui.button(self.locale.get("menu.file_structure")).clicked() {
                         ui.close_menu();
                         self.open_quick_open(PaletteMode::DocumentSymbols);
                     }
                     ui.separator();
-                    if ui.button("Find in Files... (Ctrl+Shift+F)").clicked() {
+                    if ui.button(self.locale.get("menu.find_in_files")).clicked() {
                         ui.close_menu();
                         self.open_search_panel(false);
                     }
-                    if ui.button("Replace in Files... (Ctrl+Shift+R)").clicked() {
+                    if ui.button(self.locale.get("menu.replace_in_files")).clicked() {
                         ui.close_menu();
                         self.open_search_panel(true);
                     }
                     ui.separator();
-                    if ui.button("Go to Line... (Ctrl+G)").clicked() {
+                    if ui.button(self.locale.get("menu.go_to_line")).clicked() {
                         ui.close_menu();
                         self.open_quick_open(PaletteMode::GoToLine);
                     }
                     ui.separator();
-                    ui.menu_button("Folding", |ui| {
+                    ui.menu_button(self.locale.get("menu.folding"), |ui| {
                         let enabled = self.settings.show_code_folding;
                         if ui
                             .add_enabled(enabled, egui::Button::new("Fold (Ctrl+Shift+[)"))
@@ -2863,17 +3409,17 @@ impl eframe::App for PyRustApp {
                     });
                 });
 
-                ui.menu_button("View", |ui| {
-                    ui.menu_button("Tool Windows", |ui| {
+                ui.menu_button(menu_view_lbl, |ui| {
+                    ui.menu_button(self.locale.get("menu.tool_windows"), |ui| {
                         let tools: &[(IdeTab, &str)] = &[
-                            (IdeTab::ProjectTree, "Project"),
-                            (IdeTab::Run, "Run"),
-                            (IdeTab::Debug, "Debug"),
-                            (IdeTab::Terminal, "Terminal (Alt+F12)"),
-                            (IdeTab::Problems, "Problems"),
-                            (IdeTab::Search, "Find (Ctrl+Shift+F)"),
-                            (IdeTab::Git, "Git"),
-                            (IdeTab::Packages, "Packages"),
+                            (IdeTab::ProjectTree, self.locale.get("tab.project")),
+                            (IdeTab::Run, self.locale.get("tab.run")),
+                            (IdeTab::Debug, self.locale.get("tab.debug")),
+                            (IdeTab::Terminal, self.locale.get("tab.terminal")),
+                            (IdeTab::Problems, self.locale.get("tab.problems")),
+                            (IdeTab::Search, self.locale.get("tab.find")),
+                            (IdeTab::Git, self.locale.get("tab.git")),
+                            (IdeTab::Packages, self.locale.get("tab.packages")),
                         ];
                         for (tab, label) in tools {
                             let mut is_open = self.dock_state.find_tab(tab).is_some();
@@ -2888,51 +3434,85 @@ impl eframe::App for PyRustApp {
                     let panel_collapsed =
                         self.bottom_panel_collapsed || !has_any_bottom_tool(&self.dock_state);
                     let toggle_label = if panel_collapsed {
-                        "Show Bottom Panel (Ctrl+J)"
+                        self.locale.get("menu.show_bottom")
                     } else {
-                        "Collapse Bottom Panel (Ctrl+J)"
+                        self.locale.get("menu.collapse_bottom")
                     };
                     if ui.button(toggle_label).clicked() {
                         toggle_bottom_clicked = true;
                         ui.close_menu();
                     }
-                    if ui.button("Reset Default Layout").clicked() {
+                    let top_toggle_label = if self.top_panel_collapsed {
+                        self.locale.get("menu.show_editor")
+                    } else {
+                        self.locale.get("menu.collapse_editor")
+                    };
+                    let can_toggle_top = self.top_panel_collapsed || !panel_collapsed;
+                    if ui
+                        .add_enabled(can_toggle_top, egui::Button::new(top_toggle_label))
+                        .clicked()
+                    {
+                        toggle_top_clicked = true;
+                        ui.close_menu();
+                    }
+                    if ui.button(self.locale.get("menu.reset_layout")).clicked() {
                         reset_layout_clicked = true;
                         ui.close_menu();
                     }
                 });
 
-                ui.menu_button("Help", |ui| {
-                    if ui.button("How to Reopen Closed Panels...").clicked() {
+                ui.menu_button(menu_help_lbl, |ui| {
+                    if ui.button(self.locale.get("menu.panels_help")).clicked() {
                         open_panels_help_clicked = true;
                         ui.close_menu();
                     }
-                    if ui.button("Keyboard Shortcuts (Keymap)").clicked() {
+                    if ui.button(self.locale.get("menu.keymap")).clicked() {
                         open_keymap_clicked = true;
+                        ui.close_menu();
+                    }
+                    ui.separator();
+                    if ui.button(self.locale.get("menu.about_licenses")).clicked() {
+                        open_about_licenses_clicked = true;
                         ui.close_menu();
                     }
                 });
 
                 // سمت راست نوار بالا: انتخاب سریع مفسر + ساخت .venv + دکمه Run/Stop
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0_f32;
                     if script_running {
-                        if ui
-                            .button(RichText::new("■ Stop").color(Color32::from_rgb(240, 110, 105)))
-                            .clicked()
+                        if danger_button(
+                            ui,
+                            &self.theme,
+                            "■ Stop",
+                            true,
+                            egui::Vec2::ZERO,
+                        )
+                        .clicked()
                         {
                             self.script_runner.stop();
                         }
-                    } else if ui
-                        .button(RichText::new("▶ Run").color(Color32::from_rgb(106, 200, 120)))
-                        .on_hover_text("Run selected configuration (F5)")
-                        .clicked()
+                    } else if ghost_button_colored(
+                        ui,
+                        &self.theme,
+                        "▶ Run",
+                        Some(Color32::from_rgb(106, 200, 120)),
+                        true,
+                    )
+                    .on_hover_text("Run selected configuration (F5)")
+                    .clicked()
                     {
                         self.run_active();
                     }
-                    if ui
-                        .button(RichText::new("DBG").color(Color32::from_rgb(236, 194, 106)))
-                        .on_hover_text("Debug selected configuration (Shift+F9)")
-                        .clicked()
+                    if ghost_button_colored(
+                        ui,
+                        &self.theme,
+                        "DBG",
+                        Some(Color32::from_rgb(236, 194, 106)),
+                        true,
+                    )
+                    .on_hover_text("Debug selected configuration (Shift+F9)")
+                    .clicked()
                     {
                         self.debug_active();
                     }
@@ -2959,10 +3539,7 @@ impl eframe::App for PyRustApp {
 
                     ui.separator();
 
-                    let has_workspace_venv = self
-                        .interpreters
-                        .iter()
-                        .any(|i| i.kind == InterpreterKind::WorkspaceVenv);
+                    let has_workspace_venv = self.has_workspace_venv();
 
                     if !has_workspace_venv {
                         let btn_text = if self.creating_venv {
@@ -2970,10 +3547,15 @@ impl eframe::App for PyRustApp {
                         } else {
                             "+ .venv"
                         };
-                        if ui
-                            .add_enabled(!self.creating_venv, egui::Button::new(btn_text).small())
-                            .on_hover_text("Create .venv virtual environment in current workspace")
-                            .clicked()
+                        if subtle_button_sized(
+                            ui,
+                            &self.theme,
+                            btn_text,
+                            !self.creating_venv,
+                            egui::Vec2::ZERO,
+                        )
+                        .on_hover_text("Create .venv virtual environment in current workspace")
+                        .clicked()
                         {
                             self.trigger_create_venv();
                         }
@@ -3013,6 +3595,10 @@ impl eframe::App for PyRustApp {
                         });
 
                     if interp_changed {
+                        self.user_picked_interpreter =
+                            self.current_interpreter().map(|i| i.path.clone());
+                        self.active_env = None;
+                        self.packages_state.invalidate_for_interpreter_change();
                         self.trigger_probe_current_interpreter();
                         self.snapshot_and_save_session();
                     }
@@ -3021,8 +3607,10 @@ impl eframe::App for PyRustApp {
                         self.browse_custom_interpreter();
                     }
                     if rescan_clicked {
+                        self.env_scan_gen = self.env_scan_gen.wrapping_add(1);
                         discover_interpreters_async(
                             self.workspace_root.clone(),
+                            self.env_scan_gen,
                             self.runtime_tx.clone(),
                             Arc::clone(&self.repaint),
                         );
@@ -3040,6 +3628,10 @@ impl eframe::App for PyRustApp {
         if open_panels_help_clicked {
             self.panels_help = Some(PanelsHelpState::open());
         }
+        if open_about_licenses_clicked {
+            self.icon_packs = list_icon_packs();
+            self.about_licenses = Some(AboutLicensesState::open());
+        }
         for (tab, should_open) in toggle_tool_tabs {
             if should_open {
                 self.ensure_tool_tab(tab);
@@ -3049,6 +3641,9 @@ impl eframe::App for PyRustApp {
         }
         if toggle_bottom_clicked {
             self.toggle_bottom_panel();
+        }
+        if toggle_top_clicked {
+            self.toggle_top_panel();
         }
         if reset_layout_clicked {
             self.reset_default_layout();
@@ -3177,16 +3772,15 @@ impl eframe::App for PyRustApp {
         };
 
         let mut collapse_bottom_from_header = false;
+        let mut collapse_top_from_header = false;
+        let mut expand_top_from_header = false;
         egui::CentralPanel::default()
             .frame(egui::Frame::none())
             .show(ctx, |ui| {
                 let terminal_env = self.current_terminal_env();
                 let active_venv = self.current_active_venv();
                 let active_interp_clone = self.current_interpreter().cloned();
-                let has_ws_venv = self
-                    .interpreters
-                    .iter()
-                    .any(|i| i.kind == InterpreterKind::WorkspaceVenv);
+                let has_ws_venv = self.has_workspace_venv();
                 let packages_running = self.package_manager.is_running();
                 let editor_config = self.editor_view_config();
                 let leaf_positions = editor_leaf_positions(&self.dock_state);
@@ -3210,6 +3804,8 @@ impl eframe::App for PyRustApp {
                     git_state: &mut self.git_panel_state,
                     git_snapshot: self.git_snapshot.as_ref(),
                     git_tree_decorations: &self.git_tree_decorations,
+                    icon_cache: &mut self.icon_cache,
+                    locale: &self.locale,
                     search_state: &mut self.search_state,
                     packages_state: &mut self.packages_state,
                     active_interpreter: active_interp_clone.as_ref(),
@@ -3224,6 +3820,7 @@ impl eframe::App for PyRustApp {
                     terminal_font_size: self.settings.terminal_font_size,
                     file_label_display: self.settings.file_label_display,
                     welcome_tab_mode: self.settings.welcome_tab_mode,
+                    bottom_panel_open: !panel_is_collapsed,
                     editor_leaf_positions: &leaf_positions,
                     theme: &self.theme,
                     modal_open,
@@ -3238,8 +3835,10 @@ impl eframe::App for PyRustApp {
                     .show_inside(ui, &mut viewer);
 
                 // Hide ONLY the sole `Welcome` tab's header strip when `ShowWithoutHeader` is active.
+                let mut headerless_welcome_covered = false;
                 if self.settings.welcome_tab_mode == WelcomeTabMode::ShowWithoutHeader {
                     if let Some(strip_rect) = sole_welcome_header_strip(&self.dock_state) {
+                        headerless_welcome_covered = true;
                         let cover = egui::Rect::from_min_max(
                             egui::Pos2::new(strip_rect.min.x + 0.5_f32, strip_rect.min.y),
                             egui::Pos2::new(strip_rect.max.x, strip_rect.max.y + 1.0_f32),
@@ -3254,13 +3853,53 @@ impl eframe::App for PyRustApp {
                     }
                 }
 
-                // When the bottom panel is expanded, render its Collapse (`v`) icon button at the
-                // far right end of the bottom panel's tab header bar.
-                if !panel_is_collapsed {
+                // Header bar collapse/restore buttons:
+                // - When top editor panel is COLLAPSED: bottom tab bar shows Restore (`v`).
+                // - When both panels are EXPANDED: top tab bar shows Collapse (`^`), bottom shows Collapse (`v`).
+                if self.top_panel_collapsed {
                     if let Some(bar_rect) = bottom_panel_tab_bar_rect(&self.dock_state) {
                         let back_rect = egui::Rect::from_min_max(
                             egui::Pos2::new(bar_rect.max.x - 30.0_f32, bar_rect.min.y),
-                            egui::Pos2::new(bar_rect.max.x, (bar_rect.max.y - 1.0_f32).max(bar_rect.min.y)),
+                            egui::Pos2::new(
+                                bar_rect.max.x,
+                                (bar_rect.max.y - 1.0_f32).max(bar_rect.min.y),
+                            ),
+                        );
+                        ui.painter()
+                            .rect_filled(back_rect, egui::Rounding::ZERO, tab_bar_bg);
+                        let btn_rect = egui::Rect::from_center_size(
+                            egui::Pos2::new(bar_rect.max.x - 15.0_f32, bar_rect.center().y),
+                            egui::vec2(22.0_f32, 22.0_f32),
+                        );
+                        ui.allocate_new_ui(
+                            egui::UiBuilder::new()
+                                .max_rect(btn_rect)
+                                .layout(egui::Layout::centered_and_justified(
+                                    egui::Direction::TopDown,
+                                )),
+                            |ui| {
+                                if icon_button(
+                                    ui,
+                                    ToolIcon::CollapsePanel,
+                                    "Restore Editor Panel (Ctrl+Shift+J)",
+                                    !modal_open,
+                                    &self.theme,
+                                )
+                                .clicked()
+                                {
+                                    expand_top_from_header = true;
+                                }
+                            },
+                        );
+                    }
+                } else if !panel_is_collapsed {
+                    if let Some(bar_rect) = bottom_panel_tab_bar_rect(&self.dock_state) {
+                        let back_rect = egui::Rect::from_min_max(
+                            egui::Pos2::new(bar_rect.max.x - 30.0_f32, bar_rect.min.y),
+                            egui::Pos2::new(
+                                bar_rect.max.x,
+                                (bar_rect.max.y - 1.0_f32).max(bar_rect.min.y),
+                            ),
                         );
                         ui.painter()
                             .rect_filled(back_rect, egui::Rounding::ZERO, tab_bar_bg);
@@ -3289,11 +3928,55 @@ impl eframe::App for PyRustApp {
                             },
                         );
                     }
+
+                    if !headerless_welcome_covered {
+                        if let Some(bar_rect) = top_editor_tab_bar_rect(&self.dock_state) {
+                            let back_rect = egui::Rect::from_min_max(
+                                egui::Pos2::new(bar_rect.max.x - 30.0_f32, bar_rect.min.y),
+                                egui::Pos2::new(
+                                    bar_rect.max.x,
+                                    (bar_rect.max.y - 1.0_f32).max(bar_rect.min.y),
+                                ),
+                            );
+                            ui.painter()
+                                .rect_filled(back_rect, egui::Rounding::ZERO, tab_bar_bg);
+                            let btn_rect = egui::Rect::from_center_size(
+                                egui::Pos2::new(bar_rect.max.x - 15.0_f32, bar_rect.center().y),
+                                egui::vec2(22.0_f32, 22.0_f32),
+                            );
+                            ui.allocate_new_ui(
+                                egui::UiBuilder::new()
+                                    .max_rect(btn_rect)
+                                    .layout(egui::Layout::centered_and_justified(
+                                        egui::Direction::TopDown,
+                                    )),
+                                |ui| {
+                                    if icon_button(
+                                        ui,
+                                        ToolIcon::ExpandPanel,
+                                        "Collapse Editor Panel (Ctrl+Shift+J)",
+                                        !modal_open,
+                                        &self.theme,
+                                    )
+                                    .clicked()
+                                    {
+                                        collapse_top_from_header = true;
+                                    }
+                                },
+                            );
+                        }
+                    }
                 }
             });
 
         if collapse_bottom_from_header {
             self.collapse_bottom_panel();
+        }
+        if collapse_top_from_header {
+            self.collapse_top_panel();
+        }
+        if expand_top_from_header {
+            self.expand_top_panel();
         }
 
         // Handle deferred right-click tab context menu actions.
@@ -3301,10 +3984,10 @@ impl eframe::App for PyRustApp {
             match tab_act {
                 TabContextAction::CloseToolTab(tab) => self.close_tool_tab(tab),
                 TabContextAction::CollapseBottomPanel => self.collapse_bottom_panel(),
+                TabContextAction::CollapseTopPanel => self.collapse_top_panel(),
                 TabContextAction::OpenPanelsHelp => {
                     self.panels_help = Some(PanelsHelpState::open());
                 }
-                TabContextAction::CloseEditorTab(doc_id) => self.close_editor_doc(doc_id),
                 TabContextAction::CloseEditorTabsBatch {
                     surface,
                     node,
@@ -3355,11 +4038,16 @@ impl eframe::App for PyRustApp {
         }
 
         // آزادسازی فوری اسناد و بستن کرنلِ نوت‌بوک‌هایی که تبشان بسته شده است
+        // Never treat tabs temporarily saved during Top Panel Collapse as closed.
         let closed_ids: Vec<u64> = self
             .documents
             .keys()
             .copied()
-            .filter(|id| self.dock_state.find_tab(&IdeTab::Editor(*id)).is_none())
+            .filter(|id| {
+                self.dock_state.find_tab(&IdeTab::Editor(*id)).is_none()
+                    && !(self.top_panel_collapsed
+                        && self.saved_top_tabs.contains(&IdeTab::Editor(*id)))
+            })
             .collect();
         for closed_id in closed_ids {
             self.close_editor_doc(closed_id);
@@ -4465,6 +5153,9 @@ impl PyRustApp {
     }
 
     fn jump_to_debug_line(&mut self, path: PathBuf, line_1_based: usize) {
+        if self.top_panel_collapsed {
+            self.expand_top_panel();
+        }
         let key = breakpoint_path_key(&path);
         if let Some(&scratch_id) = self.debug_temp_map.get(&key) {
             if self.documents.contains_key(&scratch_id) {
@@ -4728,6 +5419,34 @@ impl PyRustApp {
             }
         }
     }
+}
+
+fn resolve_theme_from_settings(settings: &IdeSettings, custom_themes: &[CustomThemeFile]) -> IdeTheme {
+    if let Some(name) = settings.custom_theme_name.as_deref() {
+        if let Some(found) = custom_themes.iter().find(|t| t.name == name) {
+            return IdeTheme::from_custom(found);
+        }
+    }
+    IdeTheme::from_id(settings.theme)
+}
+
+fn lexical_normalize_path(path: &Path) -> PathBuf {
+    let path_text = path.to_string_lossy();
+    let normalized = if let Some(rest) = path_text.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{rest}")
+    } else if let Some(rest) = path_text.strip_prefix(r"\\?\") {
+        rest.to_owned()
+    } else {
+        path_text.into_owned()
+    };
+    PathBuf::from(normalized)
+}
+
+fn is_path_inside_workspace(path: &Path, workspace: &Path) -> bool {
+    let p = lexical_dedup_key(path);
+    let w = lexical_dedup_key(workspace);
+    let w_trim = w.trim_end_matches('/');
+    p == w_trim || p.strip_prefix(w_trim).is_some_and(|rest| rest.starts_with('/'))
 }
 
 fn normalize_path(path: &Path) -> PathBuf {
@@ -5092,7 +5811,19 @@ fn spawn_backend_worker(
                                 key,
                                 shard,
                             } if generation == cur_gen => {
+                                let is_stdlib = matches!(key, PackageKey::Stdlib);
                                 host.install_cold_shard(key, shard);
+                                if is_stdlib {
+                                    for (doc_id, version, diagnostics) in
+                                        host.recompute_all_diagnostics()
+                                    {
+                                        let _ = event_tx.send(BackendEvent::DiagnosticsUpdated {
+                                            doc_id,
+                                            version,
+                                            diagnostics,
+                                        });
+                                    }
+                                }
                                 egui_ctx.request_repaint();
                             }
                             ColdWorkerMsg::Progress {
@@ -5113,6 +5844,15 @@ fn spawn_backend_worker(
                                 count,
                                 is_venv,
                             } if generation == cur_gen => {
+                                for (doc_id, version, diagnostics) in
+                                    host.recompute_all_diagnostics()
+                                {
+                                    let _ = event_tx.send(BackendEvent::DiagnosticsUpdated {
+                                        doc_id,
+                                        version,
+                                        diagnostics,
+                                    });
+                                }
                                 let _ = event_tx.send(BackendEvent::ColdIndexingProgress {
                                     done: count,
                                     total: count,

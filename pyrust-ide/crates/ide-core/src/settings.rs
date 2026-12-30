@@ -1,3 +1,4 @@
+use crate::i18n::UiLanguage;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
@@ -104,6 +105,10 @@ pub enum AutoSaveMode {
 pub struct IdeSettings {
     // Appearance
     pub theme: ThemeId,
+    pub custom_theme_name: Option<String>,
+    pub icon_pack: String,
+    pub ui_language: UiLanguage,
+    pub persian_font_enabled: bool,
     pub editor_font_family: String,
     pub editor_font_size: f32,
     pub terminal_font_size: f32,
@@ -136,6 +141,10 @@ impl Default for IdeSettings {
     fn default() -> Self {
         Self {
             theme: ThemeId::JetBrainsDark,
+            custom_theme_name: None,
+            icon_pack: "Built-in".to_owned(),
+            ui_language: UiLanguage::English,
+            persian_font_enabled: true,
             editor_font_family: "Auto".to_owned(),
             editor_font_size: 14.5,
             terminal_font_size: 13.5,
@@ -173,6 +182,17 @@ impl IdeSettings {
         }
         if self.editor_font_family.trim().is_empty() {
             self.editor_font_family = "Auto".to_owned();
+        }
+        if self.icon_pack.trim().is_empty() {
+            self.icon_pack = "Built-in".to_owned();
+        }
+        if let Some(ref mut name) = self.custom_theme_name {
+            let trimmed = name.trim().to_owned();
+            if trimmed.is_empty() {
+                self.custom_theme_name = None;
+            } else {
+                *name = trimmed;
+            }
         }
         if self.preferred_shell.trim().is_empty() {
             self.preferred_shell = "Auto".to_owned();
@@ -438,6 +458,25 @@ mod tests {
         assert_eq!(partial.tab_size, 4);
         assert_eq!(partial.file_label_display, FileLabelDisplayMode::IconAndType);
         assert_eq!(partial.welcome_tab_mode, WelcomeTabMode::ShowWithoutHeader);
+        assert_eq!(partial.custom_theme_name, None);
+        assert_eq!(partial.icon_pack, "Built-in");
+        assert_eq!(partial.ui_language, UiLanguage::English);
+        assert!(partial.persian_font_enabled);
+
+        // New personalization fields roundtrip cleanly
+        let personalized = IdeSettings {
+            custom_theme_name: Some("Midnight Slate".to_owned()),
+            icon_pack: "vscode-icons".to_owned(),
+            ui_language: UiLanguage::Persian,
+            persian_font_enabled: true,
+            ..Default::default()
+        };
+        save_settings_to_path(&path, &personalized).unwrap();
+        let loaded_p = load_settings_from_path(&path);
+        assert_eq!(loaded_p.custom_theme_name.as_deref(), Some("Midnight Slate"));
+        assert_eq!(loaded_p.icon_pack, "vscode-icons");
+        assert_eq!(loaded_p.ui_language, UiLanguage::Persian);
+        assert!(loaded_p.persian_font_enabled);
 
         // WelcomeTabMode roundtrip across all variants
         for mode in WelcomeTabMode::ALL {

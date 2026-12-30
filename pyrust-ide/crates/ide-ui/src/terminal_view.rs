@@ -1,5 +1,6 @@
 use crate::icons::close_icon_button_compact;
 use crate::theme::IdeTheme;
+use crate::ui_kit::{ghost_button_colored, subtle_button, toolbar_divider};
 use egui::text::{LayoutJob, TextFormat};
 use egui::{
     Color32, CursorIcon, Event, EventFilter, FontId, Key, PointerButton, Pos2, Rect, RichText,
@@ -249,7 +250,7 @@ impl TerminalManager {
                             });
                     }
 
-                    ui.separator();
+                    toolbar_divider(ui, theme);
 
                     let selected_label = self
                         .shells
@@ -269,8 +270,7 @@ impl TerminalManager {
                             }
                         });
 
-                    if ui
-                        .small_button("+")
+                    if ghost_button_colored(ui, theme, "+", None, !modal_open)
                         .on_hover_text("New terminal session")
                         .clicked()
                     {
@@ -288,8 +288,8 @@ impl TerminalManager {
                             .unwrap_or_else(|| ".venv".to_owned());
                         egui::Frame::none()
                             .fill(ENV_BADGE_BG)
-                            .rounding(Rounding::same(3.0_f32))
-                            .inner_margin(egui::Margin::symmetric(5.0_f32, 1.0_f32))
+                            .rounding(Rounding::same(4.0_f32))
+                            .inner_margin(egui::Margin::symmetric(5.0_f32, 2.0_f32))
                             .show(ui, |ui| {
                                 ui.label(
                                     RichText::new(format!("[{active_tag} ON]"))
@@ -298,17 +298,15 @@ impl TerminalManager {
                                         .color(ENV_BADGE_FG),
                                 );
                             });
-                        if ui
-                            .add_enabled(
-                                !modal_open && active_alive,
-                                egui::Button::new(
-                                    RichText::new(format!("Deactivate {active_tag}"))
-                                        .small()
-                                        .color(Color32::from_rgb(240, 176, 108)),
-                                ),
-                            )
-                            .on_hover_text("Deactivate virtual environment in this terminal")
-                            .clicked()
+                        if ghost_button_colored(
+                            ui,
+                            theme,
+                            format!("Deactivate {active_tag}"),
+                            Some(Color32::from_rgb(240, 176, 108)),
+                            !modal_open && active_alive,
+                        )
+                        .on_hover_text("Deactivate virtual environment in this terminal")
+                        .clicked()
                         {
                             toggle_venv_requested = true;
                         }
@@ -323,31 +321,28 @@ impl TerminalManager {
                         } else {
                             "No virtual environment found -- select or create a .venv first"
                         };
-                        if ui
-                            .add_enabled(
-                                can_activate,
-                                egui::Button::new(
-                                    RichText::new(btn_label)
-                                        .small()
-                                        .color(if can_activate {
-                                            ENV_BADGE_FG
-                                        } else {
-                                            Color32::from_rgb(130, 136, 148)
-                                        }),
-                                ),
-                            )
-                            .on_hover_text(tooltip)
-                            .clicked()
+                        if ghost_button_colored(
+                            ui,
+                            theme,
+                            btn_label,
+                            Some(ENV_BADGE_FG),
+                            can_activate,
+                        )
+                        .on_hover_text(tooltip)
+                        .clicked()
                         {
                             toggle_venv_requested = true;
                         }
                     }
 
                     if !self.sessions.is_empty() {
-                        if ui.small_button("Clear").clicked() {
+                        toolbar_divider(ui, theme);
+                        if ghost_button_colored(ui, theme, "Clear", None, !modal_open).clicked() {
                             clear_requested = true;
                         }
-                        if !active_alive && ui.small_button("Restart").clicked() {
+                        if !active_alive
+                            && subtle_button(ui, theme, "Restart").clicked()
+                        {
                             restart_requested = true;
                         }
                     }

@@ -1,10 +1,16 @@
 use crate::icons::close_icon_button;
 use crate::theme::IdeTheme;
+use crate::ui_kit::{
+    danger_button, danger_solid_button, ghost_button_colored, primary_button, subtle_button_sized,
+    toolbar_divider,
+};
 use egui::{
     Align, Color32, FontId, Id, Key, Layout, Margin, Order, Pos2, Rect, RichText, Rounding, Sense,
     Stroke,
 };
-use ide_runtime::{normalize_package_name, InstalledPackage, PythonInterpreter, TerminalLineKind};
+use ide_runtime::{
+    normalize_package_name, InstalledPackage, PackageProgress, PythonInterpreter, TerminalLineKind,
+};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
@@ -15,8 +21,6 @@ const INPUT_BG: Color32 = Color32::from_rgb(30, 31, 34);
 const INPUT_BORDER: Color32 = Color32::from_rgb(76, 82, 94);
 const SELECTED_BG: Color32 = Color32::from_rgb(46, 67, 110);
 const HOVER_BG: Color32 = Color32::from_rgb(40, 43, 49);
-const ACCENT_BLUE: Color32 = Color32::from_rgb(53, 116, 240);
-const DANGER_RED: Color32 = Color32::from_rgb(212, 72, 68);
 const WARN_BG: Color32 = Color32::from_rgb(58, 48, 30);
 const WARN_BORDER: Color32 = Color32::from_rgb(138, 108, 52);
 const WARN_TEXT: Color32 = Color32::from_rgb(236, 194, 106);
@@ -45,6 +49,8 @@ pub struct PackagesPanelState {
     pub use_uv: bool,
     pub selected_package: Option<String>,
     pub log_lines: Vec<PackageLogEntry>,
+    pub progress: Option<PackageProgress>,
+    pub progress_pulse_phase: f32,
     pub last_feedback: Option<(bool, String)>,
 }
 
@@ -62,15 +68,35 @@ impl PackagesPanelState {
             use_uv: uv_available,
             selected_package: None,
             log_lines: Vec::new(),
+            progress: None,
+            progress_pulse_phase: 0.0_f32,
             last_feedback: None,
         }
     }
 
-    pub fn push_log(&mut self, kind: TerminalLineKind, text: String) {
+    pub fn push_log(&mut self, kind: TerminalLineKind, text: String, replace_last: bool) {
+        if replace_last {
+            if let Some(last) = self.log_lines.last_mut() {
+                last.kind = kind;
+                last.text = text;
+                self.progress_pulse_phase = (self.progress_pulse_phase + 0.08_f32) % 1.0_f32;
+                return;
+            }
+        }
         if self.log_lines.len() >= MAX_PKG_LOG_LINES {
             self.log_lines.remove(0);
         }
         self.log_lines.push(PackageLogEntry { kind, text });
+        self.progress_pulse_phase = (self.progress_pulse_phase + 0.08_f32) % 1.0_f32;
+    }
+
+    pub fn set_progress(&mut self, progress: Option<PackageProgress>) {
+        if progress.is_some() {
+            self.progress_pulse_phase = (self.progress_pulse_phase + 0.09_f32) % 1.0_f32;
+        } else {
+            self.progress_pulse_phase = 0.0_f32;
+        }
+        self.progress = progress;
     }
 
     pub fn invalidate_for_interpreter_change(&mut self) {
@@ -81,6 +107,8 @@ impl PackagesPanelState {
         self.list_error = None;
         self.outdated_error = None;
         self.selected_package = None;
+        self.progress = None;
+        self.progress_pulse_phase = 0.0_f32;
     }
 
     pub fn apply_listed(
@@ -202,6 +230,7 @@ pub fn show_packages_view(
     operation_running: bool,
     creating_venv: bool,
     modal_open: bool,
+    theme: &IdeTheme,
 ) -> PackagesViewAction {
     let mut action = PackagesViewAction::None;
 
@@ -251,7 +280,7 @@ pub fn show_packages_view(
             .color(TEXT_MUTED),
         );
 
-        ui.separator();
+        toolbar_divider(ui, theme);
 
         let uv_tooltip = match uv_path {
             Some(p) => format!("Use uv ({})", p.display()),
@@ -263,50 +292,50 @@ pub fn show_packages_view(
         )
         .on_hover_text(uv_tooltip);
 
-        if ui
-            .add_enabled(
-                !modal_open && !operation_running && has_req_file,
-                egui::Button::new("Install requirements.txt").small(),
-            )
-            .on_hover_text("Install packages from workspace requirements.txt")
-            .clicked()
+        if ghost_button_colored(
+            ui,
+            theme,
+            "Install requirements.txt",
+            None,
+            !modal_open && !operation_running && has_req_file,
+        )
+        .on_hover_text("Install packages from workspace requirements.txt")
+        .clicked()
         {
             action = PackagesViewAction::InstallRequirements(req_path.clone());
         }
 
-        if ui
-            .add_enabled(
-                !modal_open && !operation_running,
-                egui::Button::new("Export requirements.txt").small(),
-            )
-            .on_hover_text("Freeze installed packages into workspace requirements.txt")
-            .clicked()
+        if subtle_button_sized(
+            ui,
+            theme,
+            "Export requirements.txt",
+            !modal_open && !operation_running,
+            egui::Vec2::ZERO,
+        )
+        .on_hover_text("Freeze installed packages into workspace requirements.txt")
+        .clicked()
         {
             action = PackagesViewAction::RequestExportRequirements(req_path.clone());
         }
 
-        if ui
-            .add_enabled(
-                !modal_open && !operation_running && !state.checking_outdated,
-                egui::Button::new(if state.checking_outdated {
-                    "Checking..."
-                } else {
-                    "Check Outdated"
-                })
-                .small(),
-            )
-            .on_hover_text("Check for newer versions online (on demand)")
-            .clicked()
+        if ghost_button_colored(
+            ui,
+            theme,
+            if state.checking_outdated {
+                "Checking..."
+            } else {
+                "Check Outdated"
+            },
+            None,
+            !modal_open && !operation_running && !state.checking_outdated,
+        )
+        .on_hover_text("Check for newer versions online (on demand)")
+        .clicked()
         {
             action = PackagesViewAction::CheckOutdated;
         }
 
-        if ui
-            .add_enabled(
-                !modal_open && !state.loading,
-                egui::Button::new("Refresh").small(),
-            )
-            .clicked()
+        if ghost_button_colored(ui, theme, "Refresh", None, !modal_open && !state.loading).clicked()
         {
             action = PackagesViewAction::Refresh;
         }
@@ -335,12 +364,14 @@ pub fn show_packages_view(
                         } else {
                             "+ Create .venv"
                         };
-                        if ui
-                            .add_enabled(
-                                !modal_open && !creating_venv,
-                                egui::Button::new(btn_text).small(),
-                            )
-                            .clicked()
+                        if subtle_button_sized(
+                            ui,
+                            theme,
+                            btn_text,
+                            !modal_open && !creating_venv,
+                            egui::Vec2::ZERO,
+                        )
+                        .clicked()
                         {
                             action = PackagesViewAction::CreateVenv;
                         }
@@ -389,22 +420,7 @@ pub fn show_packages_view(
 
             let can_install =
                 !modal_open && !operation_running && !state.install_input.trim().is_empty();
-            if ui
-                .add_enabled(
-                    can_install,
-                    egui::Button::new(
-                        RichText::new("Install").small().color(if can_install {
-                            Color32::WHITE
-                        } else {
-                            TEXT_MUTED
-                        }),
-                    )
-                    .fill(if can_install {
-                        ACCENT_BLUE
-                    } else {
-                        Color32::from_rgb(56, 59, 66)
-                    }),
-                )
+            if primary_button(ui, theme, "Install", can_install, egui::vec2(64.0_f32, 24.0_f32))
                 .clicked()
             {
                 action = PackagesViewAction::InstallSpecs {
@@ -412,8 +428,7 @@ pub fn show_packages_view(
                     upgrade: false,
                 };
             }
-            if ui
-                .add_enabled(can_install, egui::Button::new("Upgrade").small())
+            if subtle_button_sized(ui, theme, "Upgrade", can_install, egui::vec2(64.0_f32, 24.0_f32))
                 .clicked()
             {
                 action = PackagesViewAction::InstallSpecs {
@@ -422,16 +437,11 @@ pub fn show_packages_view(
                 };
             }
             if operation_running {
-                if ui
-                    .add_enabled(
-                        !modal_open,
-                        egui::Button::new(RichText::new("Stop").small().color(ERROR_COLOR)),
-                    )
+                if danger_button(ui, theme, "Stop", !modal_open, egui::vec2(50.0_f32, 24.0_f32))
                     .clicked()
                 {
                     action = PackagesViewAction::StopOperation;
                 }
-                ui.label(RichText::new("Working...").small().color(WARN_TEXT));
             }
         },
     );
@@ -612,7 +622,13 @@ pub fn show_packages_view(
                                     )),
                             );
                             if del_ui
-                                .add_enabled(!modal_open && !operation_running, egui::Button::new("Del").small())
+                                .add_enabled(
+                                    !modal_open && !operation_running,
+                                    egui::Button::new(
+                                        RichText::new("Del").small().color(ERROR_COLOR),
+                                    )
+                                    .frame(false),
+                                )
                                 .on_hover_text("Uninstall package")
                                 .clicked()
                             {
@@ -633,7 +649,13 @@ pub fn show_packages_view(
                                         )),
                                 );
                                 if up_ui
-                                    .add_enabled(!modal_open && !operation_running, egui::Button::new("Up").small())
+                                    .add_enabled(
+                                        !modal_open && !operation_running,
+                                        egui::Button::new(
+                                            RichText::new("Up").small().color(theme.accent),
+                                        )
+                                        .frame(false),
+                                    )
                                     .on_hover_text("Upgrade package to latest version")
                                     .clicked()
                                 {
@@ -692,23 +714,25 @@ pub fn show_packages_view(
                             }
                             ui.add_space(4.0_f32);
                             ui.horizontal(|ui| {
-                                if ui
-                                    .add_enabled(
-                                        !modal_open && !operation_running,
-                                        egui::Button::new("Upgrade").small(),
-                                    )
-                                    .clicked()
+                                if subtle_button_sized(
+                                    ui,
+                                    theme,
+                                    "Upgrade",
+                                    !modal_open && !operation_running,
+                                    egui::Vec2::ZERO,
+                                )
+                                .clicked()
                                 {
                                     action = PackagesViewAction::UpgradePackage(pkg.name.clone());
                                 }
-                                if ui
-                                    .add_enabled(
-                                        !modal_open && !operation_running,
-                                        egui::Button::new(
-                                            RichText::new("Uninstall").small().color(ERROR_COLOR),
-                                        ),
-                                    )
-                                    .clicked()
+                                if danger_button(
+                                    ui,
+                                    theme,
+                                    "Uninstall",
+                                    !modal_open && !operation_running,
+                                    egui::Vec2::ZERO,
+                                )
+                                .clicked()
                                 {
                                     action =
                                         PackagesViewAction::RequestUninstall(vec![pkg.name.clone()]);
@@ -723,14 +747,16 @@ pub fn show_packages_view(
                         }
                     });
 
+                if operation_running {
+                    ui.add_space(6.0_f32);
+                    render_live_progress_bar(ui, state, theme, right_w - 4.0_f32);
+                }
+
                 ui.add_space(6.0_f32);
                 ui.horizontal(|ui| {
                     ui.label(RichText::new("Output Log").small().strong().color(TEXT_MUTED));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui
-                            .add_enabled(!modal_open, egui::Button::new("Clear").small())
-                            .clicked()
-                        {
+                        if ghost_button_colored(ui, theme, "Clear", None, !modal_open).clicked() {
                             action = PackagesViewAction::ClearLog;
                         }
                     });
@@ -794,12 +820,12 @@ pub fn show_packages_confirm_modal(
         return PackagesConfirmAction::Cancel;
     }
 
-    let (title, body, confirm_label, confirm_fill) = match &state.kind {
+    let (title, body, confirm_label, is_danger) = match &state.kind {
         PackagesConfirmKind::Uninstall { packages } => (
             "Uninstall Package",
             format!("Uninstall {} from the active interpreter?", packages.join(", ")),
             "Uninstall",
-            DANGER_RED,
+            true,
         ),
         PackagesConfirmKind::OverwriteRequirements { output_path } => (
             "Overwrite requirements.txt",
@@ -808,7 +834,7 @@ pub fn show_packages_confirm_modal(
                 output_path.display()
             ),
             "Overwrite",
-            ACCENT_BLUE,
+            false,
         ),
     };
 
@@ -900,16 +926,24 @@ pub fn show_packages_confirm_modal(
                         Layout::right_to_left(Align::Center),
                         |ui| {
                             ui.add_space(12.0_f32);
-                            if ui
-                                .add(
-                                    egui::Button::new(
-                                        RichText::new(confirm_label).color(Color32::WHITE).strong(),
-                                    )
-                                    .fill(confirm_fill)
-                                    .min_size(egui::vec2(92.0_f32, 26.0_f32)),
+                            let confirm_resp = if is_danger {
+                                danger_solid_button(
+                                    ui,
+                                    theme,
+                                    confirm_label,
+                                    true,
+                                    egui::vec2(92.0_f32, 26.0_f32),
                                 )
-                                .clicked()
-                            {
+                            } else {
+                                primary_button(
+                                    ui,
+                                    theme,
+                                    confirm_label,
+                                    true,
+                                    egui::vec2(92.0_f32, 26.0_f32),
+                                )
+                            };
+                            if confirm_resp.clicked() {
                                 action = match &state.kind {
                                     PackagesConfirmKind::Uninstall { packages } => {
                                         PackagesConfirmAction::ConfirmUninstall(packages.clone())
@@ -922,12 +956,14 @@ pub fn show_packages_confirm_modal(
                                 };
                             }
                             ui.add_space(8.0_f32);
-                            if ui
-                                .add(
-                                    egui::Button::new("Cancel")
-                                        .min_size(egui::vec2(72.0_f32, 26.0_f32)),
-                                )
-                                .clicked()
+                            if subtle_button_sized(
+                                ui,
+                                theme,
+                                "Cancel",
+                                true,
+                                egui::vec2(72.0_f32, 26.0_f32),
+                            )
+                            .clicked()
                             {
                                 action = PackagesConfirmAction::Cancel;
                             }
@@ -948,6 +984,80 @@ fn should_close_on_outside_click(
     card_rect: Rect,
 ) -> bool {
     !just_opened && !popup_open && primary_pressed && interact_pos.is_some_and(|p| !card_rect.contains(p))
+}
+
+fn render_live_progress_bar(
+    ui: &mut egui::Ui,
+    state: &PackagesPanelState,
+    theme: &IdeTheme,
+    width: f32,
+) {
+    let (label, fraction, detail) = match state.progress.as_ref() {
+        Some(p) => (p.label.as_str(), p.fraction, p.detail.as_str()),
+        None => ("Working...", None, ""),
+    };
+
+    egui::Frame::none()
+        .fill(theme.panel_bg)
+        .stroke(Stroke::new(1.0_f32, theme.divider))
+        .rounding(Rounding::same(5.0_f32))
+        .inner_margin(Margin::symmetric(8.0_f32, 6.0_f32))
+        .show(ui, |ui| {
+            ui.set_width((width - 18.0_f32).max(120.0_f32));
+            ui.horizontal(|ui| {
+                ui.add(
+                    egui::Label::new(RichText::new(label).small().strong().color(theme.text_primary))
+                        .truncate(),
+                );
+                if !detail.is_empty() {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.label(
+                            RichText::new(detail)
+                                .small()
+                                .monospace()
+                                .color(theme.text_muted),
+                        );
+                    });
+                }
+            });
+            ui.add_space(4.0_f32);
+            if let Some(frac) = fraction {
+                let bar = egui::ProgressBar::new(frac.clamp(0.0_f32, 1.0_f32))
+                    .fill(theme.accent)
+                    .desired_height(6.0_f32)
+                    .rounding(Rounding::same(3.0_f32));
+                ui.add(bar);
+            } else {
+                // Indeterminate pulse driven purely by incoming PTY events (zero idle timer loop).
+                let bar_w = ui.available_width().max(80.0_f32);
+                let (track, _) =
+                    ui.allocate_exact_size(egui::vec2(bar_w, 6.0_f32), Sense::hover());
+                let track_bg = if theme.is_light {
+                    Color32::from_rgb(220, 224, 232)
+                } else {
+                    Color32::from_rgb(44, 47, 54)
+                };
+                ui.painter()
+                    .rect_filled(track, Rounding::same(3.0_f32), track_bg);
+                let seg_w = (bar_w * 0.28_f32).max(28.0_f32);
+                let travel = (bar_w - seg_w).max(0.0_f32);
+                let t = (state.progress_pulse_phase * std::f32::consts::TAU).sin() * 0.5_f32 + 0.5_f32;
+                let seg_rect = Rect::from_min_size(
+                    Pos2::new(track.left() + travel * t, track.top()),
+                    egui::vec2(seg_w, track.height()),
+                );
+                ui.painter().rect_filled(
+                    seg_rect,
+                    Rounding::same(3.0_f32),
+                    Color32::from_rgba_unmultiplied(
+                        theme.accent.r(),
+                        theme.accent.g(),
+                        theme.accent.b(),
+                        205,
+                    ),
+                );
+            }
+        });
 }
 
 fn draw_h_divider(ui: &mut egui::Ui, width: f32) {

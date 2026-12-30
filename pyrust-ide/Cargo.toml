@@ -66,6 +66,10 @@ grep-searcher = "0.1"
 grep-regex = "0.1"
 grep-matcher = "0.1"
 
+# پک‌های سفارشی تم/آیکون (pure-Rust, zero C/HTTP/TLS deps)
+zip = { version = "9.10", default-features = false, features = ["deflate"] }
+resvg = { version = "0.45", default-features = false }
+
 # کرِیت‌های داخلی Workspace
 ide-core = { path = "crates/ide-core" }
 ide-debug = { path = "crates/ide-debug" }

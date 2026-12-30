@@ -13,9 +13,11 @@ mod project_tree;
 mod quick_open;
 mod search_view;
 mod settings_view;
+mod svg_icons;
 mod terminal_view;
 mod theme;
 mod tree_dialog;
+mod ui_kit;
 mod welcome_view;
 
 use app::PyRustApp;

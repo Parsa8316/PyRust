@@ -238,7 +238,7 @@ impl AnalysisHost {
         };
 
         let extraction = extract_file(&parsed, &module_name);
-        let diags = diagnostics::collect_syntax_diagnostics(&parsed, Some(doc_id), path.as_deref());
+        let diags = self.compute_diagnostics(&parsed, Some(doc_id), path.as_deref());
 
         if let Some(ref p) = path {
             self.path_to_open_doc.insert(p.clone(), doc_id);
@@ -254,6 +254,70 @@ impl AnalysisHost {
             },
         );
         diags
+    }
+
+    /// Recomputes diagnostics for every open document (e.g. after Cold World stdlib/packages finish).
+    pub fn recompute_all_diagnostics(&mut self) -> Vec<(u64, u64, Vec<Diagnostic>)> {
+        let keys: Vec<u64> = self.open_docs.keys().copied().collect();
+        let ws_modules: HashSet<String> =
+            self.list_workspace_top_modules("").into_iter().collect();
+        let cold_stdlib_ready = self
+            .cold_store
+            .as_ref()
+            .is_some_and(ColdIndexStore::is_stdlib_loaded);
+        let mut updates = Vec::with_capacity(keys.len());
+        for doc_id in keys {
+            let diags = {
+                let Some(state) = self.open_docs.get(&doc_id) else {
+                    continue;
+                };
+                let resolve_cold = |top: &str| {
+                    self.cold_store.as_ref().is_some_and(|store| {
+                        store.has_installed_package(top) || store.resolve_module(top).is_some()
+                    })
+                };
+                let ctx = diagnostics::DiagnosticsContext {
+                    doc_id: Some(doc_id),
+                    path: state.path.as_deref(),
+                    workspace_modules: &ws_modules,
+                    cold_stdlib_ready,
+                    resolve_cold_module: &resolve_cold,
+                };
+                diagnostics::collect_diagnostics(&state.parsed, &ctx)
+            };
+            if let Some(state) = self.open_docs.get_mut(&doc_id) {
+                state.diagnostics = diags.clone();
+                updates.push((doc_id, state.version, diags));
+            }
+        }
+        updates
+    }
+
+    fn compute_diagnostics(
+        &self,
+        parsed: &ParsedDocument,
+        doc_id: Option<u64>,
+        path: Option<&Path>,
+    ) -> Vec<Diagnostic> {
+        let ws_modules: HashSet<String> =
+            self.list_workspace_top_modules("").into_iter().collect();
+        let cold_stdlib_ready = self
+            .cold_store
+            .as_ref()
+            .is_some_and(ColdIndexStore::is_stdlib_loaded);
+        let resolve_cold = |top: &str| {
+            self.cold_store.as_ref().is_some_and(|store| {
+                store.has_installed_package(top) || store.resolve_module(top).is_some()
+            })
+        };
+        let ctx = diagnostics::DiagnosticsContext {
+            doc_id,
+            path,
+            workspace_modules: &ws_modules,
+            cold_stdlib_ready,
+            resolve_cold_module: &resolve_cold,
+        };
+        diagnostics::collect_diagnostics(parsed, &ctx)
     }
 
     pub fn save_document(
@@ -1189,6 +1253,239 @@ def helper(x: int) -> int:
         assert!(host
             .update_document(80, None, 3, Arc::from("def test():\n    pass\n"))
             .is_empty());
+    }
+
+    #[test]
+    fn diagnostics_catch_indentation_tab_and_block_header_errors() {
+        let mut host = AnalysisHost::new();
+
+        // Exact user repro: missing body indent on line 2 (`E102`) AND unexpected indent on line 3 (`E103`).
+        let repro = "def p():\nprint (5)\n    print (7)\np()\n";
+        let diags = host.update_document(101, None, 1, Arc::from(repro));
+        assert!(
+            diags
+                .iter()
+                .any(|d| d.code.as_deref() == Some("E102") && d.line == 1),
+            "expected E102 on line 2, got: {diags:?}"
+        );
+        assert!(
+            diags
+                .iter()
+                .any(|d| d.code.as_deref() == Some("E103") && d.line == 2),
+            "expected E103 on line 3, got: {diags:?}"
+        );
+        assert!(
+            !diags.iter().any(|d| d.code.as_deref() == Some("E104")),
+            "did not expect cascading E104 on p(), got: {diags:?}"
+        );
+
+        // Bad dedent (`E104`).
+        let bad_dedent = "def outer():\n    if True:\n        x = 1\n        print(x)\n  y = 2\n  print(y)\n";
+        let diags = host.update_document(102, None, 1, Arc::from(bad_dedent));
+        assert!(
+            diags
+                .iter()
+                .any(|d| d.code.as_deref() == Some("E104") && d.line == 4),
+            "expected E104 on line 5, got: {diags:?}"
+        );
+
+        // Mixed tabs and spaces (`E101`).
+        let mixed_tabs = "def f():\n    \tprint(1)\n";
+        let diags = host.update_document(103, None, 1, Arc::from(mixed_tabs));
+        assert!(
+            diags
+                .iter()
+                .any(|d| d.code.as_deref() == Some("E101") && d.line == 1),
+            "expected E101 on line 2, got: {diags:?}"
+        );
+
+        // Valid multiline parens, triple-quoted strings, and backslash continuations produce zero errors.
+        let valid_multiline = concat!(
+            "def compute(\n",
+            "    alpha: int,\n",
+            "    beta: int,\n",
+            ") -> int:\n",
+            "    \"\"\"\n",
+            "Docstring line at column 0:\n",
+            "    indented inside docstring\n",
+            "    \"\"\"\n",
+            "    total = alpha + \\\n",
+            "        beta\n",
+            "    items = [\n",
+            "        total,\n",
+            "    ]\n",
+            "    return sum(items)\n",
+        );
+        let diags = host.update_document(104, None, 1, Arc::from(valid_multiline));
+        assert!(
+            diags.is_empty(),
+            "expected zero diagnostics on valid multiline Python, got: {diags:?}"
+        );
+    }
+
+    #[test]
+    fn diagnostics_semantic_checks_and_no_false_positives() {
+        let mut host = AnalysisHost::new();
+
+        // Undefined name (`F821`).
+        let undef = "prnit(5)\n";
+        let diags = host.update_document(201, None, 1, Arc::from(undef));
+        assert!(
+            diags
+                .iter()
+                .any(|d| d.code.as_deref() == Some("F821") && d.message.contains("prnit")),
+            "expected F821 for prnit, got: {diags:?}"
+        );
+
+        // Valid builtins, closures, comprehensions, for, with, except as, match/case -> zero diagnostics.
+        let idiomatic = concat!(
+            "def make_adder(base: int):\n",
+            "    def inner(x: int) -> int:\n",
+            "        return base + x\n",
+            "    return inner\n",
+            "\n",
+            "def run(items: list[int], path: str):\n",
+            "    doubled = [n * 2 for n in items if n > 0]\n",
+            "    total = len(doubled)\n",
+            "    for idx, val in enumerate(doubled):\n",
+            "        total += idx + val\n",
+            "    try:\n",
+            "        with open(path) as handle:\n",
+            "            data = handle.read()\n",
+            "            print(data)\n",
+            "    except OSError as err:\n",
+            "        print(err)\n",
+            "    print(make_adder(1)(total), __name__)\n",
+        );
+        let diags = host.update_document(202, None, 1, Arc::from(idiomatic));
+        assert!(
+            diags.is_empty(),
+            "expected zero diagnostics on idiomatic Python, got: {diags:?}"
+        );
+
+        // Star import suppresses F821.
+        let star = "from some_mod import *\nprint(mystery_symbol)\n";
+        let diags = host.update_document(203, None, 1, Arc::from(star));
+        assert!(
+            !diags.iter().any(|d| d.code.as_deref() == Some("F821")),
+            "star import should suppress F821, got: {diags:?}"
+        );
+
+        // E201 (dup param), E202 (dup kwarg), E203 (return/break/await), W201..W206, and `# noqa`.
+        let rich = concat!(
+            "import unused_mod\n",
+            "import suppressed_mod  # noqa\n",
+            "\n",
+            "def dup_fn(a, a, items=[]):\n",
+            "    unused_local = 123\n",
+            "    return a, items\n",
+            "    print(a)\n",
+            "\n",
+            "def greet(name, greeting='hi'):\n",
+            "    return f'{greeting} {name}'\n",
+            "\n",
+            "try:\n",
+            "    greet(name='a', name='b')\n",
+            "    greet('a', 'b', 'c')\n",
+            "except:\n",
+            "    pass\n",
+            "\n",
+            "return 1\n",
+            "break\n",
+            "x = await greet('ok')\n",
+            "print(x)\n",
+        );
+        let diags = host.update_document(204, None, 1, Arc::from(rich));
+        let codes: Vec<&str> = diags
+            .iter()
+            .filter_map(|d| d.code.as_deref())
+            .collect();
+        for expected in [
+            "E201", "E202", "E203", "W201", "W202", "W203", "W204", "W205", "W206",
+        ] {
+            assert!(
+                codes.contains(&expected),
+                "expected diagnostic {expected}, got: {diags:?}"
+            );
+        }
+        assert!(
+            !diags
+                .iter()
+                .any(|d| d.code.as_deref() == Some("W201") && d.message.contains("suppressed_mod")),
+            "# noqa should suppress W201 for suppressed_mod, got: {diags:?}"
+        );
+        // W101 must NOT fire when cold stdlib is not loaded yet.
+        assert!(
+            !codes.contains(&"W101"),
+            "W101 should be gated on cold stdlib readiness, got: {diags:?}"
+        );
+    }
+
+    #[test]
+    fn diagnostics_w101_fires_only_when_cold_stdlib_ready() {
+        let ws = make_temp_dir("diag_w101_ws");
+        let cache = make_temp_dir("diag_w101_cache");
+        let stdlib = make_temp_dir("diag_w101_stdlib");
+        let site = make_temp_dir("diag_w101_site");
+        fs::write(stdlib.join("json.py"), "def loads(s): pass\n").unwrap();
+        fs::create_dir_all(site.join("my_installed_pkg")).unwrap();
+        fs::write(site.join("my_installed_pkg/__init__.py"), "VALUE = 1\n").unwrap();
+
+        let mut host = AnalysisHost::with_cache_dir(cache.clone());
+        host.open_workspace(ws.clone(), |_, _| {}).unwrap();
+        let src = concat!(
+            "import sys\n",
+            "import json\n",
+            "import my_installed_pkg\n",
+            "import nonexistent_xyz_module\n",
+            "print(sys, json, my_installed_pkg, nonexistent_xyz_module)\n",
+        );
+
+        // Before cold stdlib shard is installed, zero W101 warnings.
+        let before = host.update_document(301, Some(ws.join("m.py")), 1, Arc::from(src));
+        assert!(
+            !before.iter().any(|d| d.code.as_deref() == Some("W101")),
+            "expected no W101 before stdlib shard ready, got: {before:?}"
+        );
+
+        // Install stdlib shard -> only `nonexistent_xyz_module` triggers W101.
+        host.set_interpreter(InterpreterEnv {
+            python_path: PathBuf::from("python"),
+            version: "3.12".to_owned(),
+            is_venv: true,
+            stdlib_dir: Some(stdlib.clone()),
+            site_packages_dirs: vec![site.clone()],
+        });
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let std_shard = ide_index::load_or_build_stdlib_shard(
+            &cache.join("cold"),
+            "3.12",
+            &stdlib,
+            extract_cold_file_symbols,
+            &cancel,
+        )
+        .unwrap()
+        .unwrap();
+        host.install_cold_shard(PackageKey::Stdlib, std_shard);
+
+        let updates = host.recompute_all_diagnostics();
+        let after = updates
+            .into_iter()
+            .find(|(id, _, _)| *id == 301)
+            .map(|(_, _, d)| d)
+            .unwrap_or_default();
+        let w101: Vec<&Diagnostic> = after
+            .iter()
+            .filter(|d| d.code.as_deref() == Some("W101"))
+            .collect();
+        assert_eq!(w101.len(), 1, "expected exactly 1 W101, got: {after:?}");
+        assert!(w101[0].message.contains("nonexistent_xyz_module"));
+
+        drop(host);
+        let _ = fs::remove_dir_all(&ws);
+        let _ = fs::remove_dir_all(&cache);
+        let _ = fs::remove_dir_all(&stdlib);
+        let _ = fs::remove_dir_all(&site);
     }
 
     #[test]

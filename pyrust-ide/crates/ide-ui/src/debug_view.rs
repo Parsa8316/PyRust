@@ -1,3 +1,7 @@
+use crate::theme::IdeTheme;
+use crate::ui_kit::{
+    danger_button, ghost_button_colored, segmented_tab, subtle_button_sized, toolbar_divider,
+};
 use egui::{Align, Color32, FontId, Id, Key, Layout, Margin, RichText, Rounding, Sense, Stroke};
 use ide_debug::{
     DebugEngine, DebugState, OutputCategory, ScopeItem, StackFrameItem, VariableItem,
@@ -153,6 +157,7 @@ pub fn show_debug_view(
     state: &mut DebugPanelState,
     breakpoints: &HashMap<PathBuf, BTreeSet<usize>>,
     modal_open: bool,
+    theme: &IdeTheme,
 ) -> DebugViewAction {
     let mut action = DebugViewAction::None;
     let is_active = state.is_active();
@@ -166,50 +171,48 @@ pub fn show_debug_view(
         .show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = egui::vec2(5.0_f32, 3.0_f32);
-                if ui
-                    .add_enabled(!modal_open && is_paused, egui::Button::new("Continue (F5)").small())
+                if ghost_button_colored(ui, theme, "Continue (F5)", None, !modal_open && is_paused)
                     .clicked()
                 {
                     action = DebugViewAction::Continue;
                 }
-                if ui
-                    .add_enabled(!modal_open && is_paused, egui::Button::new("Step Over (F8)").small())
+                if ghost_button_colored(ui, theme, "Step Over (F8)", None, !modal_open && is_paused)
                     .clicked()
                 {
                     action = DebugViewAction::StepOver;
                 }
-                if ui
-                    .add_enabled(!modal_open && is_paused, egui::Button::new("Step Into (F7)").small())
+                if ghost_button_colored(ui, theme, "Step Into (F7)", None, !modal_open && is_paused)
                     .clicked()
                 {
                     action = DebugViewAction::StepInto;
                 }
-                if ui
-                    .add_enabled(
-                        !modal_open && is_paused,
-                        egui::Button::new("Step Out (Shift+F8)").small(),
-                    )
-                    .clicked()
+                if ghost_button_colored(
+                    ui,
+                    theme,
+                    "Step Out (Shift+F8)",
+                    None,
+                    !modal_open && is_paused,
+                )
+                .clicked()
                 {
                     action = DebugViewAction::StepOut;
                 }
-                if ui
-                    .add_enabled(!modal_open, egui::Button::new("Restart").small())
-                    .clicked()
-                {
+                if ghost_button_colored(ui, theme, "Restart", None, !modal_open).clicked() {
                     action = DebugViewAction::Restart;
                 }
-                if ui
-                    .add_enabled(
-                        !modal_open && is_active,
-                        egui::Button::new(RichText::new("Stop").small().color(ERR_COLOR)),
-                    )
-                    .clicked()
+                if danger_button(
+                    ui,
+                    theme,
+                    "Stop",
+                    !modal_open && is_active,
+                    egui::Vec2::ZERO,
+                )
+                .clicked()
                 {
                     action = DebugViewAction::Stop;
                 }
 
-                ui.separator();
+                toolbar_divider(ui, theme);
 
                 let status_label = match &state.state {
                     DebugState::Idle => ("Idle".to_owned(), TEXT_MUTED),
@@ -247,10 +250,15 @@ pub fn show_debug_view(
                             );
                         });
                     if engine == DebugEngine::BuiltinBdb
-                        && ui
-                            .add_enabled(!modal_open, egui::Button::new("Install debugpy").small())
-                            .on_hover_text("Install debugpy for faster native debugging")
-                            .clicked()
+                        && subtle_button_sized(
+                            ui,
+                            theme,
+                            "Install debugpy",
+                            !modal_open,
+                            egui::Vec2::ZERO,
+                        )
+                        .on_hover_text("Install debugpy for faster native debugging")
+                        .clicked()
                     {
                         action = DebugViewAction::InstallDebugpy;
                     }
@@ -282,17 +290,28 @@ pub fn show_debug_view(
             |ui| {
                 ui.set_max_width(left_w);
                 ui.horizontal(|ui| {
-                    ui.selectable_value(&mut state.left_tab, DebugLeftTab::Frames, "Frames");
+                    ui.spacing_mut().item_spacing.x = 4.0_f32;
+                    if segmented_tab(ui, theme, "Frames", state.left_tab == DebugLeftTab::Frames)
+                        .clicked()
+                    {
+                        state.left_tab = DebugLeftTab::Frames;
+                    }
                     let bp_count: usize = breakpoints.values().map(BTreeSet::len).sum();
-                    ui.selectable_value(
-                        &mut state.left_tab,
-                        DebugLeftTab::Breakpoints,
-                        if bp_count > 0 {
-                            format!("Breakpoints ({bp_count})")
-                        } else {
-                            "Breakpoints".to_owned()
-                        },
-                    );
+                    let bp_label = if bp_count > 0 {
+                        format!("Breakpoints ({bp_count})")
+                    } else {
+                        "Breakpoints".to_owned()
+                    };
+                    if segmented_tab(
+                        ui,
+                        theme,
+                        bp_label,
+                        state.left_tab == DebugLeftTab::Breakpoints,
+                    )
+                    .clicked()
+                    {
+                        state.left_tab = DebugLeftTab::Breakpoints;
+                    }
                 });
                 ui.separator();
 
@@ -346,8 +365,7 @@ pub fn show_debug_view(
                     DebugLeftTab::Breakpoints => {
                         let has_any = breakpoints.values().any(|s| !s.is_empty());
                         if has_any
-                            && ui
-                                .add_enabled(!modal_open, egui::Button::new("Clear All").small())
+                            && ghost_button_colored(ui, theme, "Clear All", None, !modal_open)
                                 .clicked()
                         {
                             action = DebugViewAction::ClearAllBreakpoints;
@@ -561,10 +579,7 @@ pub fn show_debug_view(
                 ui.horizontal(|ui| {
                     ui.label(RichText::new("Console").small().strong().color(TEXT_MUTED));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui
-                            .add_enabled(!modal_open, egui::Button::new("Clear").small())
-                            .clicked()
-                        {
+                        if ghost_button_colored(ui, theme, "Clear", None, !modal_open).clicked() {
                             action = DebugViewAction::ClearConsole;
                         }
                     });

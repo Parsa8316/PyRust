@@ -8,15 +8,17 @@ mod scaffold;
 pub use env::{
     base_interpreters, create_venv_async, detect_uv_executable, discover_interpreters,
     discover_interpreters_async, discover_workspace_venvs, inspect_interpreter,
-    inspect_interpreter_named, is_pyvenv_dir, probe_interpreter_env, probe_interpreter_env_async,
-    venv_python_path, InterpreterKind, PythonInterpreter,
+    inspect_interpreter_named, is_pyvenv_dir, lexical_dedup_key, parse_pyvenv_cfg_version,
+    probe_interpreter_env, probe_interpreter_env_async, select_best_workspace_venv_index,
+    venv_python_path, workspace_venv_priority, InterpreterKind, PythonInterpreter,
 };
 pub use kernel::NotebookKernel;
 pub use packages::{
     build_package_command_spec, check_outdated_packages_async, list_installed_packages,
     list_installed_packages_async, normalize_package_name, parse_installed_packages_json,
-    parse_outdated_packages_json, parse_package_specs, InstalledPackage, PackageActionKind,
-    PackageCommandSpec, PackageManager, PackageOperationResult,
+    parse_outdated_packages_json, parse_package_progress, parse_package_specs,
+    strip_ansi_sequences, InstalledPackage, PackageActionKind, PackageCommandSpec,
+    PackageManager, PackageOperationResult, PackageProgress, StreamLineEvent, StreamLineParser,
 };
 pub use run_config::{detect_run_configs, RunConfig};
 pub use runner::{ScriptRunner, ScriptTarget};
@@ -53,7 +55,10 @@ pub enum KernelOutput {
 
 #[derive(Debug)]
 pub enum RuntimeEvent {
-    InterpretersDiscovered(Vec<PythonInterpreter>),
+    InterpretersDiscovered {
+        workspace_gen: u64,
+        interpreters: Vec<PythonInterpreter>,
+    },
     InterpreterEnvReady(Option<ide_core::InterpreterEnv>),
     VenvCreated(Result<PythonInterpreter, String>),
     ProjectCreationStep(String),
@@ -85,6 +90,8 @@ pub enum RuntimeEvent {
     PackageLogLine {
         kind: TerminalLineKind,
         text: String,
+        replace_last: bool,
     },
+    PackageProgress(Option<PackageProgress>),
     PackageOperationFinished(PackageOperationResult),
 }
