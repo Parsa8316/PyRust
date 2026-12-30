@@ -1,6 +1,10 @@
 use crate::debug_view::{DebugPanelState, DebugViewAction};
 use crate::dock::{
-    create_default_layout, insert_editor_tab, DockActions, IdeTab, IdeTabViewer, TerminalEntry,
+    bottom_panel_tab_bar_rect, create_default_layout, editor_leaf_positions, editor_tabs_to_close,
+    ensure_tool_window_open, ensure_welcome_tab, has_any_bottom_tool, has_any_editor_tab,
+    insert_editor_tab, remove_bottom_tools, remove_welcome_tab,
+    reset_default_layout_keeping_editors, restore_bottom_panel, sole_welcome_header_strip,
+    DockActions, IdeTab, IdeTabViewer, TabContextAction, TerminalEntry,
 };
 use crate::editor_view::{
     AutocompleteAction, AutocompletePopupState, EditorViewConfig, FindBarState,
@@ -8,6 +12,8 @@ use crate::editor_view::{
 };
 use crate::git_publish::{show_git_publish_modal, GitPublishAction, GitPublishState, GitPublishTab};
 use crate::git_view::{GitPanelState, GitViewAction};
+use crate::help_view::{show_panels_help_modal, PanelsHelpAction, PanelsHelpState};
+use crate::icons::{icon_button, ToolIcon};
 use crate::new_project::{show_new_project_modal, EnvMode, NewProjectAction, NewProjectState};
 use crate::notebook_view::NotebookAction;
 use crate::packages_view::{
@@ -20,12 +26,15 @@ use crate::search_view::{
     show_replace_all_confirm_modal, ReplaceAllConfirmState, ReplaceConfirmAction,
     SearchPanelState, SearchViewAction,
 };
-use crate::settings_view::{show_settings_modal, SettingsModalAction, SettingsModalState};
+use crate::settings_view::{
+    show_settings_modal, SettingsCategory, SettingsModalAction, SettingsModalState,
+};
 use crate::terminal_view::TerminalManager;
 use crate::theme::{
     apply_editor_font, apply_theme_to_egui, discover_system_coding_fonts, DiscoveredFont, IdeTheme,
 };
 use crate::tree_dialog::{show_tree_dialog, TreeDialogAction, TreeDialogState};
+use crate::welcome_view::WelcomeAction;
 use crossbeam_channel::{Receiver, Sender};
 use egui::{Color32, RichText};
 use egui_dock::{DockArea, DockState, Style};
@@ -34,7 +43,7 @@ use ide_core::{
     load_session, load_settings, move_entry, rename_entry, reveal_in_file_manager, save_session,
     save_settings, AutoSaveMode, BackendCommand, BackendEvent, DefinitionLocation, Diagnostic,
     GitChangeKind, GitCommand, GitEvent, GitSnapshot, GutterDiffMark, IdeSession, IdeSettings,
-    InterpreterEnv, QuickOpenMode, WorkspaceSession,
+    InterpreterEnv, QuickOpenMode, WelcomeTabMode, WorkspaceSession,
 };
 use ide_debug::{
     breakpoint_path_key, DebugCommand, DebugEvent, DebugSession, DebugState, OutputCategory,
@@ -96,11 +105,16 @@ pub struct PyRustApp {
     new_project: Option<NewProjectState>,
     tree_dialog: Option<TreeDialogState>,
     settings_modal: Option<SettingsModalState>,
+    panels_help: Option<PanelsHelpState>,
+    bottom_panel_collapsed: bool,
+    saved_bottom_tabs: Vec<IdeTab>,
+    saved_bottom_active: Option<IdeTab>,
     settings: IdeSettings,
     session: IdeSession,
     theme: IdeTheme,
     available_fonts: Vec<DiscoveredFont>,
     applied_font_family: String,
+    applied_welcome_mode: WelcomeTabMode,
     pending_restore_interpreter: Option<PathBuf>,
     pending_restore_run_config: Option<String>,
     last_dirty_edit_at: Option<Instant>,
@@ -156,6 +170,7 @@ impl PyRustApp {
         cc.egui_ctx.options_mut(|o| o.zoom_with_keyboard = false);
         apply_editor_font(&cc.egui_ctx, &settings.editor_font_family, &available_fonts);
         let applied_font_family = settings.editor_font_family.clone();
+        let applied_welcome_mode = settings.welcome_tab_mode;
 
         let (cmd_tx, cmd_rx) = crossbeam_channel::unbounded::<BackendCommand>();
         let (event_tx, event_rx) = crossbeam_channel::unbounded::<BackendEvent>();
@@ -225,6 +240,10 @@ impl PyRustApp {
             new_project: None,
             tree_dialog: None,
             settings_modal: None,
+            panels_help: None,
+            bottom_panel_collapsed: false,
+            saved_bottom_tabs: Vec::new(),
+            saved_bottom_active: None,
             pending_restore_interpreter: saved_ws
                 .as_ref()
                 .and_then(|ws| ws.selected_interpreter.clone()),
@@ -235,6 +254,7 @@ impl PyRustApp {
             was_window_focused: true,
             recent_files: Vec::new(),
             applied_font_family,
+            applied_welcome_mode,
             available_fonts,
             theme,
             settings,
@@ -313,12 +333,121 @@ impl PyRustApp {
                 }
             }
         }
+        if self.applied_welcome_mode != self.settings.welcome_tab_mode {
+            let prev = self.applied_welcome_mode;
+            let next = self.settings.welcome_tab_mode;
+            self.applied_welcome_mode = next;
+            if !has_any_editor_tab(&self.dock_state) {
+                if next == WelcomeTabMode::Disabled {
+                    remove_welcome_tab(&mut self.dock_state);
+                } else if prev == WelcomeTabMode::Disabled {
+                    ensure_welcome_tab(&mut self.dock_state);
+                }
+            }
+        }
     }
 
     fn open_settings_modal(&mut self) {
         self.close_quick_open(false);
         self.dismiss_autocomplete(None);
         self.settings_modal = Some(SettingsModalState::open(&self.settings));
+    }
+
+    fn open_settings_modal_at(&mut self, category: SettingsCategory) {
+        self.close_quick_open(false);
+        self.dismiss_autocomplete(None);
+        self.settings_modal = Some(SettingsModalState::open_at_category(&self.settings, category));
+    }
+
+    fn collapse_bottom_panel(&mut self) {
+        if self.bottom_panel_collapsed && !has_any_bottom_tool(&self.dock_state) {
+            return;
+        }
+        let (tabs, active) = remove_bottom_tools(&mut self.dock_state);
+        if !tabs.is_empty() {
+            self.saved_bottom_tabs = tabs;
+            self.saved_bottom_active = active;
+        }
+        self.bottom_panel_collapsed = true;
+    }
+
+    fn expand_bottom_panel(&mut self, focus_tab: Option<IdeTab>) {
+        let target = focus_tab.or_else(|| self.saved_bottom_active.clone());
+        restore_bottom_panel(&mut self.dock_state, &self.saved_bottom_tabs, target);
+        self.bottom_panel_collapsed = false;
+    }
+
+    fn toggle_bottom_panel(&mut self) {
+        if self.bottom_panel_collapsed || !has_any_bottom_tool(&self.dock_state) {
+            self.expand_bottom_panel(None);
+        } else {
+            self.collapse_bottom_panel();
+        }
+    }
+
+    fn ensure_tool_tab(&mut self, tab: IdeTab) {
+        let is_bottom = tab.is_bottom_tool();
+        ensure_tool_window_open(&mut self.dock_state, tab, &mut self.saved_bottom_tabs);
+        if is_bottom {
+            self.bottom_panel_collapsed = false;
+        }
+    }
+
+    fn close_tool_tab(&mut self, tab: IdeTab) {
+        if let Some(loc) = self.dock_state.find_tab(&tab) {
+            self.dock_state.remove_tab(loc);
+        }
+        if tab.is_bottom_tool() && !has_any_bottom_tool(&self.dock_state) {
+            self.bottom_panel_collapsed = true;
+        }
+    }
+
+    fn reset_default_layout(&mut self) {
+        let open_ids: Vec<u64> = self.documents.keys().copied().collect();
+        self.dock_state = reset_default_layout_keeping_editors(open_ids, self.active_doc_id);
+        if self.documents.is_empty() && self.settings.welcome_tab_mode != WelcomeTabMode::Disabled
+        {
+            ensure_welcome_tab(&mut self.dock_state);
+        }
+        self.bottom_panel_collapsed = false;
+        self.saved_bottom_tabs = IdeTab::BOTTOM_TOOL_TABS.to_vec();
+        self.saved_bottom_active = Some(IdeTab::Run);
+        self.status_text = "Reset layout to defaults".to_owned();
+    }
+
+    fn open_file_dialog(&mut self) {
+        if let Some(file) = rfd::FileDialog::new().pick_file() {
+            if let Some(doc_id) = self.open_file(file) {
+                self.pending_focus_doc = Some(doc_id);
+            }
+        }
+    }
+
+    fn close_editor_doc(&mut self, doc_id: u64) {
+        if let Some(loc) = self.dock_state.find_tab(&IdeTab::Editor(doc_id)) {
+            self.dock_state.remove_tab(loc);
+        }
+        self.documents.remove(&doc_id);
+        if let Some(kernel) = self.kernels.remove(&doc_id) {
+            kernel.shutdown();
+        }
+        self.diagnostics_by_doc.remove(&doc_id);
+        self.gutter_marks_by_doc.remove(&doc_id);
+        self.unsaved_breakpoints.remove(&doc_id);
+        self.debug_temp_map.retain(|_, &mut id| id != doc_id);
+        self.dismiss_autocomplete(Some(doc_id));
+        let _ = self
+            .cmd_tx
+            .send(BackendCommand::DocumentClosed { doc_id });
+        if self.active_doc_id == Some(doc_id) {
+            self.active_doc_id = self.documents.keys().next().copied();
+        }
+        if self.documents.is_empty()
+            && !has_any_editor_tab(&self.dock_state)
+            && self.settings.welcome_tab_mode != WelcomeTabMode::Disabled
+        {
+            ensure_welcome_tab(&mut self.dock_state);
+        }
     }
 
     fn apply_pending_run_config(&mut self) {
@@ -380,19 +509,12 @@ impl PyRustApp {
         }
 
         if !restored_any && fallback_scratch {
-            let doc_id = self.next_doc_id;
-            self.next_doc_id += 1;
-            let welcome_code = "import sys\n\ndef greet(name: str) -> str:\n    return f\"Hello from PyRust, {name}!\"\n\nprint(greet(\"Python\"))\nprint(\"Executable:\", sys.executable)\n";
-            let welcome_doc = OpenDocument::from_text("scratch.py", welcome_code);
-            self.documents.insert(doc_id, welcome_doc);
-            let _ = self.cmd_tx.send(BackendCommand::OpenDocument {
-                doc_id,
-                path: None,
-                version: 0,
-                content: Arc::from(welcome_code),
-            });
-            self.dock_state = create_default_layout(Some(doc_id));
-            self.active_doc_id = Some(doc_id);
+            if self.settings.welcome_tab_mode != WelcomeTabMode::Disabled {
+                ensure_welcome_tab(&mut self.dock_state);
+            } else {
+                self.dock_state = create_default_layout(None);
+            }
+            self.active_doc_id = None;
         }
     }
 
@@ -592,9 +714,7 @@ impl PyRustApp {
     }
 
     fn focus_terminal_tab(&mut self) {
-        if let Some(loc) = self.dock_state.find_tab(&IdeTab::Run) {
-            self.dock_state.set_active_tab(loc);
-        }
+        self.ensure_tool_tab(IdeTab::Run);
     }
 
     fn current_terminal_env(&self) -> TerminalEnvConfig {
@@ -625,9 +745,7 @@ impl PyRustApp {
     }
 
     fn open_interactive_terminal(&mut self) {
-        if let Some(loc) = self.dock_state.find_tab(&IdeTab::Terminal) {
-            self.dock_state.set_active_tab(loc);
-        }
+        self.ensure_tool_tab(IdeTab::Terminal);
         let env = self.current_terminal_env();
         self.terminal_manager
             .ensure_initial_session(env, Arc::clone(&self.repaint));
@@ -698,9 +816,7 @@ impl PyRustApp {
     }
 
     fn focus_git_tab(&mut self) {
-        if let Some(loc) = self.dock_state.find_tab(&IdeTab::Git) {
-            self.dock_state.set_active_tab(loc);
-        }
+        self.ensure_tool_tab(IdeTab::Git);
     }
 
     fn queue_gutter_diff_for_all_open(&self) {
@@ -2020,6 +2136,7 @@ impl eframe::App for PyRustApp {
             && self.tree_dialog.is_none()
             && self.replace_confirm.is_none()
             && self.packages_confirm.is_none()
+            && self.panels_help.is_none()
             && self.quick_open.is_none()
             && ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Comma))
         {
@@ -2039,6 +2156,7 @@ impl eframe::App for PyRustApp {
             && self.tree_dialog.is_none()
             && self.replace_confirm.is_none()
             && self.packages_confirm.is_none()
+            && self.panels_help.is_none()
             && self.settings_modal.is_none()
             && ctx.input_mut(|i| {
                 i.consume_key(
@@ -2056,6 +2174,7 @@ impl eframe::App for PyRustApp {
             && self.tree_dialog.is_none()
             && self.replace_confirm.is_none()
             && self.packages_confirm.is_none()
+            && self.panels_help.is_none()
             && self.settings_modal.is_none()
         {
             if ctx.input_mut(|i| i.consume_key(egui::Modifiers::ALT, egui::Key::F12)) {
@@ -2104,10 +2223,19 @@ impl eframe::App for PyRustApp {
             || self.tree_dialog.is_some()
             || self.replace_confirm.is_some()
             || self.packages_confirm.is_some()
-            || self.settings_modal.is_some();
+            || self.settings_modal.is_some()
+            || self.panels_help.is_some();
 
         // میانبرهای سراسری
         if !modal_open {
+            if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::J)) {
+                self.toggle_bottom_panel();
+            }
+            if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::W)) {
+                if let Some(doc_id) = self.active_doc_id {
+                    self.close_editor_doc(doc_id);
+                }
+            }
             if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::S)) {
                 self.save_active_document();
             }
@@ -2211,8 +2339,13 @@ impl eframe::App for PyRustApp {
 
         // Render New Project modal BEFORE DockArea with strict z-order and input isolation.
         if let Some(mut np_state) = self.new_project.take() {
-            let np_action =
-                show_new_project_modal(ctx, &mut np_state, &self.interpreters, self.uv_available);
+            let np_action = show_new_project_modal(
+                ctx,
+                &mut np_state,
+                &self.interpreters,
+                self.uv_available,
+                &self.theme,
+            );
             match np_action {
                 NewProjectAction::None => {
                     self.new_project = Some(np_state);
@@ -2285,7 +2418,7 @@ impl eframe::App for PyRustApp {
                 .git_snapshot
                 .as_ref()
                 .is_some_and(|s| s.summary.has_commits);
-            let gp_action = show_git_publish_modal(ctx, &mut gp_state, has_commits);
+            let gp_action = show_git_publish_modal(ctx, &mut gp_state, has_commits, &self.theme);
             match gp_action {
                 GitPublishAction::None => {
                     self.git_publish = Some(gp_state);
@@ -2325,7 +2458,7 @@ impl eframe::App for PyRustApp {
 
         // Render Project Explorer modal BEFORE DockArea with strict single-area z-order safety.
         if let Some(mut td_state) = self.tree_dialog.take() {
-            let td_action = show_tree_dialog(ctx, &mut td_state);
+            let td_action = show_tree_dialog(ctx, &mut td_state, &self.theme);
             match td_action {
                 TreeDialogAction::None => {
                     self.tree_dialog = Some(td_state);
@@ -2404,7 +2537,7 @@ impl eframe::App for PyRustApp {
 
         // Render Replace All confirmation modal BEFORE DockArea with strict single-area z-order.
         if let Some(mut rc_state) = self.replace_confirm.take() {
-            match show_replace_all_confirm_modal(ctx, &mut rc_state) {
+            match show_replace_all_confirm_modal(ctx, &mut rc_state, &self.theme) {
                 ReplaceConfirmAction::None => {
                     self.replace_confirm = Some(rc_state);
                 }
@@ -2424,7 +2557,7 @@ impl eframe::App for PyRustApp {
 
         // Render Packages confirmation modal BEFORE DockArea with strict single-area z-order.
         if let Some(mut pc_state) = self.packages_confirm.take() {
-            match show_packages_confirm_modal(ctx, &mut pc_state) {
+            match show_packages_confirm_modal(ctx, &mut pc_state, &self.theme) {
                 PackagesConfirmAction::None => {
                     self.packages_confirm = Some(pc_state);
                 }
@@ -2518,12 +2651,30 @@ impl eframe::App for PyRustApp {
             }
         }
 
+        // Render Panels Help modal BEFORE DockArea with single-area z-order safety.
+        if let Some(mut help_state) = self.panels_help.take() {
+            match show_panels_help_modal(ctx, &mut help_state, &self.theme) {
+                PanelsHelpAction::None => {
+                    self.panels_help = Some(help_state);
+                }
+                PanelsHelpAction::Close => {
+                    self.pending_focus_doc = self.active_doc_id;
+                    ctx.request_repaint();
+                }
+            }
+        }
+
         let script_running = self.script_runner.is_running();
 
         // ۱. نوار منو و نوار ابزار اجرا (شبیه PyCharm)
         let mut recent_to_open: Option<PathBuf> = None;
         let mut clear_recent_clicked = false;
         let mut open_settings_clicked = false;
+        let mut open_keymap_clicked = false;
+        let mut open_panels_help_clicked = false;
+        let mut toggle_tool_tabs: Vec<(IdeTab, bool)> = Vec::new();
+        let mut toggle_bottom_clicked = false;
+        let mut reset_layout_clicked = false;
         egui::TopBottomPanel::top("top_bar").show(ctx, |ui| {
             egui::menu::bar(ui, |ui| {
                 ui.menu_button("File", |ui| {
@@ -2712,6 +2863,56 @@ impl eframe::App for PyRustApp {
                     });
                 });
 
+                ui.menu_button("View", |ui| {
+                    ui.menu_button("Tool Windows", |ui| {
+                        let tools: &[(IdeTab, &str)] = &[
+                            (IdeTab::ProjectTree, "Project"),
+                            (IdeTab::Run, "Run"),
+                            (IdeTab::Debug, "Debug"),
+                            (IdeTab::Terminal, "Terminal (Alt+F12)"),
+                            (IdeTab::Problems, "Problems"),
+                            (IdeTab::Search, "Find (Ctrl+Shift+F)"),
+                            (IdeTab::Git, "Git"),
+                            (IdeTab::Packages, "Packages"),
+                        ];
+                        for (tab, label) in tools {
+                            let mut is_open = self.dock_state.find_tab(tab).is_some();
+                            // Keep submenu open while toggling multiple checkboxes (no `close_menu()`,
+                            // no competing `request_focus()`).
+                            if ui.checkbox(&mut is_open, *label).changed() {
+                                toggle_tool_tabs.push((tab.clone(), is_open));
+                            }
+                        }
+                    });
+                    ui.separator();
+                    let panel_collapsed =
+                        self.bottom_panel_collapsed || !has_any_bottom_tool(&self.dock_state);
+                    let toggle_label = if panel_collapsed {
+                        "Show Bottom Panel (Ctrl+J)"
+                    } else {
+                        "Collapse Bottom Panel (Ctrl+J)"
+                    };
+                    if ui.button(toggle_label).clicked() {
+                        toggle_bottom_clicked = true;
+                        ui.close_menu();
+                    }
+                    if ui.button("Reset Default Layout").clicked() {
+                        reset_layout_clicked = true;
+                        ui.close_menu();
+                    }
+                });
+
+                ui.menu_button("Help", |ui| {
+                    if ui.button("How to Reopen Closed Panels...").clicked() {
+                        open_panels_help_clicked = true;
+                        ui.close_menu();
+                    }
+                    if ui.button("Keyboard Shortcuts (Keymap)").clicked() {
+                        open_keymap_clicked = true;
+                        ui.close_menu();
+                    }
+                });
+
                 // سمت راست نوار بالا: انتخاب سریع مفسر + ساخت .venv + دکمه Run/Stop
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if script_running {
@@ -2833,6 +3034,25 @@ impl eframe::App for PyRustApp {
         if open_settings_clicked {
             self.open_settings_modal();
         }
+        if open_keymap_clicked {
+            self.open_settings_modal_at(SettingsCategory::Keymap);
+        }
+        if open_panels_help_clicked {
+            self.panels_help = Some(PanelsHelpState::open());
+        }
+        for (tab, should_open) in toggle_tool_tabs {
+            if should_open {
+                self.ensure_tool_tab(tab);
+            } else {
+                self.close_tool_tab(tab);
+            }
+        }
+        if toggle_bottom_clicked {
+            self.toggle_bottom_panel();
+        }
+        if reset_layout_clicked {
+            self.reset_default_layout();
+        }
         if clear_recent_clicked {
             self.session.clear_recent_workspaces();
             let _ = save_session(&self.session);
@@ -2847,6 +3067,8 @@ impl eframe::App for PyRustApp {
         }
 
         // ۲. نوار وضعیت پایین
+        let panel_is_collapsed =
+            self.bottom_panel_collapsed || !has_any_bottom_tool(&self.dock_state);
         egui::TopBottomPanel::bottom("status_bar").show(ctx, |ui| {
             ui.horizontal(|ui| {
                 ui.label(&self.status_text);
@@ -2902,6 +3124,21 @@ impl eframe::App for PyRustApp {
                     }
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    // When collapsed, place the Expand button at the far right edge (right of `UTF-8`).
+                    if panel_is_collapsed {
+                        if icon_button(
+                            ui,
+                            ToolIcon::ExpandPanel,
+                            "Show Bottom Panel (Ctrl+J)",
+                            !modal_open,
+                            &self.theme,
+                        )
+                        .clicked()
+                        {
+                            self.expand_bottom_panel(None);
+                        }
+                        ui.add_space(6.0_f32);
+                    }
                     let interp_text = self
                         .current_interpreter()
                         .map(|i| i.short_label())
@@ -2939,6 +3176,7 @@ impl eframe::App for PyRustApp {
             (self.pending_focus_scroll.take(), self.pending_focus_doc.take())
         };
 
+        let mut collapse_bottom_from_header = false;
         egui::CentralPanel::default()
             .frame(egui::Frame::none())
             .show(ctx, |ui| {
@@ -2951,6 +3189,9 @@ impl eframe::App for PyRustApp {
                     .any(|i| i.kind == InterpreterKind::WorkspaceVenv);
                 let packages_running = self.package_manager.is_running();
                 let editor_config = self.editor_view_config();
+                let leaf_positions = editor_leaf_positions(&self.dock_state);
+                let dock_style = Style::from_egui(ctx.style().as_ref());
+                let tab_bar_bg = dock_style.tab_bar.bg_fill;
                 let mut viewer = IdeTabViewer {
                     project_tree: &mut self.project_tree,
                     documents: &mut self.documents,
@@ -2981,6 +3222,9 @@ impl eframe::App for PyRustApp {
                     find_bar: &mut self.find_bar,
                     editor_config,
                     terminal_font_size: self.settings.terminal_font_size,
+                    file_label_display: self.settings.file_label_display,
+                    welcome_tab_mode: self.settings.welcome_tab_mode,
+                    editor_leaf_positions: &leaf_positions,
                     theme: &self.theme,
                     modal_open,
                     pending_focus_scroll,
@@ -2990,34 +3234,135 @@ impl eframe::App for PyRustApp {
                     actions: &mut actions,
                 };
                 DockArea::new(&mut self.dock_state)
-                    .style(Style::from_egui(ctx.style().as_ref()))
+                    .style(dock_style)
                     .show_inside(ui, &mut viewer);
+
+                // Hide ONLY the sole `Welcome` tab's header strip when `ShowWithoutHeader` is active.
+                if self.settings.welcome_tab_mode == WelcomeTabMode::ShowWithoutHeader {
+                    if let Some(strip_rect) = sole_welcome_header_strip(&self.dock_state) {
+                        let cover = egui::Rect::from_min_max(
+                            egui::Pos2::new(strip_rect.min.x + 0.5_f32, strip_rect.min.y),
+                            egui::Pos2::new(strip_rect.max.x, strip_rect.max.y + 1.0_f32),
+                        );
+                        ui.interact(
+                            cover,
+                            egui::Id::new("pyrust_welcome_header_sink"),
+                            egui::Sense::click_and_drag(),
+                        );
+                        ui.painter()
+                            .rect_filled(cover, egui::Rounding::ZERO, self.theme.editor_bg);
+                    }
+                }
+
+                // When the bottom panel is expanded, render its Collapse (`v`) icon button at the
+                // far right end of the bottom panel's tab header bar.
+                if !panel_is_collapsed {
+                    if let Some(bar_rect) = bottom_panel_tab_bar_rect(&self.dock_state) {
+                        let back_rect = egui::Rect::from_min_max(
+                            egui::Pos2::new(bar_rect.max.x - 30.0_f32, bar_rect.min.y),
+                            egui::Pos2::new(bar_rect.max.x, (bar_rect.max.y - 1.0_f32).max(bar_rect.min.y)),
+                        );
+                        ui.painter()
+                            .rect_filled(back_rect, egui::Rounding::ZERO, tab_bar_bg);
+                        let btn_rect = egui::Rect::from_center_size(
+                            egui::Pos2::new(bar_rect.max.x - 15.0_f32, bar_rect.center().y),
+                            egui::vec2(22.0_f32, 22.0_f32),
+                        );
+                        ui.allocate_new_ui(
+                            egui::UiBuilder::new()
+                                .max_rect(btn_rect)
+                                .layout(egui::Layout::centered_and_justified(
+                                    egui::Direction::TopDown,
+                                )),
+                            |ui| {
+                                if icon_button(
+                                    ui,
+                                    ToolIcon::CollapsePanel,
+                                    "Collapse Bottom Panel (Ctrl+J)",
+                                    !modal_open,
+                                    &self.theme,
+                                )
+                                .clicked()
+                                {
+                                    collapse_bottom_from_header = true;
+                                }
+                            },
+                        );
+                    }
+                }
             });
 
+        if collapse_bottom_from_header {
+            self.collapse_bottom_panel();
+        }
+
+        // Handle deferred right-click tab context menu actions.
+        if let Some(tab_act) = actions.tab_context_action.take() {
+            match tab_act {
+                TabContextAction::CloseToolTab(tab) => self.close_tool_tab(tab),
+                TabContextAction::CollapseBottomPanel => self.collapse_bottom_panel(),
+                TabContextAction::OpenPanelsHelp => {
+                    self.panels_help = Some(PanelsHelpState::open());
+                }
+                TabContextAction::CloseEditorTab(doc_id) => self.close_editor_doc(doc_id),
+                TabContextAction::CloseEditorTabsBatch {
+                    surface,
+                    node,
+                    anchor_doc_id,
+                    mode,
+                } => {
+                    let targets = editor_tabs_to_close(
+                        &self.dock_state,
+                        surface,
+                        node,
+                        anchor_doc_id,
+                        mode,
+                    );
+                    for doc_id in targets {
+                        self.close_editor_doc(doc_id);
+                    }
+                }
+                TabContextAction::CopyEditorPath(doc_id) => {
+                    if let Some(path) = self.documents.get(&doc_id).and_then(|d| d.path()) {
+                        let s = path.display().to_string();
+                        ctx.copy_text(s.clone());
+                        self.status_text = format!("Copied path: {s}");
+                    }
+                }
+                TabContextAction::RevealEditorPath(doc_id) => {
+                    if let Some(path) = self.documents.get(&doc_id).and_then(|d| d.path()) {
+                        if let Err(err) = reveal_in_file_manager(path) {
+                            self.status_text = err;
+                        }
+                    }
+                }
+                TabContextAction::CloseWelcomeTab => {
+                    remove_welcome_tab(&mut self.dock_state);
+                }
+            }
+        }
+
+        if let Some(welcome_act) = actions.welcome_action.take() {
+            match welcome_act {
+                WelcomeAction::None => {}
+                WelcomeAction::OpenFolder => self.open_folder_dialog(),
+                WelcomeAction::OpenFile => self.open_file_dialog(),
+                WelcomeAction::NewProject => self.open_new_project_modal(),
+                WelcomeAction::CloseWelcome => {
+                    remove_welcome_tab(&mut self.dock_state);
+                }
+            }
+        }
+
         // آزادسازی فوری اسناد و بستن کرنلِ نوت‌بوک‌هایی که تبشان بسته شده است
-        let open_ids: HashSet<u64> = self
-            .documents
-            .keys()
-            .copied()
-            .filter(|id| self.dock_state.find_tab(&IdeTab::Editor(*id)).is_some())
-            .collect();
         let closed_ids: Vec<u64> = self
             .documents
             .keys()
             .copied()
-            .filter(|id| !open_ids.contains(id))
+            .filter(|id| self.dock_state.find_tab(&IdeTab::Editor(*id)).is_none())
             .collect();
-        self.documents.retain(|id, _| open_ids.contains(id));
-        self.kernels.retain(|id, _| open_ids.contains(id));
         for closed_id in closed_ids {
-            self.diagnostics_by_doc.remove(&closed_id);
-            self.gutter_marks_by_doc.remove(&closed_id);
-            self.unsaved_breakpoints.remove(&closed_id);
-            self.debug_temp_map.retain(|_, &mut id| id != closed_id);
-            self.dismiss_autocomplete(Some(closed_id));
-            let _ = self
-                .cmd_tx
-                .send(BackendCommand::DocumentClosed { doc_id: closed_id });
+            self.close_editor_doc(closed_id);
         }
 
         if let Some(doc_id) = actions.active_doc {
@@ -3580,9 +3925,7 @@ impl PyRustApp {
     }
 
     fn open_search_panel(&mut self, replace_mode: bool) {
-        if let Some(loc) = self.dock_state.find_tab(&IdeTab::Search) {
-            self.dock_state.set_active_tab(loc);
-        }
+        self.ensure_tool_tab(IdeTab::Search);
         self.search_state.replace_expanded = replace_mode;
         self.search_state.focus_query_input = true;
 
@@ -4155,9 +4498,7 @@ impl PyRustApp {
 
     fn debug_active(&mut self) {
         // Always focus the Debug tab immediately so clicking `DBG` / `Shift+F9` gives clear feedback.
-        if let Some(loc) = self.dock_state.find_tab(&IdeTab::Debug) {
-            self.dock_state.set_active_tab(loc);
-        }
+        self.ensure_tool_tab(IdeTab::Debug);
         self.debug_state.last_error = None;
 
         let Some(python_path) = self.current_interpreter().map(|i| i.path.clone()) else {
@@ -4373,9 +4714,7 @@ impl PyRustApp {
                 if let Some(py) = self.current_interpreter() {
                     let py_path = py.path.clone();
                     let use_uv = self.packages_state.use_uv && self.uv_available;
-                    if let Some(loc) = self.dock_state.find_tab(&IdeTab::Packages) {
-                        self.dock_state.set_active_tab(loc);
-                    }
+                    self.ensure_tool_tab(IdeTab::Packages);
                     self.package_manager.install(
                         py_path,
                         vec!["debugpy".to_owned()],

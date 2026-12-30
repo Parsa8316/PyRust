@@ -1,3 +1,5 @@
+use crate::icons::close_icon_button;
+use crate::theme::IdeTheme;
 use egui::{
     Align, Align2, Color32, FontId, Id, Key, Layout, Margin, Order, Pos2, Rect, Rounding, Sense,
     Stroke,
@@ -121,6 +123,7 @@ pub fn show_new_project_modal(
     state: &mut NewProjectState,
     interpreters: &[PythonInterpreter],
     uv_available: bool,
+    theme: &IdeTheme,
 ) -> NewProjectAction {
     let screen = ctx.screen_rect();
     let bases = base_interpreters(interpreters);
@@ -235,18 +238,7 @@ pub fn show_new_project_modal(
                                     );
                                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                         ui.add_space(12.0_f32);
-                                        if ui
-                                            .add_enabled(
-                                                !state.creating,
-                                                egui::Button::new(
-                                                    egui::RichText::new("X")
-                                                        .size(13.0_f32)
-                                                        .color(TEXT_MUTED),
-                                                )
-                                                .frame(false)
-                                                .min_size(egui::vec2(26.0_f32, 26.0_f32)),
-                                            )
-                                            .clicked()
+                                        if !state.creating && close_icon_button(ui, theme).clicked()
                                         {
                                             action = NewProjectAction::Close;
                                         }

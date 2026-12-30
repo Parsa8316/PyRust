@@ -4,6 +4,8 @@ mod dock;
 mod editor_view;
 mod git_publish;
 mod git_view;
+mod help_view;
+mod icons;
 mod new_project;
 mod notebook_view;
 mod packages_view;
@@ -14,6 +16,7 @@ mod settings_view;
 mod terminal_view;
 mod theme;
 mod tree_dialog;
+mod welcome_view;
 
 use app::PyRustApp;
 

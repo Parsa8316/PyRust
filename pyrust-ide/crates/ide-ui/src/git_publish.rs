@@ -1,3 +1,5 @@
+use crate::icons::close_icon_button;
+use crate::theme::IdeTheme;
 use egui::{
     Align, Color32, FontId, Id, Key, Layout, Margin, Order, Pos2, Rect, Rounding, Sense,
     Stroke,
@@ -105,6 +107,7 @@ pub fn show_git_publish_modal(
     ctx: &egui::Context,
     state: &mut GitPublishState,
     has_commits: bool,
+    theme: &IdeTheme,
 ) -> GitPublishAction {
     let screen = ctx.screen_rect();
     let popup_open = ctx.memory(|m| m.any_popup_open());
@@ -205,19 +208,7 @@ pub fn show_git_publish_modal(
                                     );
                                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                         ui.add_space(12.0_f32);
-                                        if ui
-                                            .add_enabled(
-                                                !state.busy,
-                                                egui::Button::new(
-                                                    egui::RichText::new("X")
-                                                        .size(13.0_f32)
-                                                        .color(TEXT_MUTED),
-                                                )
-                                                .frame(false)
-                                                .min_size(egui::vec2(26.0_f32, 26.0_f32)),
-                                            )
-                                            .clicked()
-                                        {
+                                        if !state.busy && close_icon_button(ui, theme).clicked() {
                                             action = GitPublishAction::Close;
                                         }
                                     });

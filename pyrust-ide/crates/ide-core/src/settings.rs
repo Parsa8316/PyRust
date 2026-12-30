@@ -39,6 +39,57 @@ impl ThemeId {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum FileLabelDisplayMode {
+    #[default]
+    IconAndType,
+    TypeOnly,
+    IconOnly,
+    None,
+}
+
+impl FileLabelDisplayMode {
+    pub const ALL: &[FileLabelDisplayMode] = &[
+        Self::IconAndType,
+        Self::TypeOnly,
+        Self::IconOnly,
+        Self::None,
+    ];
+
+    pub fn display_name(self) -> &'static str {
+        match self {
+            Self::IconAndType => "Icon + File Type",
+            Self::TypeOnly => "File Type Only",
+            Self::IconOnly => "Icon Only",
+            Self::None => "None (Name Only)",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum WelcomeTabMode {
+    #[default]
+    ShowWithoutHeader,
+    ShowWithHeader,
+    Disabled,
+}
+
+impl WelcomeTabMode {
+    pub const ALL: &[WelcomeTabMode] = &[
+        Self::ShowWithoutHeader,
+        Self::ShowWithHeader,
+        Self::Disabled,
+    ];
+
+    pub fn display_name(self) -> &'static str {
+        match self {
+            Self::ShowWithoutHeader => "Show Welcome tab (hide tab header)",
+            Self::ShowWithHeader => "Show Welcome tab (with tab header)",
+            Self::Disabled => "Disabled (expand Project panel when empty)",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum AutoSaveMode {
     #[default]
     Off,
@@ -57,6 +108,8 @@ pub struct IdeSettings {
     pub editor_font_size: f32,
     pub terminal_font_size: f32,
     pub line_height_multiplier: f32,
+    pub file_label_display: FileLabelDisplayMode,
+    pub welcome_tab_mode: WelcomeTabMode,
 
     // Editor
     pub tab_size: usize,
@@ -87,6 +140,8 @@ impl Default for IdeSettings {
             editor_font_size: 14.5,
             terminal_font_size: 13.5,
             line_height_multiplier: 1.48,
+            file_label_display: FileLabelDisplayMode::IconAndType,
+            welcome_tab_mode: WelcomeTabMode::ShowWithoutHeader,
             tab_size: 4,
             auto_close_pairs: true,
             show_indent_guides: true,
@@ -381,6 +436,28 @@ mod tests {
         assert_eq!(partial.theme, ThemeId::NordDark);
         assert_eq!(partial.editor_font_size, 14.5);
         assert_eq!(partial.tab_size, 4);
+        assert_eq!(partial.file_label_display, FileLabelDisplayMode::IconAndType);
+        assert_eq!(partial.welcome_tab_mode, WelcomeTabMode::ShowWithoutHeader);
+
+        // WelcomeTabMode roundtrip across all variants
+        for mode in WelcomeTabMode::ALL {
+            let s = IdeSettings {
+                welcome_tab_mode: *mode,
+                ..Default::default()
+            };
+            save_settings_to_path(&path, &s).unwrap();
+            assert_eq!(load_settings_from_path(&path).welcome_tab_mode, *mode);
+        }
+
+        // FileLabelDisplayMode roundtrip across all variants
+        for mode in FileLabelDisplayMode::ALL {
+            let s = IdeSettings {
+                file_label_display: *mode,
+                ..Default::default()
+            };
+            save_settings_to_path(&path, &s).unwrap();
+            assert_eq!(load_settings_from_path(&path).file_label_display, *mode);
+        }
 
         // Corrupt JSON falls back cleanly to defaults
         fs::write(&path, "{not valid json").unwrap();

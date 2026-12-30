@@ -1,3 +1,5 @@
+use crate::icons::close_icon_button;
+use crate::theme::IdeTheme;
 use egui::{
     text::{CCursor, CCursorRange},
     Align, Color32, Id, Key, Layout, Margin, Order, Rect, Rounding, Sense, Stroke,
@@ -208,7 +210,11 @@ fn stem_selection_len(name: &str, is_dir: bool) -> usize {
     name.chars().count()
 }
 
-pub fn show_tree_dialog(ctx: &egui::Context, state: &mut TreeDialogState) -> TreeDialogAction {
+pub fn show_tree_dialog(
+    ctx: &egui::Context,
+    state: &mut TreeDialogState,
+    theme: &IdeTheme,
+) -> TreeDialogAction {
     let screen = ctx.screen_rect();
     let popup_open = ctx.memory(|m| m.any_popup_open());
 
@@ -351,16 +357,7 @@ pub fn show_tree_dialog(ctx: &egui::Context, state: &mut TreeDialogState) -> Tre
                             );
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 ui.add_space(10.0_f32);
-                                if ui
-                                    .add(
-                                        egui::Button::new(
-                                            egui::RichText::new("X").color(TEXT_MUTED),
-                                        )
-                                        .frame(false),
-                                    )
-                                    .on_hover_text("Cancel (Esc)")
-                                    .clicked()
-                                {
+                                if close_icon_button(ui, theme).clicked() {
                                     action = TreeDialogAction::Cancel;
                                 }
                             });

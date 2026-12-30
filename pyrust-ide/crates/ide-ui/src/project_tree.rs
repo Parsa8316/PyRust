@@ -1,6 +1,8 @@
 use crate::git_view::git_status_color;
-use egui::{Color32, Event, Id, Key, Order, Pos2, RichText, Rounding, Sense, Stroke};
-use ide_core::GitChangeKind;
+use crate::icons::{entry_icon_kind, icon_button, paint_entry_icon, ToolIcon};
+use crate::theme::IdeTheme;
+use egui::{Color32, Event, Id, Key, Order, Pos2, Rect, RichText, Rounding, Sense, Stroke};
+use ide_core::{FileLabelDisplayMode, GitChangeKind};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -24,15 +26,10 @@ const IGNORED_DIRS: &[&str] = &[
 
 const IGNORED_EXTENSIONS: &[&str] = &["pyc", "pyo", "pyd"];
 
-const SELECTED_BG: Color32 = Color32::from_rgb(46, 67, 110);
-const ACTIVE_FILE_BG: Color32 = Color32::from_rgb(42, 46, 54);
-const HOVER_BG: Color32 = Color32::from_rgb(40, 43, 49);
-const DROP_TARGET_BG: Color32 = Color32::from_rgb(40, 58, 92);
-const DROP_TARGET_BORDER: Color32 = Color32::from_rgb(53, 116, 240);
-const TREE_BORDER_FOCUSED: Color32 = Color32::from_rgb(53, 116, 240);
 const DRAG_THRESHOLD_PX: f32 = 6.0;
 const ROW_HEIGHT: f32 = 21.0;
 const INDENT_STEP: f32 = 14.0;
+const ACTIVE_BAR_WIDTH: f32 = 2.5;
 
 #[derive(Debug, Clone)]
 struct TreeEntry {
@@ -84,14 +81,20 @@ pub struct GitTreeDecorations {
 
 struct RenderContext<'a> {
     active_file: Option<&'a Path>,
+    active_scope_dir: Option<PathBuf>,
+    active_scope_is_dir_sel: bool,
+    active_scope_depth: usize,
     git_decorations: &'a GitTreeDecorations,
+    file_label_display: FileLabelDisplayMode,
+    theme: &'a IdeTheme,
     modal_open: bool,
     dragging_src: Option<PathBuf>,
     pointer_pos: Option<Pos2>,
     drop_target: Option<PathBuf>,
     actions: Vec<ProjectTreeAction>,
     toggle_dirs: Vec<PathBuf>,
-    new_selection: Option<PathBuf>,
+    new_selection: Option<Option<PathBuf>>,
+    new_root_box_selected: Option<bool>,
     pending_drag_start: Option<(PathBuf, Pos2)>,
     focus_tree: bool,
 }
@@ -103,6 +106,7 @@ pub struct ProjectTree {
     children_cache: HashMap<PathBuf, Arc<[TreeEntry]>>,
     expanded_dirs: HashSet<PathBuf>,
     selected_path: Option<PathBuf>,
+    root_box_selected: bool,
     clipboard: Option<TreeClipboard>,
     pending_drag: Option<(PathBuf, Pos2)>,
     dragging_path: Option<PathBuf>,
@@ -116,6 +120,7 @@ impl ProjectTree {
             children_cache: HashMap::new(),
             expanded_dirs: HashSet::new(),
             selected_path: None,
+            root_box_selected: false,
             clipboard: None,
             pending_drag: None,
             dragging_path: None,
@@ -127,6 +132,7 @@ impl ProjectTree {
         self.children_cache.clear();
         self.expanded_dirs.clear();
         self.selected_path = None;
+        self.root_box_selected = false;
         self.clipboard = None;
         self.pending_drag = None;
         self.dragging_path = None;
@@ -162,6 +168,9 @@ impl ProjectTree {
 
     pub fn set_selected_path(&mut self, path: Option<PathBuf>) {
         self.selected_path = path;
+        if self.selected_path.is_some() {
+            self.root_box_selected = false;
+        }
     }
 
     pub fn clipboard(&self) -> Option<&TreeClipboard> {
@@ -268,6 +277,8 @@ impl ProjectTree {
         ui: &mut egui::Ui,
         active_file: Option<&Path>,
         git_decorations: &GitTreeDecorations,
+        file_label_display: FileLabelDisplayMode,
+        theme: &IdeTheme,
         modal_open: bool,
     ) -> Vec<ProjectTreeAction> {
         let tree_id = Id::new("pyrust_project_tree_focus");
@@ -298,38 +309,54 @@ impl ProjectTree {
             });
         });
 
-        // Row 2: compact ASCII toolbar actions.
+        // Row 2: crisp pure-vector icon toolbar.
         ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 4.0_f32;
-            if ui
-                .add_enabled(!modal_open, egui::Button::new("+File").small())
-                .on_hover_text("New file in selected folder (or root)")
-                .clicked()
+            ui.spacing_mut().item_spacing.x = 3.0_f32;
+            if icon_button(
+                ui,
+                ToolIcon::NewFile,
+                "New File",
+                !modal_open,
+                theme,
+            )
+            .clicked()
             {
                 actions.push(ProjectTreeAction::RequestNewFile(
                     self.target_dir_for_create(),
                 ));
             }
-            if ui
-                .add_enabled(!modal_open, egui::Button::new("+Dir").small())
-                .on_hover_text("New folder in selected folder (or root)")
-                .clicked()
+            if icon_button(
+                ui,
+                ToolIcon::NewFolder,
+                "New Folder",
+                !modal_open,
+                theme,
+            )
+            .clicked()
             {
                 actions.push(ProjectTreeAction::RequestNewFolder(
                     self.target_dir_for_create(),
                 ));
             }
-            if ui
-                .add_enabled(!modal_open, egui::Button::new("Collapse").small())
-                .on_hover_text("Collapse all folders")
-                .clicked()
+            if icon_button(
+                ui,
+                ToolIcon::CollapseAll,
+                "Collapse All Folders",
+                !modal_open,
+                theme,
+            )
+            .clicked()
             {
                 self.collapse_all();
             }
-            if ui
-                .add_enabled(!modal_open, egui::Button::new("Refresh").small())
-                .on_hover_text("Reload directory listing from disk")
-                .clicked()
+            if icon_button(
+                ui,
+                ToolIcon::Refresh,
+                "Refresh Project Tree",
+                !modal_open,
+                theme,
+            )
+            .clicked()
             {
                 self.refresh();
             }
@@ -355,9 +382,39 @@ impl ProjectTree {
             self.handle_keyboard_shortcuts(ui, &mut actions);
         }
 
+        // Determine active folder scope for the continuous left vertical blue indicator bar.
+        let (active_scope_dir, active_scope_is_dir_sel) = if let Some(ref sel) = self.selected_path {
+            if sel.is_dir() && sel != &self.root {
+                (Some(sel.clone()), true)
+            } else if sel != &self.root {
+                (sel.parent().map(PathBuf::from), false)
+            } else {
+                (None, false)
+            }
+        } else if !self.root_box_selected {
+            (
+                active_file
+                    .filter(|p| p.starts_with(&self.root))
+                    .and_then(|p| p.parent())
+                    .map(PathBuf::from),
+                false,
+            )
+        } else {
+            (None, false)
+        };
+        let active_scope_depth = active_scope_dir
+            .as_deref()
+            .and_then(|d| d.strip_prefix(&self.root).ok())
+            .map_or(0, |rel| rel.components().count());
+
         let mut rctx = RenderContext {
             active_file,
+            active_scope_dir,
+            active_scope_is_dir_sel,
+            active_scope_depth,
             git_decorations,
+            file_label_display,
+            theme,
             modal_open,
             dragging_src: self.dragging_path.clone(),
             pointer_pos,
@@ -365,6 +422,7 @@ impl ProjectTree {
             actions,
             toggle_dirs: Vec::new(),
             new_selection: None,
+            new_root_box_selected: None,
             pending_drag_start: None,
             focus_tree: false,
         };
@@ -388,7 +446,7 @@ impl ProjectTree {
                     &mut rctx,
                 );
 
-                // Empty space below entries acts as root context menu & root drop target.
+                // Empty space below entries targets workspace root and acts as root drop target.
                 let remaining_h = (ui.available_height()).max(48.0_f32);
                 let empty_w = ui.available_width().max(120.0_f32);
                 let (empty_rect, empty_resp) = ui.allocate_exact_size(
@@ -410,22 +468,24 @@ impl ProjectTree {
                             ui.painter().rect_filled(
                                 empty_rect,
                                 Rounding::same(2.0_f32),
-                                Color32::from_rgba_unmultiplied(46, 67, 110, 40),
+                                Color32::from_rgba_unmultiplied(
+                                    theme.accent.r(),
+                                    theme.accent.g(),
+                                    theme.accent.b(),
+                                    40,
+                                ),
                             );
                             ui.painter().rect_stroke(
                                 empty_rect.shrink(1.0_f32),
                                 Rounding::same(2.0_f32),
-                                Stroke::new(1.0_f32, DROP_TARGET_BORDER),
+                                Stroke::new(1.0_f32, theme.accent),
                             );
                         }
                     }
 
-                    if empty_resp.clicked() {
-                        rctx.new_selection = Some(root_path.clone());
-                        rctx.focus_tree = true;
-                    }
-                    if empty_resp.secondary_clicked() {
-                        rctx.new_selection = Some(root_path.clone());
+                    if empty_resp.clicked() || empty_resp.secondary_clicked() {
+                        rctx.new_selection = Some(None);
+                        rctx.new_root_box_selected = Some(true);
                         rctx.focus_tree = true;
                     }
                     let has_clipboard = self.clipboard.is_some();
@@ -443,19 +503,17 @@ impl ProjectTree {
             Sense::focusable_noninteractive(),
         );
 
-        // Subtle focus outline when the tree holds keyboard focus (zero idle CPU).
-        if tree_has_focus {
-            ui.painter().rect_stroke(
-                scroll_frame.inner_rect.shrink(0.5_f32),
-                Rounding::ZERO,
-                Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(
-                    TREE_BORDER_FOCUSED.r(),
-                    TREE_BORDER_FOCUSED.g(),
-                    TREE_BORDER_FOCUSED.b(),
-                    140,
-                )),
-            );
-        }
+        // Paint outer blue border ONLY when clicking the empty container background.
+        let container_border = if self.root_box_selected && tree_has_focus {
+            Color32::from_rgba_unmultiplied(theme.accent.r(), theme.accent.g(), theme.accent.b(), 165)
+        } else {
+            theme.divider
+        };
+        ui.painter().rect_stroke(
+            scroll_frame.inner_rect.shrink(0.5_f32),
+            Rounding::ZERO,
+            Stroke::new(1.0_f32, container_border),
+        );
 
         if rctx.focus_tree && !modal_open {
             ui.memory_mut(|m| {
@@ -465,7 +523,10 @@ impl ProjectTree {
             });
         }
         if let Some(sel) = rctx.new_selection {
-            self.selected_path = Some(sel);
+            self.selected_path = sel;
+        }
+        if let Some(root_sel) = rctx.new_root_box_selected {
+            self.root_box_selected = root_sel;
         }
         for dir in rctx.toggle_dirs {
             if !self.expanded_dirs.remove(&dir) {
@@ -498,15 +559,15 @@ impl ProjectTree {
                 .fixed_pos(pos + egui::vec2(14.0_f32, 12.0_f32))
                 .show(ui.ctx(), |ui| {
                     egui::Frame::none()
-                        .fill(Color32::from_rgb(43, 45, 48))
-                        .stroke(Stroke::new(1.0_f32, DROP_TARGET_BORDER))
+                        .fill(theme.card_bg)
+                        .stroke(Stroke::new(1.0_f32, theme.accent))
                         .rounding(Rounding::same(4.0_f32))
                         .inner_margin(egui::Margin::symmetric(8.0_f32, 4.0_f32))
                         .show(ui, |ui| {
                             ui.label(
                                 RichText::new(pill_label)
                                     .small()
-                                    .color(Color32::from_rgb(228, 232, 238)),
+                                    .color(theme.text_primary),
                             );
                         });
                 });
@@ -612,6 +673,7 @@ impl ProjectTree {
         clipboard_cut: Option<&Path>,
         rctx: &mut RenderContext<'_>,
     ) {
+        let theme = rctx.theme;
         let entries = self.get_or_load_children(dir);
         if entries.is_empty() {
             let row_w = ui.available_width().max(120.0_f32);
@@ -622,7 +684,7 @@ impl ProjectTree {
                 egui::Align2::LEFT_CENTER,
                 "(empty)",
                 egui::FontId::proportional(12.5_f32),
-                Color32::from_rgb(122, 126, 134),
+                theme.text_muted,
             );
             return;
         }
@@ -641,6 +703,13 @@ impl ProjectTree {
             let is_cut = clipboard_cut
                 .is_some_and(|c| entry.path == c || entry.path.starts_with(c));
             let is_expanded = entry.is_dir && self.expanded_dirs.contains(&entry.path);
+            let in_active_folder_scope = rctx.active_scope_dir.as_deref().is_some_and(|scope| {
+                if rctx.active_scope_is_dir_sel {
+                    entry.path.starts_with(scope) && entry.path != scope
+                } else {
+                    entry.path.parent() == Some(scope)
+                }
+            });
 
             let row_w = ui.available_width().max(160.0_f32);
             let row_id = Id::new(("pyrust_tree_row", &entry.path));
@@ -673,57 +742,122 @@ impl ProjectTree {
 
             // Paint background.
             if is_drop_here && entry.is_dir {
-                ui.painter().rect_filled(rect, Rounding::same(2.0_f32), DROP_TARGET_BG);
+                let drop_fill = Color32::from_rgba_unmultiplied(
+                    theme.accent.r(),
+                    theme.accent.g(),
+                    theme.accent.b(),
+                    55,
+                );
+                ui.painter().rect_filled(rect, Rounding::same(2.0_f32), drop_fill);
                 ui.painter().rect_stroke(
                     rect.shrink(0.5_f32),
                     Rounding::same(2.0_f32),
-                    Stroke::new(1.0_f32, DROP_TARGET_BORDER),
+                    Stroke::new(1.0_f32, theme.accent),
                 );
             } else if is_selected {
-                ui.painter().rect_filled(rect, Rounding::same(2.0_f32), SELECTED_BG);
+                ui.painter()
+                    .rect_filled(rect, Rounding::same(2.0_f32), theme.selected_bg);
             } else if is_active {
-                ui.painter().rect_filled(rect, Rounding::same(2.0_f32), ACTIVE_FILE_BG);
+                ui.painter()
+                    .rect_filled(rect, Rounding::same(2.0_f32), theme.active_line_bg);
             } else if !rctx.modal_open && resp.hovered() {
-                ui.painter().rect_filled(rect, Rounding::same(2.0_f32), HOVER_BG);
+                ui.painter()
+                    .rect_filled(rect, Rounding::same(2.0_f32), theme.hover_bg);
             }
 
-            // Draw chevron + icon badge + name.
-            let base_x = rect.left() + 6.0_f32 + depth as f32 * INDENT_STEP;
+            // Continuous 2.5px vertical blue indicator along the active folder scope.
+            if in_active_folder_scope {
+                let bar_x = rect.left() + 1.5_f32 + rctx.active_scope_depth as f32 * INDENT_STEP;
+                let bar_rect = Rect::from_min_max(
+                    Pos2::new(bar_x, rect.top()),
+                    Pos2::new(bar_x + ACTIVE_BAR_WIDTH, rect.bottom()),
+                );
+                ui.painter().rect_filled(bar_rect, Rounding::ZERO, theme.accent);
+            }
+
+            // Draw chevron + optional vector icon + optional type badge + name.
+            let base_x = rect.left() + 8.0_f32 + depth as f32 * INDENT_STEP;
             let text_font = egui::FontId::proportional(13.0_f32);
-            let mono_font = egui::FontId::monospace(11.5_f32);
+            let mono_font = egui::FontId::monospace(11.0_f32);
+            let show_icon = matches!(
+                rctx.file_label_display,
+                FileLabelDisplayMode::IconAndType | FileLabelDisplayMode::IconOnly
+            );
+            let show_type_badge = matches!(
+                rctx.file_label_display,
+                FileLabelDisplayMode::IconAndType | FileLabelDisplayMode::TypeOnly
+            );
+            let center_y = rect.center().y;
 
             if entry.is_dir {
                 let dir_dirty = rctx.git_decorations.dirty_dirs.contains(&entry.path);
                 let mut color = if dir_dirty {
-                    Color32::from_rgb(122, 178, 232)
+                    if theme.is_light {
+                        Color32::from_rgb(36, 98, 190)
+                    } else {
+                        Color32::from_rgb(122, 178, 232)
+                    }
                 } else {
-                    Color32::from_rgb(200, 205, 215)
+                    theme.text_primary
                 };
                 if is_cut {
                     color = dim_color(color);
                 }
-                let chevron = if is_expanded { "v" } else { ">" };
-                ui.painter().text(
-                    Pos2::new(base_x + 4.0_f32, rect.center().y),
-                    egui::Align2::CENTER_CENTER,
-                    chevron,
-                    mono_font,
-                    Color32::from_rgb(148, 154, 166),
-                );
+                let cx = base_x + 4.0_f32;
+                let chev_stroke = Stroke::new(1.25_f32, theme.text_muted);
+                if is_expanded {
+                    ui.painter().line_segment(
+                        [Pos2::new(cx - 3.0_f32, cx_y(center_y, -1.5)), Pos2::new(cx, cx_y(center_y, 2.0))],
+                        chev_stroke,
+                    );
+                    ui.painter().line_segment(
+                        [Pos2::new(cx, cx_y(center_y, 2.0)), Pos2::new(cx + 3.0_f32, cx_y(center_y, -1.5))],
+                        chev_stroke,
+                    );
+                } else {
+                    ui.painter().line_segment(
+                        [Pos2::new(cx - 1.5_f32, cx_y(center_y, -3.0)), Pos2::new(cx + 2.0_f32, center_y)],
+                        chev_stroke,
+                    );
+                    ui.painter().line_segment(
+                        [Pos2::new(cx + 2.0_f32, center_y), Pos2::new(cx - 1.5_f32, cx_y(center_y, 3.0))],
+                        chev_stroke,
+                    );
+                }
+                let mut cursor_x = base_x + 12.0_f32;
+                if show_icon {
+                    let icon_rect = Rect::from_center_size(
+                        Pos2::new(cursor_x + 7.0_f32, center_y),
+                        egui::vec2(14.0_f32, 14.0_f32),
+                    );
+                    paint_entry_icon(
+                        ui.painter(),
+                        icon_rect,
+                        entry_icon_kind(&entry.path, true, is_expanded),
+                        theme,
+                        is_cut,
+                    );
+                    cursor_x += 18.0_f32;
+                }
                 let label = if dir_dirty {
                     format!("{} *", entry.name)
                 } else {
                     entry.name.clone()
                 };
                 ui.painter().text(
-                    Pos2::new(base_x + 14.0_f32, rect.center().y),
+                    Pos2::new(cursor_x, center_y),
                     egui::Align2::LEFT_CENTER,
                     label,
                     text_font,
                     color,
                 );
             } else {
-                let (tag, base_color) = file_badge(&entry.path);
+                let (tag, dark_badge_color, light_badge_color) = file_badge(&entry.path);
+                let base_color = if theme.is_light {
+                    light_badge_color
+                } else {
+                    dark_badge_color
+                };
                 let mut color = rctx
                     .git_decorations
                     .file_status
@@ -733,37 +867,69 @@ impl ProjectTree {
                 if is_cut {
                     color = dim_color(color);
                 }
-                let tag_galley = ui.painter().layout_no_wrap(tag.to_owned(), mono_font.clone(), color);
-                let tag_w = tag_galley.size().x;
-                ui.painter().galley(
-                    Pos2::new(base_x + 12.0_f32, rect.center().y - tag_galley.size().y * 0.5_f32),
-                    tag_galley,
-                    color,
-                );
+                let mut cursor_x = base_x + 12.0_f32;
+                if show_icon {
+                    let icon_rect = Rect::from_center_size(
+                        Pos2::new(cursor_x + 7.0_f32, center_y),
+                        egui::vec2(14.0_f32, 14.0_f32),
+                    );
+                    paint_entry_icon(
+                        ui.painter(),
+                        icon_rect,
+                        entry_icon_kind(&entry.path, false, false),
+                        theme,
+                        is_cut,
+                    );
+                    cursor_x += 18.0_f32;
+                }
+                if show_type_badge {
+                    let tag_galley =
+                        ui.painter()
+                            .layout_no_wrap(tag.to_owned(), mono_font.clone(), color);
+                    let tag_w = tag_galley.size().x;
+                    ui.painter().galley(
+                        Pos2::new(cursor_x, center_y - tag_galley.size().y * 0.5_f32),
+                        tag_galley,
+                        color,
+                    );
+                    cursor_x += tag_w + 5.0_f32;
+                }
+                let name_color = if rctx.git_decorations.file_status.contains_key(&entry.path) {
+                    color
+                } else if is_cut {
+                    dim_color(theme.text_primary)
+                } else if show_type_badge {
+                    color
+                } else {
+                    theme.text_primary
+                };
                 ui.painter().text(
-                    Pos2::new(base_x + 12.0_f32 + tag_w + 5.0_f32, rect.center().y),
+                    Pos2::new(cursor_x, center_y),
                     egui::Align2::LEFT_CENTER,
                     &entry.name,
                     text_font,
-                    color,
+                    name_color,
                 );
             }
 
             // Interactions.
             if !rctx.modal_open {
                 if resp.hovered() && ui.input(|i| i.pointer.primary_pressed()) {
-                    rctx.new_selection = Some(entry.path.clone());
+                    rctx.new_selection = Some(Some(entry.path.clone()));
+                    rctx.new_root_box_selected = Some(false);
                     rctx.focus_tree = true;
                     if let Some(pos) = ui.input(|i| i.pointer.interact_pos()) {
                         rctx.pending_drag_start = Some((entry.path.clone(), pos));
                     }
                 }
                 if resp.secondary_clicked() {
-                    rctx.new_selection = Some(entry.path.clone());
+                    rctx.new_selection = Some(Some(entry.path.clone()));
+                    rctx.new_root_box_selected = Some(false);
                     rctx.focus_tree = true;
                 }
                 if resp.clicked() && rctx.dragging_src.is_none() {
-                    rctx.new_selection = Some(entry.path.clone());
+                    rctx.new_selection = Some(Some(entry.path.clone()));
+                    rctx.new_root_box_selected = Some(false);
                     rctx.focus_tree = true;
                     if entry.is_dir {
                         rctx.toggle_dirs.push(entry.path.clone());
@@ -995,14 +1161,46 @@ fn should_ignore(name: &str, path: &Path, is_dir: bool) -> bool {
     false
 }
 
-fn file_badge(path: &Path) -> (&'static str, Color32) {
+fn cx_y(center_y: f32, dy: f32) -> f32 {
+    center_y + dy
+}
+
+fn file_badge(path: &Path) -> (&'static str, Color32, Color32) {
     match path.extension().and_then(|e| e.to_str()) {
-        Some("py" | "pyi" | "pyw") => ("[py]", Color32::from_rgb(112, 184, 255)),
-        Some("ipynb") => ("[nb]", Color32::from_rgb(245, 165, 75)),
-        Some("toml" | "yaml" | "yml" | "json") => ("[cfg]", Color32::from_rgb(210, 170, 110)),
-        Some("md" | "txt") => ("[doc]", Color32::from_rgb(140, 195, 145)),
-        Some("rs") => ("[rs]", Color32::from_rgb(225, 145, 115)),
-        Some("pt" | "pth" | "zip" | "pdf" | "docx") => ("[bin]", Color32::from_rgb(130, 134, 142)),
-        _ => ("[file]", Color32::from_rgb(175, 178, 185)),
+        Some("py" | "pyi" | "pyw") => (
+            "[py]",
+            Color32::from_rgb(112, 184, 255),
+            Color32::from_rgb(26, 98, 178),
+        ),
+        Some("ipynb") => (
+            "[nb]",
+            Color32::from_rgb(245, 165, 75),
+            Color32::from_rgb(186, 94, 16),
+        ),
+        Some("toml" | "yaml" | "yml" | "json") => (
+            "[cfg]",
+            Color32::from_rgb(210, 170, 110),
+            Color32::from_rgb(142, 102, 26),
+        ),
+        Some("md" | "txt") => (
+            "[doc]",
+            Color32::from_rgb(140, 195, 145),
+            Color32::from_rgb(42, 118, 56),
+        ),
+        Some("rs") => (
+            "[rs]",
+            Color32::from_rgb(225, 145, 115),
+            Color32::from_rgb(172, 72, 34),
+        ),
+        Some("pt" | "pth" | "zip" | "pdf" | "docx") => (
+            "[bin]",
+            Color32::from_rgb(130, 134, 142),
+            Color32::from_rgb(104, 110, 122),
+        ),
+        _ => (
+            "[file]",
+            Color32::from_rgb(175, 178, 185),
+            Color32::from_rgb(68, 72, 82),
+        ),
     }
 }

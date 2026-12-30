@@ -1,3 +1,4 @@
+use crate::icons::close_icon_button_compact;
 use crate::theme::IdeTheme;
 use egui::text::CCursor;
 use egui::{
@@ -1047,7 +1048,7 @@ fn show_find_bar(
                         if ui.small_button("Replace").clicked() {
                             state.replace_open = !state.replace_open;
                         }
-                        if ui.small_button("×").clicked() {
+                        if close_icon_button_compact(ui, "Close Find bar (Esc)", theme).clicked() {
                             close = true;
                         }
                         if query.has_focus() {

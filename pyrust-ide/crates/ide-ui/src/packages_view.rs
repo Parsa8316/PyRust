@@ -1,3 +1,5 @@
+use crate::icons::close_icon_button;
+use crate::theme::IdeTheme;
 use egui::{
     Align, Color32, FontId, Id, Key, Layout, Margin, Order, Pos2, Rect, RichText, Rounding, Sense,
     Stroke,
@@ -769,6 +771,7 @@ pub fn show_packages_view(
 pub fn show_packages_confirm_modal(
     ctx: &egui::Context,
     state: &mut PackagesConfirmState,
+    theme: &IdeTheme,
 ) -> PackagesConfirmAction {
     let screen = ctx.screen_rect();
     let popup_open = ctx.memory(|m| m.any_popup_open());
@@ -866,14 +869,7 @@ pub fn show_packages_confirm_modal(
                             );
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 ui.add_space(10.0_f32);
-                                if ui
-                                    .add(
-                                        egui::Button::new(RichText::new("X").color(TEXT_MUTED))
-                                            .frame(false),
-                                    )
-                                    .on_hover_text("Cancel (Esc)")
-                                    .clicked()
-                                {
+                                if close_icon_button(ui, theme).clicked() {
                                     action = PackagesConfirmAction::Cancel;
                                 }
                             });

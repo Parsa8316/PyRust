@@ -1,9 +1,10 @@
+use crate::icons::close_icon_button;
 use crate::theme::{DiscoveredFont, IdeTheme};
 use egui::{
     Align, Color32, FontId, Id, Key, Layout, Margin, Order, Pos2, Rect, RichText, Rounding, Sense,
     Stroke,
 };
-use ide_core::{AutoSaveMode, IdeSettings, ThemeId};
+use ide_core::{AutoSaveMode, FileLabelDisplayMode, IdeSettings, ThemeId, WelcomeTabMode};
 use std::path::PathBuf;
 
 const HEADER_HEIGHT: f32 = 42.0;
@@ -48,10 +49,14 @@ pub struct SettingsModalState {
 
 impl SettingsModalState {
     pub fn open(current: &IdeSettings) -> Self {
+        Self::open_at_category(current, SettingsCategory::Appearance)
+    }
+
+    pub fn open_at_category(current: &IdeSettings, category: SettingsCategory) -> Self {
         Self {
             original: current.clone(),
             draft: current.clone(),
-            category: SettingsCategory::Appearance,
+            category,
             keymap_filter: String::new(),
             confirm_reset: false,
             just_opened: true,
@@ -233,6 +238,16 @@ const KEYMAP_ENTRIES: &[KeymapEntry] = &[
         action: "Open Embedded Terminal",
         shortcut: "Alt+F12",
     },
+    KeymapEntry {
+        category: "Panels & Windows",
+        action: "Toggle Bottom Panel",
+        shortcut: "Ctrl+J",
+    },
+    KeymapEntry {
+        category: "Panels & Windows",
+        action: "Close Active Editor Tab",
+        shortcut: "Ctrl+W",
+    },
 ];
 
 pub fn show_settings_modal(
@@ -331,18 +346,7 @@ pub fn show_settings_modal(
                                         .color(theme.text_muted),
                                 );
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    if ui
-                                        .add(
-                                            egui::Button::new(
-                                                RichText::new("X")
-                                                    .strong()
-                                                    .color(theme.text_muted),
-                                            )
-                                            .frame(false),
-                                        )
-                                        .on_hover_text("Cancel and restore previous settings")
-                                        .clicked()
-                                    {
+                                    if close_icon_button(ui, theme).clicked() {
                                         action = SettingsModalAction::CancelRestore;
                                     }
                                 });
@@ -709,6 +713,44 @@ fn render_appearance_tab(
                 .text("Editor line height multiplier"),
         )
         .changed();
+
+    ui.add_space(10.0_f32);
+    ui.label(
+        RichText::new("Project Tree File Badges")
+            .color(theme.text_muted)
+            .small(),
+    );
+    let prev_mode = draft.file_label_display;
+    egui::ComboBox::from_id_salt("settings_file_label_display")
+        .selected_text(draft.file_label_display.display_name())
+        .width(240.0_f32)
+        .show_ui(ui, |ui| {
+            for &mode in FileLabelDisplayMode::ALL {
+                ui.selectable_value(&mut draft.file_label_display, mode, mode.display_name());
+            }
+        });
+    if draft.file_label_display != prev_mode {
+        changed = true;
+    }
+
+    ui.add_space(10.0_f32);
+    ui.label(
+        RichText::new("Empty Editor / Welcome Tab")
+            .color(theme.text_muted)
+            .small(),
+    );
+    let prev_welcome = draft.welcome_tab_mode;
+    egui::ComboBox::from_id_salt("settings_welcome_tab_mode")
+        .selected_text(draft.welcome_tab_mode.display_name())
+        .width(290.0_f32)
+        .show_ui(ui, |ui| {
+            for &mode in WelcomeTabMode::ALL {
+                ui.selectable_value(&mut draft.welcome_tab_mode, mode, mode.display_name());
+            }
+        });
+    if draft.welcome_tab_mode != prev_welcome {
+        changed = true;
+    }
 
     changed
 }

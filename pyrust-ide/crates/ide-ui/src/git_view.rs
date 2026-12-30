@@ -1,3 +1,5 @@
+use crate::icons::close_icon_button_compact;
+use crate::theme::IdeTheme;
 use egui::{Align, Color32, FontId, Layout, Margin, Pos2, Rect, RichText, Rounding, Sense, Stroke};
 use ide_core::{DiffLineKind, FileDiff, GitChangeKind, GitFileStatus, GitSnapshot};
 use std::path::PathBuf;
@@ -155,6 +157,7 @@ pub fn show_git_view(
     ui: &mut egui::Ui,
     state: &mut GitPanelState,
     snapshot: Option<&GitSnapshot>,
+    theme: &IdeTheme,
 ) -> GitViewAction {
     let mut action = GitViewAction::None;
     let is_busy = state.busy_status.is_some();
@@ -358,7 +361,7 @@ pub fn show_git_view(
                 ui.horizontal(|ui| {
                     ui.label(RichText::new(msg).small().color(fg));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui.small_button("X").clicked() {
+                        if close_icon_button_compact(ui, "Dismiss", theme).clicked() {
                             clear_feedback = true;
                         }
                     });

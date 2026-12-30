@@ -1,3 +1,4 @@
+use crate::icons::close_icon_button_compact;
 use crate::theme::IdeTheme;
 use egui::text::{LayoutJob, TextFormat};
 use egui::{
@@ -472,10 +473,7 @@ impl TerminalManager {
                             .wrap(),
                         );
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui
-                                .add(egui::Button::new(RichText::new("X").small()).frame(false))
-                                .clicked()
-                            {
+                            if close_icon_button_compact(ui, "Dismiss warning", theme).clicked() {
                                 if let Some(tab) = self.sessions.get_mut(self.active_idx) {
                                     tab.venv_warning = None;
                                 }
