@@ -1,7 +1,10 @@
 use crate::icons::close_icon_button_with_tooltip;
 use crate::theme::{ui_font_size, IdeTheme};
 use crate::ui_kit::{primary_button, subtle_button_sized};
-use egui::{Align, Color32, FontId, Layout, Pos2, Rect, RichText, Rounding, Shape, Stroke};
+use egui::{
+    Align, Color32, FontId, Id, Layout, Pos2, Rect, RichText, Rounding, TextureHandle,
+    TextureOptions,
+};
 use ide_core::LocaleTable;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -155,61 +158,25 @@ pub fn show_welcome_view(
     action
 }
 
-pub(crate) fn paint_pyrust_emblem(painter: &egui::Painter, rect: Rect, theme: &IdeTheme) {
+pub(crate) fn paint_pyrust_emblem(painter: &egui::Painter, rect: Rect, _theme: &IdeTheme) {
     let s = rect.width().min(rect.height());
-    let r = Rect::from_center_size(rect.center(), egui::vec2(s, s));
-    let px = |fx: f32, fy: f32| Pos2::new(r.left() + fx * s, r.top() + fy * s);
-
-    let bg = if theme.is_light {
-        Color32::from_rgb(236, 240, 248)
-    } else {
-        Color32::from_rgb(36, 40, 48)
-    };
-    let ring = if theme.is_light {
-        Color32::from_rgb(196, 206, 224)
-    } else {
-        Color32::from_rgb(72, 82, 102)
-    };
-    painter.rect_filled(r, Rounding::same(16.0_f32), bg);
-    painter.rect_stroke(r, Rounding::same(16.0_f32), Stroke::new(1.5_f32, ring));
-
-    // Geometric Python + Rust gear motif
-    let py_blue = Color32::from_rgb(76, 152, 232);
-    let py_gold = Color32::from_rgb(236, 194, 72);
-    let rust_orange = Color32::from_rgb(226, 118, 72);
-
-    // Subtle Rust cog teeth around center
-    let c = r.center();
-    let rad = s * 0.34;
-    for i in 0..8 {
-        let a = i as f32 * std::f32::consts::FRAC_PI_4;
-        let p0 = Pos2::new(c.x + a.cos() * (rad - 2.0_f32), c.y + a.sin() * (rad - 2.0_f32));
-        let p1 = Pos2::new(c.x + a.cos() * (rad + 4.0_f32), c.y + a.sin() * (rad + 4.0_f32));
-        painter.line_segment([p0, p1], Stroke::new(3.0_f32, rust_orange));
+    let draw_rect = Rect::from_center_size(rect.center(), egui::vec2(s, s));
+    let ctx = painter.ctx();
+    let cache_id = Id::new("pyrust_app_emblem_tex_128");
+    let tex = ctx
+        .data_mut(|d| d.get_temp::<TextureHandle>(cache_id))
+        .or_else(|| {
+            let img = crate::render_app_icon_color_image(128)?;
+            let handle = ctx.load_texture("pyrust_app_emblem", img, TextureOptions::LINEAR);
+            ctx.data_mut(|d| d.insert_temp(cache_id, handle.clone()));
+            Some(handle)
+        });
+    if let Some(tex) = tex {
+        painter.image(
+            tex.id(),
+            draw_rect,
+            Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0_f32, 1.0_f32)),
+            Color32::WHITE,
+        );
     }
-    painter.circle_stroke(c, rad, Stroke::new(2.2_f32, rust_orange));
-
-    // Interlocking dual-tone Python blocks
-    painter.rect_filled(
-        Rect::from_min_max(px(0.30, 0.27), px(0.58, 0.49)),
-        Rounding::same(4.0_f32),
-        py_blue,
-    );
-    painter.rect_filled(
-        Rect::from_min_max(px(0.42, 0.51), px(0.70, 0.73)),
-        Rounding::same(4.0_f32),
-        py_gold,
-    );
-    painter.add(Shape::convex_polygon(
-        vec![px(0.24, 0.39), px(0.42, 0.39), px(0.42, 0.55), px(0.24, 0.55)],
-        py_blue,
-        Stroke::NONE,
-    ));
-    painter.add(Shape::convex_polygon(
-        vec![px(0.58, 0.45), px(0.76, 0.45), px(0.76, 0.61), px(0.58, 0.61)],
-        py_gold,
-        Stroke::NONE,
-    ));
-    painter.circle_filled(px(0.38, 0.35), s * 0.032, bg);
-    painter.circle_filled(px(0.62, 0.65), s * 0.032, bg);
 }

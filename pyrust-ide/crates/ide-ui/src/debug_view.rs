@@ -6,7 +6,7 @@ use egui::{Align, Color32, FontId, Id, Key, Layout, Margin, RichText, Rounding, 
 use ide_debug::{
     DebugEngine, DebugState, OutputCategory, ScopeItem, StackFrameItem, VariableItem,
 };
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 
 const TOOLBAR_BG: Color32 = Color32::from_rgb(38, 40, 44);
@@ -50,7 +50,7 @@ pub struct DebugPanelState {
     pub left_tab: DebugLeftTab,
     pub eval_input: String,
     pub watch_history: Vec<(String, Result<String, String>)>,
-    pub console_lines: Vec<DebugConsoleEntry>,
+    pub console_lines: VecDeque<DebugConsoleEntry>,
     pub last_error: Option<String>,
 }
 
@@ -68,7 +68,7 @@ impl Default for DebugPanelState {
             left_tab: DebugLeftTab::Frames,
             eval_input: String::new(),
             watch_history: Vec::new(),
-            console_lines: Vec::new(),
+            console_lines: VecDeque::new(),
             last_error: None,
         }
     }
@@ -127,9 +127,9 @@ impl DebugPanelState {
 
     pub fn push_output(&mut self, category: OutputCategory, text: String) {
         if self.console_lines.len() >= MAX_CONSOLE_LINES {
-            self.console_lines.remove(0);
+            self.console_lines.pop_front();
         }
-        self.console_lines.push(DebugConsoleEntry { category, text });
+        self.console_lines.push_back(DebugConsoleEntry { category, text });
     }
 }
 
@@ -686,5 +686,24 @@ fn render_var_tree(
                 render_var_tree(ui, state, &children, depth + 1, modal_open, action);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn debug_console_caps_and_evicts_oldest() {
+        let mut state = DebugPanelState::default();
+        for i in 0..(MAX_CONSOLE_LINES + 50) {
+            state.push_output(OutputCategory::Stdout, format!("line {i}"));
+        }
+        assert_eq!(state.console_lines.len(), MAX_CONSOLE_LINES);
+        assert_eq!(state.console_lines.front().unwrap().text, "line 50");
+        assert_eq!(
+            state.console_lines.back().unwrap().text,
+            format!("line {}", MAX_CONSOLE_LINES + 49)
+        );
     }
 }

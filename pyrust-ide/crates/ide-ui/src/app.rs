@@ -83,14 +83,14 @@ use ide_search::{
     replace_in_text, replace_single_range, SearchCommand, SearchEvent, SearchOptions, SearchWorker,
 };
 use ide_terminal::{TerminalEnvConfig, VenvTarget};
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-const MAX_TERMINAL_LINES: usize = 5_000;
+const MAX_TERMINAL_LINES: usize = 3_000;
 const MAX_RECENT_FILES: usize = 32;
 const MAX_VENV_TIER2_PACKAGES: usize = 150;
 const EDIT_DEBOUNCE_MS: u64 = 180;
@@ -187,7 +187,7 @@ pub struct PyRustApp {
     kernels: HashMap<u64, NotebookKernel>,
 
     status_text: String,
-    terminal_lines: Vec<TerminalEntry>,
+    terminal_lines: VecDeque<TerminalEntry>,
     terminal_manager: TerminalManager,
     cmd_tx: Sender<BackendCommand>,
     event_rx: Receiver<BackendEvent>,
@@ -197,7 +197,10 @@ pub struct PyRustApp {
 }
 
 impl PyRustApp {
-    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+    pub fn new(
+        cc: &eframe::CreationContext<'_>,
+        launch_target: Option<crate::CliLaunchTarget>,
+    ) -> Self {
         let mut settings = load_settings();
         let mut session = load_session();
         let available_fonts = discover_system_coding_fonts();
@@ -243,7 +246,7 @@ impl PyRustApp {
         let repaint: RepaintFn = Arc::new(move || egui_ctx.request_repaint());
         spawn_backend_worker(cmd_rx, event_tx, cc.egui_ctx.clone());
 
-        let initial_dir = if settings.reopen_last_workspace {
+        let last_ws = if settings.reopen_last_workspace {
             session
                 .last_workspace
                 .clone()
@@ -251,11 +254,24 @@ impl PyRustApp {
                 .map(|p| normalize_path(&p))
         } else {
             None
-        }
-        .unwrap_or_else(|| {
-            let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-            normalize_path(&cwd)
-        });
+        };
+        let (initial_dir, cli_open_file) = match launch_target {
+            Some(crate::CliLaunchTarget::Directory(dir)) => (dir, None),
+            Some(crate::CliLaunchTarget::File { workspace, file }) => {
+                let ws = match last_ws {
+                    Some(prev) if file.starts_with(&prev) => prev,
+                    _ => workspace,
+                };
+                (ws, Some(file))
+            }
+            None => (
+                last_ws.unwrap_or_else(|| {
+                    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+                    normalize_path(&cwd)
+                }),
+                None,
+            ),
+        };
         let saved_ws = session.workspace_session(&initial_dir).cloned();
         session.record_recent_workspace(initial_dir.clone());
         let _ = save_session(&session);
@@ -372,10 +388,10 @@ impl PyRustApp {
             script_runner: ScriptRunner::new(),
             kernels: HashMap::new(),
             status_text: "Scanning Python interpreters...".to_owned(),
-            terminal_lines: vec![TerminalEntry {
+            terminal_lines: VecDeque::from([TerminalEntry {
                 kind: TerminalLineKind::System,
                 text: "PyRust IDE ready. Press F5 to run the active file or cell.".to_owned(),
-            }],
+            }]),
             terminal_manager,
             cmd_tx,
             event_rx,
@@ -385,7 +401,24 @@ impl PyRustApp {
         };
         app.packages_state.use_uv = app.uv_available && app.settings.use_uv_when_available;
         app.apply_pending_run_config();
-        app.restore_workspace_session(saved_ws.as_ref(), app.settings.restore_open_tabs, true);
+        app.restore_workspace_session(
+            saved_ws.as_ref(),
+            app.settings.restore_open_tabs,
+            cli_open_file.is_none(),
+        );
+        if let Some(file) = cli_open_file {
+            if let Some(doc_id) = app.open_file(file) {
+                if let Some(loc) = app.dock_state.find_tab(&IdeTab::Editor(doc_id)) {
+                    app.dock_state.set_active_tab(loc);
+                }
+                app.active_doc_id = Some(doc_id);
+                app.pending_focus_doc = Some(doc_id);
+            } else if app.documents.is_empty()
+                && app.settings.welcome_tab_mode != WelcomeTabMode::Disabled
+            {
+                ensure_welcome_tab(&mut app.dock_state);
+            }
+        }
         if app.settings.notifications_enabled && app.settings.notify_star_prompt {
             app.push_star_notification();
         }
@@ -705,13 +738,19 @@ impl PyRustApp {
             self.saved_top_active = None;
         }
         self.documents.remove(&doc_id);
+        self.documents.shrink_to_fit();
         if let Some(kernel) = self.kernels.remove(&doc_id) {
             kernel.shutdown();
         }
+        self.kernels.shrink_to_fit();
         self.diagnostics_by_doc.remove(&doc_id);
+        self.diagnostics_by_doc.shrink_to_fit();
         self.gutter_marks_by_doc.remove(&doc_id);
+        self.gutter_marks_by_doc.shrink_to_fit();
         self.unsaved_breakpoints.remove(&doc_id);
+        self.unsaved_breakpoints.shrink_to_fit();
         self.debug_temp_map.retain(|_, &mut id| id != doc_id);
+        self.debug_temp_map.shrink_to_fit();
         self.dismiss_autocomplete(Some(doc_id));
         let _ = self
             .cmd_tx
@@ -994,13 +1033,14 @@ impl PyRustApp {
     }
 
     fn push_terminal(&mut self, kind: TerminalLineKind, text: impl Into<String>) {
-        if self.terminal_lines.len() >= MAX_TERMINAL_LINES {
-            self.terminal_lines.drain(0..500);
-        }
-        self.terminal_lines.push(TerminalEntry {
-            kind,
-            text: text.into(),
-        });
+        push_bounded_line(
+            &mut self.terminal_lines,
+            TerminalEntry {
+                kind,
+                text: text.into(),
+            },
+            MAX_TERMINAL_LINES,
+        );
     }
 
     fn focus_terminal_tab(&mut self) {
@@ -5658,7 +5698,7 @@ fn is_path_inside_workspace(path: &Path, workspace: &Path) -> bool {
     p == w_trim || p.strip_prefix(w_trim).is_some_and(|rest| rest.starts_with('/'))
 }
 
-fn normalize_path(path: &Path) -> PathBuf {
+pub(crate) fn normalize_path(path: &Path) -> PathBuf {
     let path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     let path_text = path.to_string_lossy();
     let normalized = if let Some(rest) = path_text.strip_prefix(r"\\?\UNC\") {
@@ -6254,4 +6294,37 @@ fn spawn_backend_worker(
             }
         })
         .expect("failed to spawn backend worker thread");
+}
+
+fn push_bounded_line<T>(buf: &mut VecDeque<T>, item: T, max_len: usize) {
+    if buf.len() >= max_len {
+        buf.pop_front();
+    }
+    buf.push_back(item);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn terminal_lines_cap_evicts_oldest_in_order() {
+        let mut buf: VecDeque<TerminalEntry> = VecDeque::new();
+        for i in 0..(MAX_TERMINAL_LINES + 120) {
+            push_bounded_line(
+                &mut buf,
+                TerminalEntry {
+                    kind: TerminalLineKind::Stdout,
+                    text: format!("out {i}"),
+                },
+                MAX_TERMINAL_LINES,
+            );
+        }
+        assert_eq!(buf.len(), MAX_TERMINAL_LINES);
+        assert_eq!(buf.front().unwrap().text, "out 120");
+        assert_eq!(
+            buf.back().unwrap().text,
+            format!("out {}", MAX_TERMINAL_LINES + 119)
+        );
+    }
 }

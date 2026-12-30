@@ -22,7 +22,7 @@ use ide_debug::breakpoint_path_key;
 use ide_editor::OpenDocument;
 use ide_runtime::{PythonInterpreter, RepaintFn, TerminalLineKind};
 use ide_terminal::{TerminalEnvConfig, VenvTarget};
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -763,7 +763,7 @@ pub struct IdeTabViewer<'a> {
     pub project_tree: &'a mut ProjectTree,
     pub documents: &'a mut HashMap<u64, OpenDocument>,
     pub active_file_path: Option<&'a Path>,
-    pub terminal_lines: &'a [TerminalEntry],
+    pub terminal_lines: &'a VecDeque<TerminalEntry>,
     pub terminal_manager: &'a mut TerminalManager,
     pub terminal_env: TerminalEnvConfig,
     pub active_venv: Option<VenvTarget>,
@@ -1408,6 +1408,7 @@ mod tests {
         docs.insert(42, OpenDocument::Text(Document::from_text("foo.py", "x = 1\n")));
         let mut tree = ProjectTree::new(PathBuf::from("."));
         let mut term_mgr = TerminalManager::default();
+        let empty_terminal = std::collections::VecDeque::new();
         let diags = HashMap::new();
         let marks = HashMap::new();
         let mut git_state = GitPanelState::default();
@@ -1433,7 +1434,7 @@ mod tests {
                 project_tree: &mut tree,
                 documents: &mut docs,
                 active_file_path: None,
-                terminal_lines: &[],
+                terminal_lines: &empty_terminal,
                 terminal_manager: &mut term_mgr,
                 terminal_env: TerminalEnvConfig {
                     cwd: PathBuf::from("."),
@@ -1491,7 +1492,7 @@ mod tests {
                 project_tree: &mut tree,
                 documents: &mut docs,
                 active_file_path: None,
-                terminal_lines: &[],
+                terminal_lines: &empty_terminal,
                 terminal_manager: &mut term_mgr,
                 terminal_env: TerminalEnvConfig {
                     cwd: PathBuf::from("."),

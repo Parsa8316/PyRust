@@ -11,7 +11,7 @@ use egui::{
 use ide_runtime::{
     normalize_package_name, InstalledPackage, PackageProgress, PythonInterpreter, TerminalLineKind,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 
 const MODAL_BG: Color32 = Color32::from_rgb(43, 45, 48);
@@ -48,7 +48,7 @@ pub struct PackagesPanelState {
     pub install_input: String,
     pub use_uv: bool,
     pub selected_package: Option<String>,
-    pub log_lines: Vec<PackageLogEntry>,
+    pub log_lines: VecDeque<PackageLogEntry>,
     pub progress: Option<PackageProgress>,
     pub progress_pulse_phase: f32,
     pub last_feedback: Option<(bool, String)>,
@@ -67,7 +67,7 @@ impl PackagesPanelState {
             install_input: String::new(),
             use_uv: uv_available,
             selected_package: None,
-            log_lines: Vec::new(),
+            log_lines: VecDeque::new(),
             progress: None,
             progress_pulse_phase: 0.0_f32,
             last_feedback: None,
@@ -76,7 +76,7 @@ impl PackagesPanelState {
 
     pub fn push_log(&mut self, kind: TerminalLineKind, text: String, replace_last: bool) {
         if replace_last {
-            if let Some(last) = self.log_lines.last_mut() {
+            if let Some(last) = self.log_lines.back_mut() {
                 last.kind = kind;
                 last.text = text;
                 self.progress_pulse_phase = (self.progress_pulse_phase + 0.08_f32) % 1.0_f32;
@@ -84,9 +84,9 @@ impl PackagesPanelState {
             }
         }
         if self.log_lines.len() >= MAX_PKG_LOG_LINES {
-            self.log_lines.remove(0);
+            self.log_lines.pop_front();
         }
-        self.log_lines.push(PackageLogEntry { kind, text });
+        self.log_lines.push_back(PackageLogEntry { kind, text });
         self.progress_pulse_phase = (self.progress_pulse_phase + 0.08_f32) % 1.0_f32;
     }
 
@@ -1064,4 +1064,22 @@ fn render_live_progress_bar(
 fn draw_h_divider(ui: &mut egui::Ui, width: f32) {
     let (rect, _) = ui.allocate_exact_size(egui::vec2(width, 1.0_f32), Sense::hover());
     ui.painter().rect_filled(rect, Rounding::ZERO, DIVIDER_COLOR);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn package_log_caps_and_replaces_last() {
+        let mut state = PackagesPanelState::new(false);
+        for i in 0..(MAX_PKG_LOG_LINES + 25) {
+            state.push_log(TerminalLineKind::Stdout, format!("pkg {i}"), false);
+        }
+        assert_eq!(state.log_lines.len(), MAX_PKG_LOG_LINES);
+        assert_eq!(state.log_lines.front().unwrap().text, "pkg 25");
+        state.push_log(TerminalLineKind::Stdout, "progress 100%".to_owned(), true);
+        assert_eq!(state.log_lines.len(), MAX_PKG_LOG_LINES);
+        assert_eq!(state.log_lines.back().unwrap().text, "progress 100%");
+    }
 }

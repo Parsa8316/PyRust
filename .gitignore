@@ -1,6 +1,7 @@
 # خروجی‌های کامپایل Rust (debug و release)
 pyrust-ide/target/
 /target/
+dist/
 *.pdb
 
 # فایل‌های پایتون (در صورت وجود اسکریپت در پروژه)

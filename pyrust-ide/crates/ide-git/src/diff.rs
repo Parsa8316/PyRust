@@ -1,7 +1,7 @@
 use gix::diff::blob::{diff_with_slider_heuristics, Algorithm, Hunk, InternedInput};
 use ide_core::{DiffHunk, DiffLine, DiffLineKind, FileDiff, GutterDiffMark};
 
-pub const MAX_DIFF_BYTES: usize = 4 * 1024 * 1024;
+pub const MAX_DIFF_BYTES: usize = 512 * 1024;
 const CONTEXT_LINES: usize = 3;
 const MAX_DIFF_LINES: usize = 5_000;
 

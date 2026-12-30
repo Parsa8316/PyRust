@@ -29,7 +29,7 @@ pyrust-ide/
     ├── ide-terminal/           # Embedded interactive PTY terminal (portable-pty + vt100)
     ├── ide-index/              # Disk-backed symbol index (rkyv + memmap2)
     ├── ide-python/             # Native Python analyzer (tree-sitter + incremental workspace/cold queries)
-    └── ide-ui/                 # Binary crate: eframe + egui + egui_dock UI shell
+    └── ide-ui/                 # Binary crate (`pyrust.exe`): eframe + egui + egui_dock UI shell
 
 Strict Dependency Rules
 UI Isolation: ide-core, ide-debug, ide-editor, ide-git, ide-runtime, ide-search, ide-terminal, ide-index, and ide-python MUST NEVER depend on egui, eframe, egui_dock, or rfd. Keep all UI logic inside crates/ide-ui.

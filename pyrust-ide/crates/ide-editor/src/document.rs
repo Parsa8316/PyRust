@@ -9,7 +9,7 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 use tree_sitter::{InputEdit, Point};
 
-const MAX_UNDO_HISTORY: usize = 1_000;
+const MAX_UNDO_HISTORY: usize = 500;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct CursorState {
@@ -1933,5 +1933,15 @@ mod tests {
         assert_eq!(doc.to_string_content(), "if True:\n  ");
         assert!(doc.smart_backspace_with_tab_size(2));
         assert_eq!(doc.to_string_content(), "if True:\n");
+    }
+
+    #[test]
+    fn undo_history_is_capped_at_max_undo_history() {
+        let mut doc = Document::from_text("undo.py", "");
+        for i in 0..(super::MAX_UNDO_HISTORY + 100) {
+            doc.set_cursor_line_col(0, 0, false);
+            doc.insert_text(&format!("#{i}\n"));
+        }
+        assert_eq!(doc.undo_stack.len(), super::MAX_UNDO_HISTORY);
     }
 }
