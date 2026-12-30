@@ -28,9 +28,9 @@ pub use packs::{
 pub use settings::{
     config_dir, load_session, load_session_from_path, load_settings, load_settings_from_path,
     save_session, save_session_to_path, save_settings, save_settings_to_path, session_path,
-    settings_path, AutoSaveMode, FileLabelDisplayMode, IdeSession, IdeSettings, ThemeId,
-    WelcomeTabMode, WorkspaceSession, MAX_RECENT_WORKSPACES, MAX_SESSION_OPEN_FILES,
-    MAX_WORKSPACE_SESSIONS,
+    settings_path, AutoSaveMode, FileLabelDisplayMode, IdeSession, IdeSettings,
+    NotificationAutoDismiss, ThemeId, WelcomeTabMode, WorkspaceSession, MAX_RECENT_WORKSPACES,
+    MAX_SESSION_OPEN_FILES, MAX_WORKSPACE_SESSIONS,
 };
 pub use updates::{
     check_latest_release_async, is_newer_version, parse_latest_release_json, parse_semver,

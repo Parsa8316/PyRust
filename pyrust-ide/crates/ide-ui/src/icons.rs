@@ -1,6 +1,11 @@
+use crate::svg_icons::rasterize_svg_to_color_image;
 use crate::theme::IdeTheme;
-use egui::{Color32, CursorIcon, Pos2, Rect, Rounding, Sense, Shape, Stroke};
+use egui::{Color32, CursorIcon, Id, Pos2, Rect, Rounding, Sense, Shape, Stroke, TextureHandle, TextureOptions};
+use std::collections::HashMap;
 use std::path::Path;
+
+const TOOLBAR_RASTER_SIZE: u32 = 32;
+const MAX_CACHED_TOOLBAR_ICONS: usize = 64;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EntryIconKind {
@@ -19,7 +24,7 @@ pub enum EntryIconKind {
     GenericFile,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ToolIcon {
     NewFile,
     NewFolder,
@@ -27,6 +32,18 @@ pub enum ToolIcon {
     Refresh,
     CollapsePanel,
     ExpandPanel,
+}
+
+impl ToolIcon {
+    #[cfg(test)]
+    pub const ALL: &[ToolIcon] = &[
+        Self::NewFile,
+        Self::NewFolder,
+        Self::CollapseAll,
+        Self::Refresh,
+        Self::CollapsePanel,
+        Self::ExpandPanel,
+    ];
 }
 
 pub fn entry_icon_kind(path: &Path, is_dir: bool, is_expanded: bool) -> EntryIconKind {
@@ -270,69 +287,63 @@ pub fn paint_entry_icon(
     }
 }
 
-pub fn paint_tool_icon(painter: &egui::Painter, rect: Rect, icon: ToolIcon, color: Color32) {
-    let s = rect.width().min(rect.height());
-    let r = Rect::from_center_size(rect.center(), egui::vec2(s, s));
-    let px = |fx: f32, fy: f32| Pos2::new(r.left() + fx * s, r.top() + fy * s);
-    let st = Stroke::new(1.3_f32, color);
-
+/// Embedded crisp 24x24 Lucide/IDE-style toolbar SVGs using `currentColor`.
+pub fn tool_icon_svg(icon: ToolIcon) -> &'static str {
     match icon {
         ToolIcon::NewFile => {
-            painter.add(Shape::closed_line(
-                vec![px(0.18, 0.12), px(0.58, 0.12), px(0.76, 0.30), px(0.76, 0.88), px(0.18, 0.88)],
-                st,
-            ));
-            painter.line_segment([px(0.68, 0.64), px(0.92, 0.64)], Stroke::new(1.4_f32, color));
-            painter.line_segment([px(0.80, 0.52), px(0.80, 0.76)], Stroke::new(1.4_f32, color));
+            r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6"/><path d="M12 11v6"/><path d="M9 14h6"/></svg>"#
         }
         ToolIcon::NewFolder => {
-            painter.add(Shape::closed_line(
-                vec![
-                    px(0.10, 0.24),
-                    px(0.42, 0.24),
-                    px(0.50, 0.34),
-                    px(0.88, 0.34),
-                    px(0.88, 0.82),
-                    px(0.10, 0.82),
-                ],
-                st,
-            ));
-            painter.line_segment([px(0.49, 0.46), px(0.49, 0.70)], Stroke::new(1.35_f32, color));
-            painter.line_segment([px(0.37, 0.58), px(0.61, 0.58)], Stroke::new(1.35_f32, color));
+            r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 20h16a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.93a2 2 0 0 1-1.66-.9l-.82-1.2A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13c0 1.1.9 2 2 2Z"/><path d="M12 10v6"/><path d="M9 13h6"/></svg>"#
         }
         ToolIcon::CollapseAll => {
-            painter.add(Shape::line(vec![px(0.24, 0.22), px(0.50, 0.44), px(0.76, 0.22)], st));
-            painter.add(Shape::line(vec![px(0.24, 0.78), px(0.50, 0.56), px(0.76, 0.78)], st));
+            r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="7" width="13" height="13" rx="2"/><path d="M6.5 13.5h6"/><path d="M8 7V5a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2h-2"/></svg>"#
         }
         ToolIcon::Refresh => {
-            let c = r.center();
-            let rad = s * 0.31;
-            let mut pts = Vec::with_capacity(14);
-            for i in 0..14 {
-                let t = -0.35 + (i as f32 / 13.0_f32) * (std::f32::consts::TAU * 0.78);
-                pts.push(Pos2::new(c.x + t.cos() * rad, c.y + t.sin() * rad));
-            }
-            if let Some(&tip) = pts.last() {
-                painter.add(Shape::line(pts, st));
-                painter.add(Shape::line(
-                    vec![
-                        Pos2::new(tip.x - s * 0.14, tip.y - s * 0.04),
-                        tip,
-                        Pos2::new(tip.x + s * 0.02, tip.y - s * 0.16),
-                    ],
-                    st,
-                ));
-            }
+            r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-2.64-6.36L21 8"/><path d="M21 3v5h-5"/></svg>"#
         }
         ToolIcon::CollapsePanel => {
-            painter.add(Shape::line(vec![px(0.24, 0.30), px(0.50, 0.56), px(0.76, 0.30)], st));
-            painter.line_segment([px(0.20, 0.76), px(0.80, 0.76)], st);
+            r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M6 9l6 6 6-6"/></svg>"#
         }
         ToolIcon::ExpandPanel => {
-            painter.add(Shape::line(vec![px(0.24, 0.70), px(0.50, 0.44), px(0.76, 0.70)], st));
-            painter.line_segment([px(0.20, 0.24), px(0.80, 0.24)], st);
+            r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M18 15l-6-6-6 6"/></svg>"#
         }
     }
+}
+
+#[derive(Clone, Default)]
+struct ToolbarIconCache {
+    textures: HashMap<(ToolIcon, [u8; 3]), TextureHandle>,
+}
+
+fn get_or_load_toolbar_texture(
+    ctx: &egui::Context,
+    icon: ToolIcon,
+    rgb: [u8; 3],
+) -> Option<TextureHandle> {
+    let cache_id = Id::new("pyrust_svg_toolbar_icon_cache");
+    if let Some(existing) = ctx.data_mut(|d| {
+        d.get_temp::<ToolbarIconCache>(cache_id)
+            .and_then(|cache| cache.textures.get(&(icon, rgb)).cloned())
+    }) {
+        return Some(existing);
+    }
+
+    let hex = format!("#{:02x}{:02x}{:02x}", rgb[0], rgb[1], rgb[2]);
+    let tinted = tool_icon_svg(icon).replace("currentColor", &hex);
+    let image = rasterize_svg_to_color_image(tinted.as_bytes(), TOOLBAR_RASTER_SIZE)?;
+    let tex_name = format!("toolbar_svg::{icon:?}::{hex}");
+    let handle = ctx.load_texture(tex_name, image, TextureOptions::LINEAR);
+
+    ctx.data_mut(|d| {
+        let mut cache = d.get_temp::<ToolbarIconCache>(cache_id).unwrap_or_default();
+        if cache.textures.len() >= MAX_CACHED_TOOLBAR_ICONS {
+            cache.textures.clear();
+        }
+        cache.textures.insert((icon, rgb), handle.clone());
+        d.insert_temp(cache_id, cache);
+    });
+    Some(handle)
 }
 
 pub fn icon_button(
@@ -342,16 +353,21 @@ pub fn icon_button(
     enabled: bool,
     theme: &IdeTheme,
 ) -> egui::Response {
-    let btn_size = egui::vec2(22.0_f32, 22.0_f32);
+    let btn_size = egui::vec2(24.0_f32, 24.0_f32);
     let sense = if enabled {
         Sense::click()
     } else {
         Sense::hover()
     };
     let (rect, resp) = ui.allocate_exact_size(btn_size, sense);
+    let resp = if enabled && resp.hovered() {
+        resp.on_hover_cursor(CursorIcon::PointingHand)
+    } else {
+        resp
+    };
     if enabled && resp.hovered() {
         ui.painter()
-            .rect_filled(rect, Rounding::same(4.0_f32), theme.hover_bg);
+            .rect_filled(rect, Rounding::same(5.0_f32), theme.hover_bg);
     }
     let color = if !enabled {
         Color32::from_rgba_unmultiplied(
@@ -365,8 +381,13 @@ pub fn icon_button(
     } else {
         theme.text_muted
     };
-    let icon_rect = rect.shrink(3.5_f32);
-    paint_tool_icon(ui.painter(), icon_rect, icon, color);
+    let icon_rect = Rect::from_center_size(rect.center(), egui::vec2(16.0_f32, 16.0_f32));
+    let rgb = [color.r(), color.g(), color.b()];
+    if let Some(tex) = get_or_load_toolbar_texture(ui.ctx(), icon, rgb) {
+        let uv = Rect::from_min_max(Pos2::new(0.0_f32, 0.0_f32), Pos2::new(1.0_f32, 1.0_f32));
+        let alpha_tint = Color32::from_rgba_unmultiplied(255, 255, 255, color.a());
+        ui.painter().image(tex.id(), icon_rect, uv, alpha_tint);
+    }
     resp.on_hover_text(tooltip)
 }
 
@@ -423,4 +444,23 @@ pub fn close_icon_button_with_tooltip(
         .line_segment([Pos2::new(c.x + h, c.y - h), Pos2::new(c.x - h, c.y + h)], st);
 
     resp.on_hover_text(tooltip)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn all_embedded_toolbar_svgs_rasterize_to_32x32_non_empty_images() {
+        for &icon in ToolIcon::ALL {
+            let tinted = tool_icon_svg(icon).replace("currentColor", "#cdd6f4");
+            let img = rasterize_svg_to_color_image(tinted.as_bytes(), TOOLBAR_RASTER_SIZE)
+                .unwrap_or_else(|| panic!("failed to rasterize toolbar SVG for {icon:?}"));
+            assert_eq!(img.size, [32, 32], "unexpected image size for {icon:?}");
+            assert!(
+                img.pixels.iter().any(|p| p.a() > 0),
+                "expected non-zero alpha pixels for {icon:?}"
+            );
+        }
+    }
 }

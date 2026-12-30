@@ -108,6 +108,88 @@ fn default_true() -> bool {
     true
 }
 
+use std::time::Duration;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum NotificationAutoDismiss {
+    Seconds1,
+    Seconds2,
+    Seconds3,
+    Seconds4,
+    Seconds5,
+    Seconds7,
+    Seconds10,
+    Seconds20,
+    Seconds30,
+    Seconds60,
+    #[default]
+    UntilClicked,
+}
+
+impl NotificationAutoDismiss {
+    pub const ALL: &'static [Self] = &[
+        Self::Seconds1,
+        Self::Seconds2,
+        Self::Seconds3,
+        Self::Seconds4,
+        Self::Seconds5,
+        Self::Seconds7,
+        Self::Seconds10,
+        Self::Seconds20,
+        Self::Seconds30,
+        Self::Seconds60,
+        Self::UntilClicked,
+    ];
+
+    pub fn duration(self) -> Option<Duration> {
+        match self {
+            Self::Seconds1 => Some(Duration::from_secs(1)),
+            Self::Seconds2 => Some(Duration::from_secs(2)),
+            Self::Seconds3 => Some(Duration::from_secs(3)),
+            Self::Seconds4 => Some(Duration::from_secs(4)),
+            Self::Seconds5 => Some(Duration::from_secs(5)),
+            Self::Seconds7 => Some(Duration::from_secs(7)),
+            Self::Seconds10 => Some(Duration::from_secs(10)),
+            Self::Seconds20 => Some(Duration::from_secs(20)),
+            Self::Seconds30 => Some(Duration::from_secs(30)),
+            Self::Seconds60 => Some(Duration::from_secs(60)),
+            Self::UntilClicked => None,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Seconds1 => "1 second",
+            Self::Seconds2 => "2 seconds",
+            Self::Seconds3 => "3 seconds",
+            Self::Seconds4 => "4 seconds",
+            Self::Seconds5 => "5 seconds",
+            Self::Seconds7 => "7 seconds",
+            Self::Seconds10 => "10 seconds",
+            Self::Seconds20 => "20 seconds",
+            Self::Seconds30 => "30 seconds",
+            Self::Seconds60 => "60 seconds",
+            Self::UntilClicked => "Until clicked",
+        }
+    }
+
+    pub fn locale_key(self) -> &'static str {
+        match self {
+            Self::Seconds1 => "settings.notif.dismiss.1s",
+            Self::Seconds2 => "settings.notif.dismiss.2s",
+            Self::Seconds3 => "settings.notif.dismiss.3s",
+            Self::Seconds4 => "settings.notif.dismiss.4s",
+            Self::Seconds5 => "settings.notif.dismiss.5s",
+            Self::Seconds7 => "settings.notif.dismiss.7s",
+            Self::Seconds10 => "settings.notif.dismiss.10s",
+            Self::Seconds20 => "settings.notif.dismiss.20s",
+            Self::Seconds30 => "settings.notif.dismiss.30s",
+            Self::Seconds60 => "settings.notif.dismiss.60s",
+            Self::UntilClicked => "settings.notif.dismiss.until_clicked",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct IdeSettings {
@@ -153,6 +235,8 @@ pub struct IdeSettings {
     pub notify_updates: bool,
     #[serde(default = "default_true")]
     pub notify_star_prompt: bool,
+    #[serde(default)]
+    pub notification_auto_dismiss: NotificationAutoDismiss,
 }
 
 impl Default for IdeSettings {
@@ -189,6 +273,7 @@ impl Default for IdeSettings {
             notifications_enabled: true,
             notify_updates: true,
             notify_star_prompt: true,
+            notification_auto_dismiss: NotificationAutoDismiss::UntilClicked,
         }
     }
 }
@@ -482,6 +567,10 @@ mod tests {
         assert!(partial.notifications_enabled);
         assert!(partial.notify_updates);
         assert!(partial.notify_star_prompt);
+        assert_eq!(
+            partial.notification_auto_dismiss,
+            NotificationAutoDismiss::UntilClicked
+        );
         assert_eq!(partial.tab_size, 4);
         assert_eq!(partial.file_label_display, FileLabelDisplayMode::IconAndType);
         assert_eq!(partial.welcome_tab_mode, WelcomeTabMode::ShowWithoutHeader);
@@ -565,6 +654,56 @@ mod tests {
         assert!(!notif_loaded.notify_updates);
         assert!(!notif_loaded.notify_star_prompt);
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn notification_auto_dismiss_variants_and_defaults() {
+        let defaults = IdeSettings::default();
+        assert!(defaults.notifications_enabled);
+        assert!(defaults.notify_updates);
+        assert!(defaults.notify_star_prompt);
+        assert_eq!(
+            defaults.notification_auto_dismiss,
+            NotificationAutoDismiss::UntilClicked
+        );
+
+        let expected: &[(NotificationAutoDismiss, Option<u64>)] = &[
+            (NotificationAutoDismiss::Seconds1, Some(1)),
+            (NotificationAutoDismiss::Seconds2, Some(2)),
+            (NotificationAutoDismiss::Seconds3, Some(3)),
+            (NotificationAutoDismiss::Seconds4, Some(4)),
+            (NotificationAutoDismiss::Seconds5, Some(5)),
+            (NotificationAutoDismiss::Seconds7, Some(7)),
+            (NotificationAutoDismiss::Seconds10, Some(10)),
+            (NotificationAutoDismiss::Seconds20, Some(20)),
+            (NotificationAutoDismiss::Seconds30, Some(30)),
+            (NotificationAutoDismiss::Seconds60, Some(60)),
+            (NotificationAutoDismiss::UntilClicked, None),
+        ];
+        assert_eq!(NotificationAutoDismiss::ALL.len(), expected.len());
+        for (&variant, &(exp_variant, exp_secs)) in
+            NotificationAutoDismiss::ALL.iter().zip(expected.iter())
+        {
+            assert_eq!(variant, exp_variant);
+            assert_eq!(variant.duration(), exp_secs.map(Duration::from_secs));
+            assert!(!variant.label().is_empty());
+        }
+
+        let dir = temp_config_dir("notif_dismiss");
+        let path = dir.join("settings.json");
+        save_settings_to_path(
+            &path,
+            &IdeSettings {
+                notification_auto_dismiss: NotificationAutoDismiss::Seconds7,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            load_settings_from_path(&path).notification_auto_dismiss,
+            NotificationAutoDismiss::Seconds7
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 

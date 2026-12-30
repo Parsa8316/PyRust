@@ -4503,10 +4503,13 @@ impl eframe::App for PyRustApp {
                 }
             }
         }
-        if let Some(ev) =
-            self.notifications
-                .show_toasts(ctx, &self.theme, 26.0_f32, modal_open)
-        {
+        if let Some(ev) = self.notifications.show_toasts(
+            ctx,
+            &self.theme,
+            26.0_f32,
+            self.settings.notification_auto_dismiss,
+            modal_open,
+        ) {
             self.handle_notification_event(ev);
         }
 

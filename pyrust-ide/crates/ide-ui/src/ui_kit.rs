@@ -14,6 +14,24 @@ fn button_font(ui: &egui::Ui, delta: f32) -> FontId {
     FontId::proportional((base + delta).max(11.0_f32))
 }
 
+pub fn measure_ghost_button_width(ui: &egui::Ui, text: &str) -> f32 {
+    let galley = ui
+        .painter()
+        .layout_no_wrap(text.to_owned(), button_font(ui, -1.0_f32), Color32::WHITE);
+    galley.size().x + TOOLBAR_PAD.x * 2.0_f32
+}
+
+pub fn measure_subtle_button_width(ui: &egui::Ui, text: &str) -> f32 {
+    let galley = ui
+        .painter()
+        .layout_no_wrap(text.to_owned(), button_font(ui, -0.5_f32), Color32::WHITE);
+    galley.size().x + PRIMARY_PAD.x * 2.0_f32
+}
+
+pub fn measure_primary_button_width(ui: &egui::Ui, text: &str) -> f32 {
+    measure_subtle_button_width(ui, text)
+}
+
 fn blend_towards(base: Color32, target: Color32, t: f32) -> Color32 {
     let t = t.clamp(0.0_f32, 1.0_f32);
     let mix = |a: u8, b: u8| -> u8 {

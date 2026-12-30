@@ -7,7 +7,7 @@ use egui::{
 };
 use ide_core::{
     AutoSaveMode, CustomFontInfo, CustomThemeFile, FileLabelDisplayMode, IconPackMeta, IdeSettings,
-    LocaleTable, ThemeId, UiLanguage, WelcomeTabMode,
+    LocaleTable, NotificationAutoDismiss, ThemeId, UiLanguage, WelcomeTabMode,
 };
 use std::path::PathBuf;
 
@@ -508,6 +508,7 @@ pub fn show_settings_modal(
                                                                         &mut state.draft,
                                                                         theme,
                                                                         ui_fs,
+                                                                        locale,
                                                                         packs.checking_updates,
                                                                     );
                                                                 changed |= c;
@@ -1905,6 +1906,7 @@ fn render_notifications_tab(
     draft: &mut IdeSettings,
     theme: &IdeTheme,
     ui_fs: f32,
+    locale: &LocaleTable,
     checking_updates: bool,
 ) -> (bool, SettingsModalAction) {
     let mut changed = false;
@@ -1963,6 +1965,46 @@ fn render_notifications_tab(
                         .changed();
                 },
             );
+
+            row_hairline(ui, theme);
+            let prev_dismiss = draft.notification_auto_dismiss;
+            let selected_lbl = if locale.language() == UiLanguage::Persian {
+                locale.get(draft.notification_auto_dismiss.locale_key())
+            } else {
+                draft.notification_auto_dismiss.label()
+            };
+            setting_row(
+                ui,
+                theme,
+                ui_fs,
+                locale.get("settings.notif.auto_dismiss"),
+                Some("Automatically hide notifications after a delay, or keep them until clicked."),
+                220.0_f32,
+                |ui| {
+                    ui.add_enabled_ui(master_on, |ui| {
+                        egui::ComboBox::from_id_salt("settings_notif_auto_dismiss")
+                            .selected_text(selected_lbl)
+                            .width(190.0_f32)
+                            .show_ui(ui, |ui| {
+                                for &opt in NotificationAutoDismiss::ALL {
+                                    let opt_lbl = if locale.language() == UiLanguage::Persian {
+                                        locale.get(opt.locale_key())
+                                    } else {
+                                        opt.label()
+                                    };
+                                    ui.selectable_value(
+                                        &mut draft.notification_auto_dismiss,
+                                        opt,
+                                        opt_lbl,
+                                    );
+                                }
+                            });
+                    });
+                },
+            );
+            if draft.notification_auto_dismiss != prev_dismiss {
+                changed = true;
+            }
         },
     );
 
