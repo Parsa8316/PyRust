@@ -50,6 +50,44 @@ impl FoldState {
         &self.collapsed_starts
     }
 
+    pub fn has_folds(&self) -> bool {
+        !self.ranges.is_empty()
+    }
+
+    pub fn has_collapsed_folds(&self) -> bool {
+        !self.collapsed_starts.is_empty()
+    }
+
+    /// Returns `(header_start_line, is_currently_collapsed)` for the innermost fold range
+    /// covering `doc_line`, if any.
+    pub fn fold_target_at_line(&self, doc_line: usize) -> Option<(usize, bool)> {
+        if self.collapsed_starts.contains(&doc_line) {
+            return Some((doc_line, true));
+        }
+        // Prefer an innermost collapsed fold if the line lies inside one.
+        if let Some(header) = self.enclosing_collapsed_header(doc_line) {
+            return Some((header, true));
+        }
+        self.ranges
+            .iter()
+            .filter(|r| r.start_line <= doc_line && doc_line <= r.end_line)
+            .min_by_key(|r| r.end_line - r.start_line)
+            .map(|r| (r.start_line, self.collapsed_starts.contains(&r.start_line)))
+    }
+
+    pub fn toggle_at_line(&mut self, doc_line: usize) -> bool {
+        let Some((header, is_collapsed)) = self.fold_target_at_line(doc_line) else {
+            return false;
+        };
+        if is_collapsed {
+            self.collapsed_starts.remove(&header);
+        } else {
+            self.collapsed_starts.insert(header);
+        }
+        self.rebuild_hidden_intervals();
+        true
+    }
+
     pub fn clear(&mut self) {
         self.ranges.clear();
         self.collapsed_starts.clear();
@@ -627,6 +665,56 @@ def beta():
 
         // Unfold all restores full visibility.
         assert!(doc.unfold_all());
+        assert_eq!(doc.folds.visible_line_count(doc.len_lines()), doc.len_lines());
+    }
+
+    #[test]
+    fn toggle_at_line_and_collapse_all_safely_clamp_all_cursors() {
+        let src = "\
+class Box:
+    def a(self):
+        x = 1
+        return x
+
+    def b(self):
+        y = 2
+        return y
+";
+        let mut doc = crate::Document::from_text("box.py", src);
+        assert!(doc.folds.has_folds());
+        assert!(!doc.folds.has_collapsed_folds());
+
+        // Fold inner method `a` by targeting a body line inside it.
+        assert_eq!(doc.folds.fold_target_at_line(2), Some((1, false)));
+        assert!(doc.toggle_fold_at_line(2));
+        assert!(doc.folds.is_collapsed(1));
+        assert!(doc.folds.has_collapsed_folds());
+        assert_eq!(doc.folds.fold_target_at_line(2), Some((1, true)));
+
+        // Unfold `a` via toggle_at_line on body line.
+        assert!(doc.toggle_fold_at_line(2));
+        assert!(!doc.folds.is_collapsed(1));
+        assert!(!doc.folds.has_collapsed_folds());
+
+        // Place multiple cursors inside methods `a` and `b`, then Collapse All.
+        doc.set_cursor_line_col(2, 8, false);
+        assert!(doc.add_cursor_vertical(1)); // line 3 inside `a`
+        assert!(doc.fold_all());
+        assert!(doc.folds.has_collapsed_folds());
+        for c in doc.cursor_states() {
+            let line = doc.char_to_line_col(c.head).0;
+            assert!(
+                !doc.folds.is_line_hidden(line),
+                "cursor line {line} must be visible after fold_all"
+            );
+            assert_eq!(line, 0); // outermost collapsed header `class Box:`
+        }
+        // Cursors merged cleanly onto the visible header end.
+        assert_eq!(doc.cursor_count(), 1);
+
+        // Expand All clears all collapsed folds cleanly.
+        assert!(doc.unfold_all());
+        assert!(!doc.folds.has_collapsed_folds());
         assert_eq!(doc.folds.visible_line_count(doc.len_lines()), doc.len_lines());
     }
 }

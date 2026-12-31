@@ -7,7 +7,8 @@ use egui::{
 };
 use ide_core::{
     AutoSaveMode, CustomFontInfo, CustomThemeFile, FileLabelDisplayMode, IconPackMeta, IdeSettings,
-    LocaleTable, NotificationAutoDismiss, ThemeId, UiLanguage, WelcomeTabMode,
+    LocaleTable, NotificationAutoDismiss, PyreflyStatus, ThemeId, UiLanguage, WelcomeTabMode,
+    MAX_SCROLL_SPEED, MIN_SCROLL_SPEED, PYREFLY_URL,
 };
 use std::path::PathBuf;
 
@@ -57,6 +58,7 @@ pub struct SettingsPacksView<'a> {
     pub persian_status: Option<&'a str>,
     pub pack_feedback: Option<(bool, &'a str)>,
     pub checking_updates: bool,
+    pub pyrefly_status: &'a PyreflyStatus,
 }
 
 pub struct SettingsModalState {
@@ -91,6 +93,8 @@ pub enum SettingsModalAction {
     SaveAndClose,
     CancelRestore,
     BrowseDefaultProjectsDir,
+    BrowsePyreflyPath,
+    OpenUrl(String),
     OpenConfigFolder,
     ImportTheme,
     ExportThemeTemplate,
@@ -465,6 +469,7 @@ pub fn show_settings_modal(
                                                                     &mut state.draft,
                                                                     theme,
                                                                     ui_fs,
+                                                                    locale,
                                                                 );
                                                             }
                                                             SettingsCategory::PythonTools => {
@@ -475,6 +480,7 @@ pub fn show_settings_modal(
                                                                         theme,
                                                                         ui_fs,
                                                                         config_dir,
+                                                                        packs,
                                                                     );
                                                                 changed |= c;
                                                                 if !matches!(
@@ -1269,6 +1275,7 @@ fn render_editor_tab(
     draft: &mut IdeSettings,
     theme: &IdeTheme,
     ui_fs: f32,
+    locale: &LocaleTable,
 ) -> bool {
     let mut changed = false;
 
@@ -1302,6 +1309,30 @@ fn render_editor_tab(
                         draft.tab_size = 2;
                         changed = true;
                     }
+                },
+            );
+
+            row_hairline(ui, theme);
+            setting_row(
+                ui,
+                theme,
+                ui_fs,
+                locale.get("settings.editor.scroll_speed"),
+                Some(locale.get("settings.editor.scroll_speed_desc")),
+                240.0_f32,
+                |ui| {
+                    changed |= ui
+                        .add(
+                            egui::Slider::new(
+                                &mut draft.scroll_speed,
+                                MIN_SCROLL_SPEED..=MAX_SCROLL_SPEED,
+                            )
+                            .step_by(0.05)
+                            .min_decimals(1)
+                            .max_decimals(2)
+                            .suffix("x"),
+                        )
+                        .changed();
                 },
             );
 
@@ -1703,10 +1734,138 @@ fn render_python_tools_tab(
     theme: &IdeTheme,
     ui_fs: f32,
     config_dir: &PathBuf,
+    packs: &SettingsPacksView<'_>,
 ) -> (bool, SettingsModalAction) {
     let mut changed = false;
     let mut action = SettingsModalAction::None;
     let draft = &mut state.draft;
+    let locale = packs.locale;
+
+    setting_card(
+        ui,
+        theme,
+        ui_fs,
+        locale.get("settings.pyrefly.title"),
+        Some(locale.get("settings.pyrefly.subtitle")),
+        |_| {},
+        |ui| {
+            setting_row(
+                ui,
+                theme,
+                ui_fs,
+                locale.get("settings.pyrefly.enable"),
+                Some(locale.get("settings.pyrefly.enable_desc")),
+                56.0_f32,
+                |ui| {
+                    changed |= ui.checkbox(&mut draft.enable_pyrefly, "").changed();
+                },
+            );
+
+            row_hairline(ui, theme);
+            let (status_color, status_text) = match packs.pyrefly_status {
+                PyreflyStatus::Active { path } => (
+                    Color32::from_rgb(106, 196, 120),
+                    format!(
+                        "{}: {}",
+                        locale.get("settings.pyrefly.status_active"),
+                        path.display()
+                    ),
+                ),
+                PyreflyStatus::Starting { path } => (
+                    Color32::from_rgb(138, 178, 232),
+                    format!(
+                        "{}: {}",
+                        locale.get("settings.pyrefly.status_starting"),
+                        path.display()
+                    ),
+                ),
+                PyreflyStatus::NotFound => (
+                    theme.text_muted,
+                    locale.get("settings.pyrefly.status_not_found").to_owned(),
+                ),
+                PyreflyStatus::Disabled => (
+                    theme.text_muted,
+                    locale.get("settings.pyrefly.status_disabled").to_owned(),
+                ),
+                PyreflyStatus::Failed { path, reason } => {
+                    let prefix = match path {
+                        Some(p) => format!(
+                            "{} ({}): {reason}",
+                            locale.get("settings.pyrefly.status_failed"),
+                            p.display()
+                        ),
+                        None => format!(
+                            "{}: {reason}",
+                            locale.get("settings.pyrefly.status_failed")
+                        ),
+                    };
+                    (Color32::from_rgb(240, 118, 112), prefix)
+                }
+            };
+            ui.add(
+                egui::Label::new(
+                    RichText::new(status_text)
+                        .font(FontId::monospace((ui_fs - 1.2_f32).max(11.0_f32)))
+                        .color(status_color),
+                )
+                .wrap(),
+            );
+
+            row_hairline(ui, theme);
+            ui.label(
+                RichText::new(locale.get("settings.pyrefly.path_label")).color(theme.text_primary),
+            );
+            ui.add_space(4.0_f32);
+            let mut path_text = draft.pyrefly_path.clone().unwrap_or_default();
+            ui.horizontal(|ui| {
+                let reserve = if draft.pyrefly_path.is_some() {
+                    160.0_f32
+                } else {
+                    100.0_f32
+                };
+                let field_w = (ui.available_width() - reserve).max(140.0_f32);
+                let resp = ui.add(
+                    egui::TextEdit::singleline(&mut path_text)
+                        .desired_width(field_w)
+                        .hint_text(locale.get("settings.pyrefly.path_hint")),
+                );
+                if resp.changed() {
+                    // Preserve spacing/quotes verbatim while editing; normalization runs on discovery/save.
+                    draft.pyrefly_path = (!path_text.is_empty()).then_some(path_text);
+                    changed = true;
+                }
+                if subtle_button(ui, theme, locale.get("settings.pyrefly.browse")).clicked() {
+                    action = SettingsModalAction::BrowsePyreflyPath;
+                }
+                if draft.pyrefly_path.is_some()
+                    && subtle_button(ui, theme, locale.get("settings.pyrefly.clear")).clicked()
+                {
+                    draft.pyrefly_path = None;
+                    changed = true;
+                }
+            });
+
+            ui.add_space(8.0_f32);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 10.0_f32;
+                ui.label(
+                    RichText::new(locale.get("settings.pyrefly.install_hint"))
+                        .font(FontId::monospace((ui_fs - 1.5_f32).max(11.0_f32)))
+                        .color(theme.text_muted),
+                );
+                if ui
+                    .link(
+                        RichText::new(PYREFLY_URL)
+                            .font(FontId::monospace((ui_fs - 1.5_f32).max(11.0_f32)))
+                            .color(theme.accent),
+                    )
+                    .clicked()
+                {
+                    action = SettingsModalAction::OpenUrl(PYREFLY_URL.to_owned());
+                }
+            });
+        },
+    );
 
     setting_card(
         ui,

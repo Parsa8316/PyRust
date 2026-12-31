@@ -3,7 +3,7 @@ use crate::icons::{entry_icon_kind, icon_button, paint_entry_icon, ToolIcon};
 use crate::svg_icons::IconPackCache;
 use crate::theme::IdeTheme;
 use egui::{Color32, Event, Id, Key, Order, Pos2, Rect, RichText, Rounding, Sense, Stroke};
-use ide_core::{FileLabelDisplayMode, GitChangeKind};
+use ide_core::{FileLabelDisplayMode, GitChangeKind, LocaleTable};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -48,7 +48,6 @@ pub struct TreeClipboard {
 #[derive(Debug, Clone)]
 pub enum ProjectTreeAction {
     OpenFile(PathBuf),
-    RequestNewPythonFile(PathBuf),
     RequestNewFile(PathBuf),
     RequestNewFolder(PathBuf),
     RequestRename {
@@ -71,6 +70,7 @@ pub enum ProjectTreeAction {
     },
     CopyPath(PathBuf),
     CopyRelativePath(PathBuf),
+    CopyForAi(Vec<PathBuf>),
     RevealInExplorer(PathBuf),
 }
 
@@ -87,6 +87,7 @@ struct RenderContext<'a> {
     active_scope_depth: usize,
     git_decorations: &'a GitTreeDecorations,
     icon_cache: &'a mut IconPackCache,
+    locale: &'a LocaleTable,
     file_label_display: FileLabelDisplayMode,
     theme: &'a IdeTheme,
     modal_open: bool,
@@ -280,6 +281,7 @@ impl ProjectTree {
         active_file: Option<&Path>,
         git_decorations: &GitTreeDecorations,
         icon_cache: &mut IconPackCache,
+        locale: &LocaleTable,
         file_label_display: FileLabelDisplayMode,
         theme: &IdeTheme,
         modal_open: bool,
@@ -417,6 +419,7 @@ impl ProjectTree {
             active_scope_depth,
             git_decorations,
             icon_cache,
+            locale,
             file_label_display,
             theme,
             modal_open,
@@ -494,7 +497,13 @@ impl ProjectTree {
                     }
                     let has_clipboard = self.clipboard.is_some();
                     empty_resp.context_menu(|ui| {
-                        render_root_context_menu(ui, &root_path, has_clipboard, &mut rctx.actions);
+                        render_root_context_menu(
+                            ui,
+                            &root_path,
+                            has_clipboard,
+                            rctx.locale,
+                            &mut rctx.actions,
+                        );
                     });
                 }
             });
@@ -987,10 +996,11 @@ impl ProjectTree {
                             ui,
                             &entry_path,
                             has_clipboard,
+                            rctx.locale,
                             &mut rctx.actions,
                         );
                     } else {
-                        render_file_context_menu(ui, &entry_path, &mut rctx.actions);
+                        render_file_context_menu(ui, &entry_path, rctx.locale, &mut rctx.actions);
                     }
                 });
             }
@@ -1006,14 +1016,9 @@ fn render_root_context_menu(
     ui: &mut egui::Ui,
     root_path: &Path,
     has_clipboard: bool,
+    locale: &LocaleTable,
     actions: &mut Vec<ProjectTreeAction>,
 ) {
-    if ui.button("New Python File...").clicked() {
-        actions.push(ProjectTreeAction::RequestNewPythonFile(
-            root_path.to_path_buf(),
-        ));
-        ui.close_menu();
-    }
     if ui.button("New File...").clicked() {
         actions.push(ProjectTreeAction::RequestNewFile(root_path.to_path_buf()));
         ui.close_menu();
@@ -1033,6 +1038,10 @@ fn render_root_context_menu(
         ui.close_menu();
     }
     ui.separator();
+    if ui.button(locale.get("tree.menu.copy_for_ai")).clicked() {
+        actions.push(ProjectTreeAction::CopyForAi(vec![root_path.to_path_buf()]));
+        ui.close_menu();
+    }
     if ui.button("Copy Path").clicked() {
         actions.push(ProjectTreeAction::CopyPath(root_path.to_path_buf()));
         ui.close_menu();
@@ -1047,14 +1056,9 @@ fn render_folder_context_menu(
     ui: &mut egui::Ui,
     dir_path: &Path,
     has_clipboard: bool,
+    locale: &LocaleTable,
     actions: &mut Vec<ProjectTreeAction>,
 ) {
-    if ui.button("New Python File...").clicked() {
-        actions.push(ProjectTreeAction::RequestNewPythonFile(
-            dir_path.to_path_buf(),
-        ));
-        ui.close_menu();
-    }
     if ui.button("New File...").clicked() {
         actions.push(ProjectTreeAction::RequestNewFile(dir_path.to_path_buf()));
         ui.close_menu();
@@ -1100,6 +1104,10 @@ fn render_folder_context_menu(
         ui.close_menu();
     }
     ui.separator();
+    if ui.button(locale.get("tree.menu.copy_for_ai")).clicked() {
+        actions.push(ProjectTreeAction::CopyForAi(vec![dir_path.to_path_buf()]));
+        ui.close_menu();
+    }
     if ui.button("Copy Path").clicked() {
         actions.push(ProjectTreeAction::CopyPath(dir_path.to_path_buf()));
         ui.close_menu();
@@ -1117,6 +1125,7 @@ fn render_folder_context_menu(
 fn render_file_context_menu(
     ui: &mut egui::Ui,
     file_path: &Path,
+    locale: &LocaleTable,
     actions: &mut Vec<ProjectTreeAction>,
 ) {
     if ui.button("Open").clicked() {
@@ -1157,6 +1166,10 @@ fn render_file_context_menu(
         ui.close_menu();
     }
     ui.separator();
+    if ui.button(locale.get("tree.menu.copy_for_ai")).clicked() {
+        actions.push(ProjectTreeAction::CopyForAi(vec![file_path.to_path_buf()]));
+        ui.close_menu();
+    }
     if ui.button("Copy Path").clicked() {
         actions.push(ProjectTreeAction::CopyPath(file_path.to_path_buf()));
         ui.close_menu();

@@ -1,33 +1,25 @@
-use crate::icons::close_icon_button;
-use crate::theme::IdeTheme;
+use crate::icons::{close_icon_button, paint_entry_icon, EntryIconKind};
+use crate::theme::{ui_font_size, IdeTheme};
 use crate::ui_kit::{danger_solid_button, primary_button, subtle_button_sized};
 use egui::{
     text::{CCursor, CCursorRange},
-    Align, Color32, Id, Key, Layout, Margin, Order, Rect, Rounding, Sense, Stroke,
+    Align, Color32, CursorIcon, FontId, Id, Key, Layout, Margin, Order, Pos2, Rect, RichText,
+    Rounding, Sense, Stroke,
 };
-use ide_core::validate_entry_name;
+use ide_core::{resolve_new_file_name, validate_entry_name, LocaleTable, NewFileKind};
 use std::path::{Path, PathBuf};
 
-const MODAL_BG: Color32 = Color32::from_rgb(43, 45, 48);
-const MODAL_BORDER: Color32 = Color32::from_rgb(67, 69, 74);
-const DIVIDER_COLOR: Color32 = Color32::from_rgb(57, 59, 64);
-const INPUT_BG: Color32 = Color32::from_rgb(30, 31, 34);
-const INPUT_BORDER: Color32 = Color32::from_rgb(76, 82, 94);
-const TEXT_BRIGHT: Color32 = Color32::from_rgb(228, 232, 238);
-const TEXT_MUTED: Color32 = Color32::from_rgb(148, 154, 166);
 const ERROR_COLOR: Color32 = Color32::from_rgb(240, 118, 112);
-
 const HEADER_HEIGHT: f32 = 38.0;
 const FOOTER_HEIGHT: f32 = 44.0;
 const DIVIDER_THICKNESS: f32 = 1.0;
+const TYPE_COLUMN_WIDTH: f32 = 180.0;
 
 #[derive(Debug, Clone)]
 pub enum TreeDialogKind {
-    NewPythonFile {
-        parent_dir: PathBuf,
-    },
     NewFile {
         parent_dir: PathBuf,
+        file_kind: NewFileKind,
     },
     NewFolder {
         parent_dir: PathBuf,
@@ -53,19 +45,16 @@ pub struct TreeDialogState {
 }
 
 impl TreeDialogState {
-    pub fn new_python_file(parent_dir: PathBuf) -> Self {
-        Self {
-            kind: TreeDialogKind::NewPythonFile { parent_dir },
-            input: String::new(),
-            error_text: None,
-            just_opened: true,
-            focus_input: true,
-        }
+    pub fn new_file(parent_dir: PathBuf) -> Self {
+        Self::new_file_with_kind(parent_dir, NewFileKind::Python)
     }
 
-    pub fn new_file(parent_dir: PathBuf) -> Self {
+    pub fn new_file_with_kind(parent_dir: PathBuf, file_kind: NewFileKind) -> Self {
         Self {
-            kind: TreeDialogKind::NewFile { parent_dir },
+            kind: TreeDialogKind::NewFile {
+                parent_dir,
+                file_kind,
+            },
             input: String::new(),
             error_text: None,
             just_opened: true,
@@ -126,6 +115,7 @@ pub enum TreeDialogAction {
     ConfirmCreateFile {
         parent_dir: PathBuf,
         name: String,
+        kind: NewFileKind,
     },
     ConfirmCreateFolder {
         parent_dir: PathBuf,
@@ -140,32 +130,18 @@ pub enum TreeDialogAction {
     },
 }
 
-fn resolved_python_name(raw: &str) -> String {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.contains('.') {
-        trimmed.to_owned()
-    } else {
-        format!("{trimmed}.py")
-    }
-}
-
 fn validate_dialog_input(state: &TreeDialogState) -> Result<String, String> {
     match &state.kind {
-        TreeDialogKind::NewPythonFile { parent_dir } => {
-            let final_name = resolved_python_name(&state.input);
+        TreeDialogKind::NewFile {
+            parent_dir,
+            file_kind,
+        } => {
+            let final_name = resolve_new_file_name(&state.input, *file_kind);
             validate_entry_name(&final_name)?;
             if parent_dir.join(&final_name).symlink_metadata().is_ok() {
                 return Err(format!("'{final_name}' already exists."));
             }
             Ok(final_name)
-        }
-        TreeDialogKind::NewFile { parent_dir } => {
-            let name = state.input.clone();
-            validate_entry_name(&name)?;
-            if parent_dir.join(&name).symlink_metadata().is_ok() {
-                return Err(format!("'{name}' already exists."));
-            }
-            Ok(name)
         }
         TreeDialogKind::NewFolder { parent_dir } => {
             let name = state.input.clone();
@@ -209,12 +185,23 @@ fn stem_selection_len(name: &str, is_dir: bool) -> usize {
     name.chars().count()
 }
 
+fn file_kind_icon(kind: NewFileKind) -> EntryIconKind {
+    match kind {
+        NewFileKind::Python => EntryIconKind::Python,
+        NewFileKind::Notebook => EntryIconKind::Notebook,
+        NewFileKind::Text => EntryIconKind::Markdown,
+        NewFileKind::Custom => EntryIconKind::GenericFile,
+    }
+}
+
 pub fn show_tree_dialog(
     ctx: &egui::Context,
     state: &mut TreeDialogState,
     theme: &IdeTheme,
+    locale: &LocaleTable,
 ) -> TreeDialogAction {
     let screen = ctx.screen_rect();
+    let ui_fs = ui_font_size(ctx);
     let popup_open = ctx.memory(|m| m.any_popup_open());
 
     if !popup_open && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape)) {
@@ -222,8 +209,19 @@ pub fn show_tree_dialog(
     }
 
     let is_delete = matches!(state.kind, TreeDialogKind::Delete { .. });
-    let modal_w = (screen.width() - 48.0_f32).clamp(360.0_f32, 460.0_f32);
-    let modal_h = if is_delete { 176.0_f32 } else { 190.0_f32 };
+    let is_new_file = matches!(state.kind, TreeDialogKind::NewFile { .. });
+    let modal_w = if is_new_file {
+        (screen.width() - 48.0_f32).clamp(480.0_f32, 560.0_f32)
+    } else {
+        (screen.width() - 48.0_f32).clamp(360.0_f32, 460.0_f32)
+    };
+    let modal_h = if is_new_file {
+        262.0_f32
+    } else if is_delete {
+        176.0_f32
+    } else {
+        190.0_f32
+    };
     let card_rect = Rect::from_center_size(screen.center(), egui::vec2(modal_w, modal_h));
     let body_h = (modal_h - HEADER_HEIGHT - FOOTER_HEIGHT - DIVIDER_THICKNESS * 2.0_f32)
         .max(64.0_f32);
@@ -255,37 +253,37 @@ pub fn show_tree_dialog(
         && !popup_open
         && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Enter));
 
-    let (title, prompt, confirm_label) = match &state.kind {
-        TreeDialogKind::NewPythonFile { parent_dir } => (
-            "New Python File",
+    let (title, prompt, confirm_label, cancel_label) = match &state.kind {
+        TreeDialogKind::NewFile { parent_dir, .. } => (
+            locale.get("dialog.new_file.title").to_owned(),
             format!("In: {}", short_dir_label(parent_dir)),
-            "Create",
-        ),
-        TreeDialogKind::NewFile { parent_dir } => (
-            "New File",
-            format!("In: {}", short_dir_label(parent_dir)),
-            "Create",
+            locale.get("dialog.new_file.create").to_owned(),
+            locale.get("dialog.new_file.cancel").to_owned(),
         ),
         TreeDialogKind::NewFolder { parent_dir } => (
-            "New Folder",
+            "New Folder".to_owned(),
             format!("In: {}", short_dir_label(parent_dir)),
-            "Create",
+            "Create".to_owned(),
+            locale.get("btn.cancel").to_owned(),
         ),
         TreeDialogKind::Rename { is_dir, .. } => (
             if *is_dir {
                 "Rename Folder"
             } else {
                 "Rename File"
-            },
+            }
+            .to_owned(),
             "Enter new name:".to_owned(),
-            "Rename",
+            "Rename".to_owned(),
+            locale.get("btn.cancel").to_owned(),
         ),
         TreeDialogKind::Delete { name, is_dir, .. } => (
             if *is_dir {
                 "Delete Folder"
             } else {
                 "Delete File"
-            },
+            }
+            .to_owned(),
             if *is_dir {
                 format!(
                     "Permanently delete folder '{name}' and all of its contents? This cannot be undone."
@@ -293,10 +291,12 @@ pub fn show_tree_dialog(
             } else {
                 format!("Permanently delete file '{name}'? This cannot be undone.")
             },
-            "Delete",
+            locale.get("btn.delete").to_owned(),
+            locale.get("btn.cancel").to_owned(),
         ),
     };
 
+    let backdrop_alpha = if theme.is_light { 105 } else { 150 };
     let mut action = TreeDialogAction::None;
     let mut trigger_confirm = enter_pressed;
 
@@ -312,7 +312,7 @@ pub fn show_tree_dialog(
             ui.painter().rect_filled(
                 screen,
                 Rounding::ZERO,
-                Color32::from_rgba_unmultiplied(10, 12, 16, 150),
+                Color32::from_rgba_unmultiplied(10, 12, 16, backdrop_alpha),
             );
             ui.interact(
                 screen,
@@ -327,14 +327,19 @@ pub fn show_tree_dialog(
             );
 
             egui::Frame::none()
-                .fill(MODAL_BG)
-                .stroke(Stroke::new(1.0_f32, MODAL_BORDER))
-                .rounding(Rounding::same(6.0_f32))
+                .fill(theme.card_bg)
+                .stroke(Stroke::new(1.0_f32, theme.border))
+                .rounding(Rounding::same(8.0_f32))
                 .shadow(egui::epaint::Shadow {
                     offset: egui::vec2(0.0_f32, 10.0_f32),
                     blur: 24.0_f32,
                     spread: 0.0_f32,
-                    color: Color32::from_rgba_unmultiplied(0, 0, 0, 160),
+                    color: Color32::from_rgba_unmultiplied(
+                        0,
+                        0,
+                        0,
+                        if theme.is_light { 45 } else { 150 },
+                    ),
                 })
                 .inner_margin(Margin::same(0.0_f32))
                 .show(&mut card_ui, |ui| {
@@ -349,10 +354,10 @@ pub fn show_tree_dialog(
                         |ui| {
                             ui.add_space(14.0_f32);
                             ui.label(
-                                egui::RichText::new(title)
-                                    .size(14.5_f32)
+                                RichText::new(&title)
+                                    .font(FontId::proportional((ui_fs + 1.0_f32).max(14.5_f32)))
                                     .strong()
-                                    .color(TEXT_BRIGHT),
+                                    .color(theme.text_primary),
                             );
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 ui.add_space(10.0_f32);
@@ -363,107 +368,105 @@ pub fn show_tree_dialog(
                         },
                     );
 
-                    draw_h_divider(ui, modal_w);
+                    draw_h_divider(ui, modal_w, theme);
 
                     // Body
-                    ui.allocate_ui_with_layout(
-                        egui::vec2(modal_w, body_h),
-                        Layout::top_down(Align::Min),
-                        |ui| {
-                            egui::Frame::none()
-                                .inner_margin(Margin::symmetric(14.0_f32, 12.0_f32))
-                                .show(ui, |ui| {
-                                    ui.spacing_mut().item_spacing.y = 7.0_f32;
-                                    ui.add(
-                                        egui::Label::new(
-                                            egui::RichText::new(prompt).color(if is_delete {
-                                                TEXT_BRIGHT
-                                            } else {
-                                                TEXT_MUTED
-                                            }),
-                                        )
-                                        .wrap(),
-                                    );
-
-                                    if !is_delete {
-                                        let hint = match &state.kind {
-                                            TreeDialogKind::NewPythonFile { .. } => {
-                                                "module_name (.py added automatically)"
-                                            }
-                                            TreeDialogKind::NewFile { .. } => "filename.ext",
-                                            TreeDialogKind::NewFolder { .. } => "folder_name",
-                                            TreeDialogKind::Rename { .. } => "new_name",
-                                            TreeDialogKind::Delete { .. } => "",
-                                        };
-                                        let input_id = Id::new("pyrust_tree_dialog_input");
-                                        let out = egui::Frame::none()
-                                            .fill(INPUT_BG)
-                                            .stroke(Stroke::new(1.0_f32, INPUT_BORDER))
-                                            .rounding(Rounding::same(4.0_f32))
-                                            .inner_margin(Margin::symmetric(8.0_f32, 5.0_f32))
-                                            .show(ui, |ui| {
-                                                egui::TextEdit::singleline(&mut state.input)
-                                                    .id(input_id)
-                                                    .frame(false)
-                                                    .hint_text(hint)
-                                                    .desired_width(f32::INFINITY)
-                                                    .show(ui)
-                                            })
-                                            .inner;
-
-                                        if out.response.changed() {
-                                            state.error_text = None;
-                                        }
-
-                                        if state.focus_input {
-                                            ui.memory_mut(|m| m.request_focus(input_id));
-                                            if let TreeDialogKind::Rename {
-                                                original_name,
-                                                is_dir,
-                                                ..
-                                            } = &state.kind
-                                            {
-                                                let end = stem_selection_len(original_name, *is_dir);
-                                                let mut te_state = out.state;
-                                                te_state.cursor.set_char_range(Some(
-                                                    CCursorRange::two(
-                                                        CCursor::new(0),
-                                                        CCursor::new(end),
-                                                    ),
-                                                ));
-                                                te_state.store(ctx, input_id);
-                                            }
-                                            state.focus_input = false;
-                                        }
-
-                                        if matches!(state.kind, TreeDialogKind::NewPythonFile { .. })
-                                            && display_error.is_none()
-                                            && !state.input.trim().is_empty()
-                                        {
-                                            let preview = resolved_python_name(&state.input);
-                                            ui.label(
-                                                egui::RichText::new(format!("Will create: {preview}"))
-                                                    .small()
-                                                    .color(TEXT_MUTED),
-                                            );
-                                        }
-                                    }
-
-                                    if let Some(err) = &display_error {
+                    if is_new_file {
+                        render_new_file_body(
+                            ctx,
+                            ui,
+                            state,
+                            &prompt,
+                            display_error.as_deref(),
+                            modal_w,
+                            body_h,
+                            ui_fs,
+                            theme,
+                            locale,
+                        );
+                    } else {
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(modal_w, body_h),
+                            Layout::top_down(Align::Min),
+                            |ui| {
+                                egui::Frame::none()
+                                    .inner_margin(Margin::symmetric(14.0_f32, 12.0_f32))
+                                    .show(ui, |ui| {
+                                        ui.spacing_mut().item_spacing.y = 7.0_f32;
                                         ui.add(
-                                            egui::Label::new(
-                                                egui::RichText::new(err)
-                                                    .small()
-                                                    .color(ERROR_COLOR),
-                                            )
+                                            egui::Label::new(RichText::new(&prompt).color(
+                                                if is_delete {
+                                                    theme.text_primary
+                                                } else {
+                                                    theme.text_muted
+                                                },
+                                            ))
                                             .wrap(),
                                         );
-                                    }
-                                });
-                        },
-                    );
 
-                    draw_h_divider(ui, modal_w);
+                                        if !is_delete {
+                                            let hint = match &state.kind {
+                                                TreeDialogKind::NewFolder { .. } => "folder_name",
+                                                TreeDialogKind::Rename { .. } => "new_name",
+                                                _ => "",
+                                            };
+                                            let input_id = Id::new("pyrust_tree_dialog_input");
+                                            let out = egui::Frame::none()
+                                                .fill(theme.input_bg)
+                                                .stroke(Stroke::new(1.0_f32, theme.border))
+                                                .rounding(Rounding::same(5.0_f32))
+                                                .inner_margin(Margin::symmetric(8.0_f32, 5.0_f32))
+                                                .show(ui, |ui| {
+                                                    egui::TextEdit::singleline(&mut state.input)
+                                                        .id(input_id)
+                                                        .frame(false)
+                                                        .hint_text(hint)
+                                                        .desired_width(f32::INFINITY)
+                                                        .show(ui)
+                                                })
+                                                .inner;
+
+                                            if out.response.changed() {
+                                                state.error_text = None;
+                                            }
+
+                                            if state.focus_input {
+                                                ui.memory_mut(|m| m.request_focus(input_id));
+                                                if let TreeDialogKind::Rename {
+                                                    original_name,
+                                                    is_dir,
+                                                    ..
+                                                } = &state.kind
+                                                {
+                                                    let end =
+                                                        stem_selection_len(original_name, *is_dir);
+                                                    let mut te_state = out.state;
+                                                    te_state.cursor.set_char_range(Some(
+                                                        CCursorRange::two(
+                                                            CCursor::new(0),
+                                                            CCursor::new(end),
+                                                        ),
+                                                    ));
+                                                    te_state.store(ctx, input_id);
+                                                }
+                                                state.focus_input = false;
+                                            }
+                                        }
+
+                                        if let Some(err) = &display_error {
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(err).small().color(ERROR_COLOR),
+                                                )
+                                                .wrap(),
+                                            );
+                                        }
+                                    });
+                            },
+                        );
+                    }
+
+                    draw_h_divider(ui, modal_w, theme);
 
                     // Footer
                     ui.allocate_ui_with_layout(
@@ -476,7 +479,7 @@ pub fn show_tree_dialog(
                                 danger_solid_button(
                                     ui,
                                     theme,
-                                    confirm_label,
+                                    &confirm_label,
                                     can_confirm,
                                     egui::vec2(82.0_f32, 26.0_f32),
                                 )
@@ -484,7 +487,7 @@ pub fn show_tree_dialog(
                                 primary_button(
                                     ui,
                                     theme,
-                                    confirm_label,
+                                    &confirm_label,
                                     can_confirm,
                                     egui::vec2(82.0_f32, 26.0_f32),
                                 )
@@ -496,7 +499,7 @@ pub fn show_tree_dialog(
                             if subtle_button_sized(
                                 ui,
                                 theme,
-                                "Cancel",
+                                &cancel_label,
                                 true,
                                 egui::vec2(72.0_f32, 26.0_f32),
                             )
@@ -518,12 +521,15 @@ pub fn show_tree_dialog(
                     target: target.clone(),
                 };
             }
-            TreeDialogKind::NewPythonFile { parent_dir }
-            | TreeDialogKind::NewFile { parent_dir } => match validation {
+            TreeDialogKind::NewFile {
+                parent_dir,
+                file_kind,
+            } => match validation {
                 Ok(name) => {
                     action = TreeDialogAction::ConfirmCreateFile {
                         parent_dir: parent_dir.clone(),
                         name,
+                        kind: *file_kind,
                     };
                 }
                 Err(err) => state.error_text = Some(err),
@@ -552,17 +558,298 @@ pub fn show_tree_dialog(
     action
 }
 
-fn draw_h_divider(ui: &mut egui::Ui, width: f32) {
+#[allow(clippy::too_many_arguments)]
+fn render_new_file_body(
+    _ctx: &egui::Context,
+    ui: &mut egui::Ui,
+    state: &mut TreeDialogState,
+    prompt: &str,
+    display_error: Option<&str>,
+    modal_w: f32,
+    body_h: f32,
+    ui_fs: f32,
+    theme: &IdeTheme,
+    locale: &LocaleTable,
+) {
+    let mut selected_kind = match &state.kind {
+        TreeDialogKind::NewFile { file_kind, .. } => *file_kind,
+        _ => return,
+    };
+    let mut kind_changed = false;
+
+    ui.allocate_ui_with_layout(
+        egui::vec2(modal_w, body_h),
+        Layout::left_to_right(Align::Min),
+        |ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(0.0_f32, 0.0_f32);
+
+            // Left column: 4 selectable file-type options
+            let (left_bg_rect, _) =
+                ui.allocate_exact_size(egui::vec2(TYPE_COLUMN_WIDTH, body_h), Sense::hover());
+            ui.painter()
+                .rect_filled(left_bg_rect, Rounding::ZERO, theme.panel_bg);
+            let mut left_ui = ui.new_child(
+                egui::UiBuilder::new()
+                    .max_rect(left_bg_rect)
+                    .layout(Layout::top_down(Align::Min)),
+            );
+            egui::Frame::none()
+                .inner_margin(Margin::symmetric(10.0_f32, 10.0_f32))
+                .show(&mut left_ui, |ui| {
+                    ui.set_max_width(TYPE_COLUMN_WIDTH - 20.0_f32);
+                    ui.label(
+                        RichText::new(locale.get("dialog.new_file.type_heading"))
+                            .font(FontId::proportional((ui_fs - 1.5_f32).max(11.0_f32)))
+                            .strong()
+                            .color(theme.text_muted),
+                    );
+                    ui.add_space(6.0_f32);
+
+                    for &kind in NewFileKind::ALL {
+                        let is_selected = selected_kind == kind;
+                        let row_h = (ui_fs + 16.0_f32).max(30.0_f32);
+                        let (row_rect, resp) = ui.allocate_exact_size(
+                            egui::vec2(ui.available_width(), row_h),
+                            Sense::click(),
+                        );
+                        let resp = if resp.hovered() {
+                            resp.on_hover_cursor(CursorIcon::PointingHand)
+                        } else {
+                            resp
+                        };
+
+                        let fill = if is_selected {
+                            Color32::from_rgba_unmultiplied(
+                                theme.accent.r(),
+                                theme.accent.g(),
+                                theme.accent.b(),
+                                if theme.is_light { 30 } else { 44 },
+                            )
+                        } else if resp.hovered() {
+                            theme.hover_bg
+                        } else {
+                            Color32::TRANSPARENT
+                        };
+                        ui.painter()
+                            .rect_filled(row_rect, Rounding::same(6.0_f32), fill);
+                        if is_selected {
+                            let bar = Rect::from_min_max(
+                                Pos2::new(row_rect.left() + 2.0_f32, row_rect.top() + 6.0_f32),
+                                Pos2::new(row_rect.left() + 5.0_f32, row_rect.bottom() - 6.0_f32),
+                            );
+                            ui.painter()
+                                .rect_filled(bar, Rounding::same(2.0_f32), theme.accent);
+                        }
+
+                        let icon_rect = Rect::from_center_size(
+                            Pos2::new(row_rect.left() + 19.0_f32, row_rect.center().y),
+                            egui::vec2(16.0_f32, 16.0_f32),
+                        );
+                        paint_entry_icon(
+                            ui.painter(),
+                            icon_rect,
+                            file_kind_icon(kind),
+                            theme,
+                            false,
+                        );
+
+                        ui.painter().text(
+                            Pos2::new(row_rect.left() + 34.0_f32, row_rect.center().y),
+                            egui::Align2::LEFT_CENTER,
+                            locale.get(kind.locale_key()),
+                            FontId::proportional((ui_fs - 0.8_f32).max(12.0_f32)),
+                            if is_selected {
+                                theme.text_primary
+                            } else {
+                                theme.text_muted
+                            },
+                        );
+
+                        if resp.clicked() && !is_selected {
+                            selected_kind = kind;
+                            kind_changed = true;
+                        }
+                        ui.add_space(4.0_f32);
+                    }
+                });
+
+            // Vertical divider
+            let (vdiv_rect, _) =
+                ui.allocate_exact_size(egui::vec2(DIVIDER_THICKNESS, body_h), Sense::hover());
+            ui.painter()
+                .rect_filled(vdiv_rect, Rounding::ZERO, theme.divider);
+
+            // Right column: target path, filename input, live preview, inline validation
+            let right_w = (modal_w - TYPE_COLUMN_WIDTH - DIVIDER_THICKNESS).max(200.0_f32);
+            let (right_rect, _) =
+                ui.allocate_exact_size(egui::vec2(right_w, body_h), Sense::hover());
+            let mut right_ui = ui.new_child(
+                egui::UiBuilder::new()
+                    .max_rect(right_rect)
+                    .layout(Layout::top_down(Align::Min)),
+            );
+            egui::Frame::none()
+                .inner_margin(Margin::symmetric(16.0_f32, 14.0_f32))
+                .show(&mut right_ui, |ui| {
+                    ui.set_max_width(right_w - 32.0_f32);
+                    ui.spacing_mut().item_spacing.y = 8.0_f32;
+
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(prompt)
+                                .font(FontId::proportional((ui_fs - 1.2_f32).max(11.5_f32)))
+                                .color(theme.text_muted),
+                        )
+                        .wrap(),
+                    );
+
+                    ui.label(
+                        RichText::new(locale.get("dialog.new_file.name_label"))
+                            .font(FontId::proportional((ui_fs - 0.5_f32).max(12.0_f32)))
+                            .strong()
+                            .color(theme.text_primary),
+                    );
+
+                    let input_id = Id::new("pyrust_tree_dialog_input");
+                    let has_error = display_error.is_some();
+                    let is_focused = ui.memory(|m| m.has_focus(input_id));
+                    let input_stroke = if has_error {
+                        Stroke::new(1.0_f32, ERROR_COLOR)
+                    } else if is_focused {
+                        Stroke::new(1.2_f32, theme.accent)
+                    } else {
+                        Stroke::new(1.0_f32, theme.border)
+                    };
+                    let out = egui::Frame::none()
+                        .fill(theme.input_bg)
+                        .stroke(input_stroke)
+                        .rounding(Rounding::same(5.0_f32))
+                        .inner_margin(Margin::symmetric(9.0_f32, 6.0_f32))
+                        .show(ui, |ui| {
+                            egui::TextEdit::singleline(&mut state.input)
+                                .id(input_id)
+                                .frame(false)
+                                .hint_text(locale.get(selected_kind.hint_locale_key()))
+                                .desired_width(f32::INFINITY)
+                                .show(ui)
+                        })
+                        .inner;
+
+                    if out.response.changed() {
+                        state.error_text = None;
+                    }
+                    if state.focus_input || kind_changed {
+                        ui.memory_mut(|m| m.request_focus(input_id));
+                        state.focus_input = false;
+                    }
+
+                    // Live preview of final filename
+                    let preview_name = resolve_new_file_name(&state.input, selected_kind);
+                    if !preview_name.is_empty() {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0_f32;
+                            ui.label(
+                                RichText::new(locale.get("dialog.new_file.preview"))
+                                    .font(FontId::proportional((ui_fs - 1.2_f32).max(11.5_f32)))
+                                    .color(theme.text_muted),
+                            );
+                            egui::Frame::none()
+                                .fill(theme.panel_bg)
+                                .stroke(Stroke::new(1.0_f32, theme.divider))
+                                .rounding(Rounding::same(4.0_f32))
+                                .inner_margin(Margin::symmetric(6.0_f32, 1.5_f32))
+                                .show(ui, |ui| {
+                                    ui.label(
+                                        RichText::new(&preview_name)
+                                            .font(FontId::monospace(
+                                                (ui_fs - 1.2_f32).max(11.5_f32),
+                                            ))
+                                            .color(if has_error {
+                                                ERROR_COLOR
+                                            } else {
+                                                theme.text_primary
+                                            }),
+                                    );
+                                });
+                        });
+                    }
+
+                    if let Some(err) = display_error {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(err)
+                                    .font(FontId::proportional((ui_fs - 1.2_f32).max(11.5_f32)))
+                                    .color(ERROR_COLOR),
+                            )
+                            .wrap(),
+                        );
+                    }
+                });
+        },
+    );
+
+    if kind_changed {
+        if let TreeDialogKind::NewFile { file_kind, .. } = &mut state.kind {
+            *file_kind = selected_kind;
+        }
+        state.error_text = None;
+    }
+}
+
+fn draw_h_divider(ui: &mut egui::Ui, width: f32, theme: &IdeTheme) {
     let (rect, _) = ui.allocate_exact_size(egui::vec2(width, DIVIDER_THICKNESS), Sense::hover());
-    ui.painter().rect_filled(rect, Rounding::ZERO, DIVIDER_COLOR);
+    ui.painter()
+        .rect_filled(rect, Rounding::ZERO, theme.divider);
 }
 
 fn short_dir_label(dir: &Path) -> String {
     let s = dir.display().to_string();
-    if s.chars().count() > 54 {
-        let tail: String = s.chars().rev().take(51).collect::<Vec<_>>().into_iter().rev().collect();
+    if s.chars().count() > 42 {
+        let tail: String = s
+            .chars()
+            .rev()
+            .take(39)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect();
         format!("...{tail}")
     } else {
         s
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ide_editor::NotebookDocument;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn created_notebook_matches_ide_editor_schema_and_opens_cleanly() {
+        assert_eq!(
+            ide_core::minimal_notebook_json(),
+            ide_editor::minimal_notebook_json()
+        );
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "pyrust_nb_dialog_{}_{nonce}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = ide_core::create_new_file(&dir, "demo", NewFileKind::Notebook)
+            .expect("create notebook file");
+        let nb = NotebookDocument::from_file(path).expect("open created notebook");
+        assert_eq!(nb.cells.len(), 1);
+        assert_eq!(nb.cells[0].kind, ide_editor::CellKind::Code);
+        assert!(nb.cells[0].outputs.is_empty());
+        assert_eq!(nb.cells[0].execution_count, None);
+        assert!(nb.cells[0].doc.is_python());
+        assert_eq!(nb.cells[0].doc.to_string_content(), "");
+        assert!(!nb.is_dirty());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

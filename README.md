@@ -5,7 +5,7 @@ PyRust IDE is a lightweight, native Python IDE written in Rust (`eframe` / `egui
 ## Key Features
 
 - **Virtualized Code Editor:** Custom `ropey` + `tree-sitter-python` editor with incremental parsing, pixel-accurate `Galley` layout, code folding, auto-indent, undo/redo coalescing, and Git gutter diffs.
-- **Python Intelligence & Cold World Indexing:** Pure-Rust 3-layer diagnostics (`E001`, `E101`-`E104`, `F821`, `E201`-`E203`, `W101`, `W201`-`W206`, `# noqa`), autocomplete, Go to Definition, and disk-backed `rkyv` + `memmap2` stdlib/package shards.
+- **Python Intelligence & Cold World Indexing:** Pure-Rust 3-layer diagnostics (`E001`, `E101`-`E104`, `F821`, `E201`-`E203`, `W101`, `W201`-`W206`, `# noqa`), autocomplete, Go to Definition, disk-backed `rkyv` + `memmap2` stdlib/package shards, and optional auto-detected **[Pyrefly](https://pyrefly.org/)** LSP integration (`pyrefly lsp`) with seamless built-in fallback.
 - **Project Explorer & Quick Open (`Ctrl+P`):** Lazy-loaded project tree with vector/SVG icon pack support, New File/Folder, Rename, Delete, Cut/Copy/Paste, drag-and-drop move, and fuzzy file/symbol/outline navigation.
 - **Pure-Rust Search & Replace (`Ctrl+Shift+F` / `Ctrl+Shift+R`):** Powered by `ripgrep`'s `ignore` and `grep-*` library crates (no external `rg` binary required).
 - **Integrated Git (`gix` + CLI):** Pure-Rust status, diff, log, gutter bars, stage/unstage, commit, stash, branch workflows, and optional `gh` publish modal.
@@ -54,6 +54,11 @@ cargo run -p ide-ui --manifest-path pyrust-ide\Cargo.toml
 - `ide-terminal` — Embedded interactive PTY terminal (`portable-pty` + `vt100`)
 - `ide-ui` — `eframe` / `egui` / `egui_dock` desktop shell (`pyrust.exe`)
 
+## Acknowledgements & Credits
+
+- **[Pyrefly](https://pyrefly.org/)** ([GitHub](https://github.com/facebook/pyrefly)) by Meta Platforms, Inc. and affiliates — optional MIT-licensed Python type checker and LSP backend (`pip install pyrefly`). PyRust IDE auto-detects `pyrefly` and falls back to its built-in `ide-python` engine when not installed.
+- **[Copy for AI (Copy4AI)](https://github.com/LeonKohli/copy4ai)** by Leon Kohli — inspiration for PyRust IDE's native Rust **Copy for AI** Project Explorer workflow (original project licensed under GNU GPL v3.0; MIT up to v2.0.0). PyRust IDE implements this feature cleanly from scratch in Rust (`ide-core/src/copy4ai.rs`) using `ignore` (MIT / Unlicense) without copying GPL-3.0 source code.
+
 ## Third-Party Licenses
 
-See [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md) for attributions and licenses covering core Rust dependencies, the optional downloadable `Vazirmatn` font, and user-imported icon packs.
+See [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md) for attributions and licenses covering core Rust dependencies, the optional downloadable `Vazirmatn` font, feature acknowledgements, and user-imported icon packs.

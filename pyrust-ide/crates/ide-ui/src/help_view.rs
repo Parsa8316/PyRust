@@ -5,7 +5,8 @@ use crate::welcome_view::paint_pyrust_emblem;
 use egui::{Align, Color32, FontId, Id, Key, Layout, Margin, Order, Rect, RichText, Rounding, Sense, Stroke};
 use ide_core::{
     IconPackMeta, APP_NAME, APP_VERSION, AUTHOR_GITHUB_HANDLE, AUTHOR_GITHUB_URL, AUTHOR_NAME,
-    PROJECT_GITHUB_URL,
+    COPY4AI_AUTHOR, COPY4AI_LICENSE_SUMMARY, COPY4AI_NAME, COPY4AI_URL, PROJECT_GITHUB_URL,
+    PYREFLY_AUTHOR, PYREFLY_LICENSE_SUMMARY, PYREFLY_NAME, PYREFLY_REPO_URL, PYREFLY_URL,
 };
 
 pub struct PanelsHelpState {
@@ -503,6 +504,117 @@ pub fn show_about_licenses_modal(
                                                     .wrap(),
                                                 );
                                             }
+
+                                            ui.add_space(12.0_f32);
+                                            ui.label(
+                                                RichText::new("Feature Acknowledgements")
+                                                    .strong()
+                                                    .color(theme.accent),
+                                            );
+                                            ui.add_space(3.0_f32);
+                                            egui::Frame::none()
+                                                .fill(theme.panel_bg)
+                                                .stroke(Stroke::new(1.0_f32, theme.divider))
+                                                .rounding(Rounding::same(5.0_f32))
+                                                .inner_margin(Margin::same(10.0_f32))
+                                                .show(ui, |ui| {
+                                                    ui.set_width(
+                                                        (content_w - 28.0_f32).max(160.0_f32),
+                                                    );
+                                                    ui.label(
+                                                        RichText::new(format!(
+                                                            "{COPY4AI_NAME} — by {COPY4AI_AUTHOR}"
+                                                        ))
+                                                        .strong()
+                                                        .color(theme.text_primary),
+                                                    );
+                                                    ui.add(
+                                                        egui::Label::new(
+                                                            RichText::new(format!(
+                                                                "Workflow inspiration for PyRust's clean-room native Rust \"Copy for AI\" command. Original project license: {COPY4AI_LICENSE_SUMMARY}. No GPL source code is copied."
+                                                            ))
+                                                            .color(theme.text_muted),
+                                                        )
+                                                        .wrap(),
+                                                    );
+                                                    ui.add_space(4.0_f32);
+                                                    if ui
+                                                        .link(
+                                                            RichText::new(COPY4AI_URL)
+                                                                .font(FontId::monospace(
+                                                                    (ui_fs - 1.0_f32).max(11.5_f32),
+                                                                ))
+                                                                .color(theme.accent),
+                                                        )
+                                                        .clicked()
+                                                    {
+                                                        action = AboutLicensesAction::OpenUrl(
+                                                            COPY4AI_URL.to_owned(),
+                                                        );
+                                                    }
+                                                });
+
+                                            ui.add_space(6.0_f32);
+                                            egui::Frame::none()
+                                                .fill(theme.panel_bg)
+                                                .stroke(Stroke::new(1.0_f32, theme.divider))
+                                                .rounding(Rounding::same(5.0_f32))
+                                                .inner_margin(Margin::same(10.0_f32))
+                                                .show(ui, |ui| {
+                                                    ui.set_width(
+                                                        (content_w - 28.0_f32).max(160.0_f32),
+                                                    );
+                                                    ui.label(
+                                                        RichText::new(format!(
+                                                            "{PYREFLY_NAME} — by {PYREFLY_AUTHOR}"
+                                                        ))
+                                                        .strong()
+                                                        .color(theme.text_primary),
+                                                    );
+                                                    ui.add(
+                                                        egui::Label::new(
+                                                            RichText::new(format!(
+                                                                "Optional auto-detected external Python LSP backend (type checking, completions, diagnostics, Go to Definition). License: {PYREFLY_LICENSE_SUMMARY}. Not bundled; falls back to built-in ide-python."
+                                                            ))
+                                                            .color(theme.text_muted),
+                                                        )
+                                                        .wrap(),
+                                                    );
+                                                    ui.add_space(4.0_f32);
+                                                    ui.horizontal_wrapped(|ui| {
+                                                        ui.spacing_mut().item_spacing.x = 12.0_f32;
+                                                        if ui
+                                                            .link(
+                                                                RichText::new(PYREFLY_URL)
+                                                                    .font(FontId::monospace(
+                                                                        (ui_fs - 1.0_f32)
+                                                                            .max(11.5_f32),
+                                                                    ))
+                                                                    .color(theme.accent),
+                                                            )
+                                                            .clicked()
+                                                        {
+                                                            action = AboutLicensesAction::OpenUrl(
+                                                                PYREFLY_URL.to_owned(),
+                                                            );
+                                                        }
+                                                        if ui
+                                                            .link(
+                                                                RichText::new(PYREFLY_REPO_URL)
+                                                                    .font(FontId::monospace(
+                                                                        (ui_fs - 1.0_f32)
+                                                                            .max(11.5_f32),
+                                                                    ))
+                                                                    .color(theme.accent),
+                                                            )
+                                                            .clicked()
+                                                        {
+                                                            action = AboutLicensesAction::OpenUrl(
+                                                                PYREFLY_REPO_URL.to_owned(),
+                                                            );
+                                                        }
+                                                    });
+                                                });
 
                                             ui.add_space(12.0_f32);
                                             ui.label(

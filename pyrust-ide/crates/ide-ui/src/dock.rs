@@ -1035,6 +1035,7 @@ impl TabViewer for IdeTabViewer<'_> {
                     self.active_file_path,
                     self.git_tree_decorations,
                     self.icon_cache,
+                    self.locale,
                     self.file_label_display,
                     self.theme,
                     self.modal_open,
@@ -1109,6 +1110,7 @@ impl TabViewer for IdeTabViewer<'_> {
                             self.find_bar,
                             &self.editor_config,
                             self.theme,
+                            self.locale,
                         ),
                         OpenDocument::Notebook(nb_doc) => {
                             let kernel_alive = self.active_kernels.contains(doc_id);

@@ -1,4 +1,5 @@
 pub mod about;
+pub mod copy4ai;
 pub mod fs_ops;
 pub mod fuzzy;
 pub mod git;
@@ -8,11 +9,21 @@ pub mod settings;
 pub mod updates;
 pub use about::{
     APP_NAME, APP_VERSION, AUTHOR_GITHUB_HANDLE, AUTHOR_GITHUB_URL, AUTHOR_NAME,
-    GITHUB_RELEASES_API_URL, PROJECT_GITHUB_URL,
+    COPY4AI_AUTHOR, COPY4AI_LICENSE_SUMMARY, COPY4AI_NAME, COPY4AI_URL, GITHUB_RELEASES_API_URL,
+    PROJECT_GITHUB_URL, PYREFLY_AUTHOR, PYREFLY_LICENSE_SUMMARY, PYREFLY_NAME, PYREFLY_REPO_URL,
+    PYREFLY_URL,
+};
+pub use copy4ai::{
+    build_copy4ai_payload, estimate_tokens, format_thousands, language_tag_for_path,
+    markdown_fence_for, Copy4AiError, Copy4AiOptions, Copy4AiResult,
+    DEFAULT_COPY4AI_MAX_FILE_BYTES, DEFAULT_COPY4AI_MAX_TOTAL_BYTES,
+    DEFAULT_COPY4AI_MAX_TREE_DEPTH,
 };
 pub use fs_ops::{
-    copy_entry, create_file, create_folder, delete_entry, format_windows_explorer_select_arg,
-    is_same_or_descendant, move_entry, rename_entry, reveal_in_file_manager, validate_entry_name,
+    copy_entry, create_file, create_file_with_contents, create_folder, create_new_file,
+    delete_entry, format_windows_explorer_select_arg, is_same_or_descendant, minimal_notebook_json,
+    move_entry, rename_entry, resolve_new_file_name, reveal_in_file_manager, validate_entry_name,
+    NewFileKind,
 };
 pub use fuzzy::{fuzzy_match, FuzzyMatch};
 pub use i18n::{builtin_persian_locale_json, tr, LocaleTable, UiLanguage};
@@ -29,8 +40,9 @@ pub use settings::{
     config_dir, load_session, load_session_from_path, load_settings, load_settings_from_path,
     save_session, save_session_to_path, save_settings, save_settings_to_path, session_path,
     settings_path, AutoSaveMode, FileLabelDisplayMode, IdeSession, IdeSettings,
-    NotificationAutoDismiss, ThemeId, WelcomeTabMode, WorkspaceSession, MAX_RECENT_WORKSPACES,
-    MAX_SESSION_OPEN_FILES, MAX_WORKSPACE_SESSIONS,
+    NotificationAutoDismiss, ThemeId, WelcomeTabMode, WorkspaceSession, DEFAULT_SCROLL_SPEED,
+    MAX_RECENT_WORKSPACES, MAX_SCROLL_SPEED, MAX_SESSION_OPEN_FILES, MAX_WORKSPACE_SESSIONS,
+    MIN_SCROLL_SPEED,
 };
 pub use updates::{
     check_latest_release_async, is_newer_version, parse_latest_release_json, parse_semver,
@@ -88,6 +100,29 @@ pub struct CompletionItem {
     pub label: String,
     pub kind: CompletionKind,
     pub detail: Option<String>,
+    pub insert_text: Option<String>,
+    pub documentation: Option<String>,
+}
+
+impl CompletionItem {
+    pub fn simple(label: String, kind: CompletionKind, detail: Option<String>) -> Self {
+        Self {
+            label,
+            kind,
+            detail,
+            insert_text: None,
+            documentation: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PyreflyStatus {
+    Disabled,
+    NotFound,
+    Starting { path: PathBuf },
+    Active { path: PathBuf },
+    Failed { path: Option<PathBuf>, reason: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -159,6 +194,10 @@ pub struct QuickOpenItem {
 pub enum BackendCommand {
     OpenWorkspace(PathBuf),
     SetInterpreter(InterpreterEnv),
+    ConfigurePyrefly {
+        enabled: bool,
+        custom_path: Option<String>,
+    },
     OpenDocument {
         doc_id: u64,
         path: Option<PathBuf>,
@@ -216,6 +255,7 @@ pub enum BackendEvent {
         total: usize,
         current_pkg: String,
     },
+    PyreflyStatusChanged(PyreflyStatus),
     DiagnosticsUpdated {
         doc_id: u64,
         version: u64,

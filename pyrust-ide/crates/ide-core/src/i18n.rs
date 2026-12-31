@@ -98,6 +98,12 @@ const DICTIONARY: &[(&str, &str, &str)] = &[
     ("settings.title", "Settings", "تنظیمات"),
     ("settings.cat.appearance", "Appearance & Theme", "ظاهر و پوسته"),
     ("settings.cat.editor", "Editor", "ویرایشگر"),
+    ("settings.editor.scroll_speed", "Scroll speed", "سرعت اسکرول"),
+    (
+        "settings.editor.scroll_speed_desc",
+        "Multiplier for mouse wheel and trackpad scrolling in the editor.",
+        "ضریب سرعت اسکرول ماوس و ترک‌پد در ویرایشگر.",
+    ),
     ("settings.cat.python_tools", "Python & Tools", "پایتون و ابزارها"),
     ("settings.cat.language_packs", "Language & Packs", "زبان و بسته‌ها"),
     ("settings.cat.notifications", "Notifications", "اعلان‌ها"),
@@ -148,6 +154,87 @@ const DICTIONARY: &[(&str, &str, &str)] = &[
     ("btn.delete", "Delete", "حذف"),
     ("btn.close", "Close", "بستن"),
     ("btn.got_it", "Got it", "متوجه شدم"),
+    // New File dialog
+    ("dialog.new_file.title", "New File", "فایل جدید"),
+    ("dialog.new_file.type_heading", "File type", "نوع فایل"),
+    ("dialog.new_file.type.python", "Python (.py)", "پایتون (.py)"),
+    ("dialog.new_file.type.notebook", "Notebook (.ipynb)", "نوت‌بوک (.ipynb)"),
+    ("dialog.new_file.type.text", "Text (.txt)", "متن (.txt)"),
+    ("dialog.new_file.type.custom", "Custom", "سفارشی"),
+    ("dialog.new_file.name_label", "File name", "نام فایل"),
+    ("dialog.new_file.preview", "Will create:", "ایجاد خواهد شد:"),
+    (
+        "dialog.new_file.hint.python",
+        "module_name (.py added automatically)",
+        "نام فایل (.py خودکار اضافه می‌شود)",
+    ),
+    (
+        "dialog.new_file.hint.notebook",
+        "notebook_name (.ipynb added automatically)",
+        "نام نوت‌بوک (.ipynb خودکار اضافه می‌شود)",
+    ),
+    (
+        "dialog.new_file.hint.text",
+        "notes (.txt added automatically)",
+        "نام فایل (.txt خودکار اضافه می‌شود)",
+    ),
+    (
+        "dialog.new_file.hint.custom",
+        "filename.ext (e.g. config.json, README.md, .env)",
+        "filename.ext (مثال: config.json, .env)",
+    ),
+    ("dialog.new_file.create", "Create", "ایجاد"),
+    ("dialog.new_file.cancel", "Cancel", "انصراف"),
+    // Editor context menu
+    ("editor.menu.cut", "Cut", "برش"),
+    ("editor.menu.copy", "Copy", "کپی"),
+    ("editor.menu.paste", "Paste", "چسباندن"),
+    ("editor.menu.select_all", "Select All", "انتخاب همه"),
+    ("editor.menu.collapse_all", "Collapse All", "جمع‌کردن همه"),
+    ("editor.menu.expand_all", "Expand All", "بازکردن همه"),
+    ("editor.menu.toggle_fold", "Toggle Fold at Line", "تغییر وضعیت جمع‌شدگی خط"),
+    ("editor.menu.fold_line", "Fold at Line", "جمع‌کردن خط"),
+    ("editor.menu.unfold_line", "Expand at Line", "بازکردن خط"),
+    // Project Tree & Copy for AI
+    ("tree.menu.copy_for_ai", "Copy for AI", "کپی برای هوش مصنوعی"),
+    ("copy4ai.toast.title", "Copied for AI", "برای هوش مصنوعی کپی شد"),
+    ("copy4ai.toast.warn_title", "Copy for AI", "کپی برای هوش مصنوعی"),
+    ("copy4ai.toast.working", "Preparing files for AI...", "در حال آماده‌سازی فایل‌ها برای هوش مصنوعی..."),
+    // Pyrefly LSP Settings
+    ("settings.pyrefly.title", "Pyrefly Language Server (LSP)", "سرور زبان Pyrefly (LSP)"),
+    (
+        "settings.pyrefly.subtitle",
+        "Optional native Rust Python type checker & LSP by Meta. Automatically falls back to the built-in analyzer when unavailable.",
+        "تحلیلگر تایپ و سرور زبان اختیاری Pyrefly (ساخته Meta). در صورت نبود، از موتور داخلی استفاده می‌شود.",
+    ),
+    ("settings.pyrefly.enable", "Enable Pyrefly LSP (auto-detect)", "فعال‌سازی Pyrefly LSP (تشخیص خودکار)"),
+    (
+        "settings.pyrefly.enable_desc",
+        "Checks custom path, active venv, app bin folder, and system PATH.",
+        "مسیر سفارشی، محیط مجازی فعال، پوشه bin برنامه و PATH سیستم را بررسی می‌کند.",
+    ),
+    ("settings.pyrefly.path_label", "Custom pyrefly executable path", "مسیر سفارشی فایل اجرایی pyrefly"),
+    (
+        "settings.pyrefly.path_hint",
+        "Auto-detect (venv / app bin / PATH)",
+        "تشخیص خودکار (venv / پوشه bin / PATH)",
+    ),
+    ("settings.pyrefly.browse", "Browse...", "انتخاب..."),
+    ("settings.pyrefly.clear", "Clear", "پاک کردن"),
+    ("settings.pyrefly.status_active", "Active", "فعال"),
+    ("settings.pyrefly.status_starting", "Starting", "در حال راه‌اندازی"),
+    (
+        "settings.pyrefly.status_not_found",
+        "Not found (using built-in engine)",
+        "یافت نشد (استفاده از موتور داخلی)",
+    ),
+    (
+        "settings.pyrefly.status_disabled",
+        "Disabled (using built-in engine)",
+        "غیرفعال (استفاده از موتور داخلی)",
+    ),
+    ("settings.pyrefly.status_failed", "Failed (using built-in engine)", "خطا (استفاده از موتور داخلی)"),
+    ("settings.pyrefly.install_hint", "Install with: pip install pyrefly", "نصب با دستور: pip install pyrefly"),
 ];
 
 /// Fast zero-allocation static lookup returning built-in English or Persian text.
@@ -248,6 +335,34 @@ mod tests {
         assert_eq!(tr(UiLanguage::Persian, "btn.commit"), "کامیت");
         assert_eq!(tr(UiLanguage::English, "settings.save_close"), "Save & Close");
         assert_eq!(tr(UiLanguage::Persian, "settings.save_close"), "ذخیره و بستن");
+        assert_eq!(tr(UiLanguage::English, "settings.editor.scroll_speed"), "Scroll speed");
+        assert_eq!(tr(UiLanguage::Persian, "settings.editor.scroll_speed"), "سرعت اسکرول");
+        assert_eq!(tr(UiLanguage::English, "dialog.new_file.type.python"), "Python (.py)");
+        assert_eq!(tr(UiLanguage::Persian, "dialog.new_file.type.python"), "پایتون (.py)");
+        assert_eq!(tr(UiLanguage::English, "dialog.new_file.type.notebook"), "Notebook (.ipynb)");
+        assert_eq!(tr(UiLanguage::Persian, "dialog.new_file.type.notebook"), "نوت‌بوک (.ipynb)");
+        assert_eq!(tr(UiLanguage::English, "dialog.new_file.type.text"), "Text (.txt)");
+        assert_eq!(tr(UiLanguage::Persian, "dialog.new_file.type.text"), "متن (.txt)");
+        assert_eq!(tr(UiLanguage::English, "dialog.new_file.type.custom"), "Custom");
+        assert_eq!(tr(UiLanguage::Persian, "dialog.new_file.type.custom"), "سفارشی");
+        assert_eq!(tr(UiLanguage::English, "editor.menu.collapse_all"), "Collapse All");
+        assert_eq!(tr(UiLanguage::Persian, "editor.menu.collapse_all"), "جمع‌کردن همه");
+        assert_eq!(tr(UiLanguage::English, "editor.menu.expand_all"), "Expand All");
+        assert_eq!(tr(UiLanguage::Persian, "editor.menu.expand_all"), "بازکردن همه");
+        assert_eq!(tr(UiLanguage::English, "editor.menu.paste"), "Paste");
+        assert_eq!(tr(UiLanguage::Persian, "editor.menu.paste"), "چسباندن");
+        assert_eq!(tr(UiLanguage::English, "tree.menu.copy_for_ai"), "Copy for AI");
+        assert_eq!(tr(UiLanguage::Persian, "tree.menu.copy_for_ai"), "کپی برای هوش مصنوعی");
+        assert_eq!(tr(UiLanguage::English, "copy4ai.toast.title"), "Copied for AI");
+        assert_eq!(tr(UiLanguage::Persian, "copy4ai.toast.title"), "برای هوش مصنوعی کپی شد");
+        assert_eq!(
+            tr(UiLanguage::English, "settings.pyrefly.enable"),
+            "Enable Pyrefly LSP (auto-detect)"
+        );
+        assert_eq!(
+            tr(UiLanguage::Persian, "settings.pyrefly.enable"),
+            "فعال‌سازی Pyrefly LSP (تشخیص خودکار)"
+        );
         assert_eq!(tr(UiLanguage::English, "nonexistent.key"), "");
     }
 

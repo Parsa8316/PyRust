@@ -270,11 +270,11 @@ fn collect_attribute_completions(
                         best,
                         RankedItem {
                             score,
-                            item: CompletionItem {
-                                label: sym.name,
-                                kind: symbol_kind_to_completion(sym.kind),
-                                detail: sym.sig_preview,
-                            },
+                            item: CompletionItem::simple(
+                                sym.name,
+                                symbol_kind_to_completion(sym.kind),
+                                sym.sig_preview,
+                            ),
                         },
                     );
                 }
@@ -294,11 +294,11 @@ fn collect_attribute_completions(
                             best,
                             RankedItem {
                                 score,
-                                item: CompletionItem {
-                                    label: entry.name,
-                                    kind: symbol_kind_to_completion(entry.kind),
-                                    detail: entry.detail,
-                                },
+                                item: CompletionItem::simple(
+                                    entry.name,
+                                    symbol_kind_to_completion(entry.kind),
+                                    entry.detail,
+                                ),
                             },
                         );
                     }
@@ -322,11 +322,11 @@ fn collect_attribute_completions(
                         best,
                         RankedItem {
                             score,
-                            item: CompletionItem {
-                                label: member.name,
-                                kind: symbol_kind_to_completion(member.kind),
-                                detail: member.sig_preview,
-                            },
+                            item: CompletionItem::simple(
+                                member.name,
+                                symbol_kind_to_completion(member.kind),
+                                member.sig_preview,
+                            ),
                         },
                     );
                 }
@@ -372,11 +372,11 @@ fn collect_attribute_completions(
                         best,
                         RankedItem {
                             score,
-                            item: CompletionItem {
-                                label: member.name,
-                                kind: symbol_kind_to_completion(member.kind),
-                                detail: member.sig_preview,
-                            },
+                            item: CompletionItem::simple(
+                                member.name,
+                                symbol_kind_to_completion(member.kind),
+                                member.sig_preview,
+                            ),
                         },
                     );
                 }
@@ -400,11 +400,11 @@ fn collect_attribute_completions(
                         best,
                         RankedItem {
                             score,
-                            item: CompletionItem {
-                                label: sym.name,
-                                kind: symbol_kind_to_completion(sym.kind),
-                                detail: sym.sig_preview.or(sym.parent_name),
-                            },
+                            item: CompletionItem::simple(
+                                sym.name,
+                                symbol_kind_to_completion(sym.kind),
+                                sym.sig_preview.or(sym.parent_name),
+                            ),
                         },
                     );
                 }
@@ -444,11 +444,11 @@ fn collect_class_members_in_doc(
                 best,
                 RankedItem {
                     score,
-                    item: CompletionItem {
-                        label: sym.name.clone(),
-                        kind: symbol_kind_to_completion(sym.kind),
-                        detail: sym.sig_preview.clone(),
-                    },
+                    item: CompletionItem::simple(
+                        sym.name.clone(),
+                        symbol_kind_to_completion(sym.kind),
+                        sym.sig_preview.clone(),
+                    ),
                 },
             );
         }
@@ -483,11 +483,11 @@ fn collect_class_members_in_doc(
                             best,
                             RankedItem {
                                 score,
-                                item: CompletionItem {
-                                    label: member.name,
-                                    kind: symbol_kind_to_completion(member.kind),
-                                    detail: member.sig_preview,
-                                },
+                                item: CompletionItem::simple(
+                                    member.name,
+                                    symbol_kind_to_completion(member.kind),
+                                    member.sig_preview,
+                                ),
                             },
                         );
                     }
@@ -524,11 +524,11 @@ fn collect_identifier_completions(
                     best,
                     RankedItem {
                         score,
-                        item: CompletionItem {
-                            label: sym.name.clone(),
-                            kind: symbol_kind_to_completion(sym.kind),
-                            detail: sym.sig_preview.clone(),
-                        },
+                        item: CompletionItem::simple(
+                            sym.name.clone(),
+                            symbol_kind_to_completion(sym.kind),
+                            sym.sig_preview.clone(),
+                        ),
                     },
                 );
             }
@@ -545,11 +545,11 @@ fn collect_identifier_completions(
                 best,
                 RankedItem {
                     score,
-                    item: CompletionItem {
-                        label: sym.name.clone(),
-                        kind: symbol_kind_to_completion(sym.kind),
-                        detail: sym.sig_preview.clone(),
-                    },
+                    item: CompletionItem::simple(
+                        sym.name.clone(),
+                        symbol_kind_to_completion(sym.kind),
+                        sym.sig_preview.clone(),
+                    ),
                 },
             );
         }
@@ -569,15 +569,15 @@ fn collect_identifier_completions(
                     best,
                     RankedItem {
                         score,
-                        item: CompletionItem {
-                            label: sym.name.clone(),
-                            kind: symbol_kind_to_completion(sym.kind),
-                            detail: sym.sig_preview.clone().or_else(|| {
+                        item: CompletionItem::simple(
+                            sym.name.clone(),
+                            symbol_kind_to_completion(sym.kind),
+                            sym.sig_preview.clone().or_else(|| {
                                 other.path.as_ref().and_then(|p| {
                                     p.file_name().map(|n| n.to_string_lossy().into_owned())
                                 })
                             }),
-                        },
+                        ),
                     },
                 );
             }
@@ -598,11 +598,11 @@ fn collect_identifier_completions(
                     best,
                     RankedItem {
                         score,
-                        item: CompletionItem {
-                            label: sym.name.clone(),
-                            kind: symbol_kind_to_completion(sym.kind),
-                            detail: sym.sig_preview.clone().or_else(|| fname.clone()),
-                        },
+                        item: CompletionItem::simple(
+                            sym.name.clone(),
+                            symbol_kind_to_completion(sym.kind),
+                            sym.sig_preview.clone().or_else(|| fname.clone()),
+                        ),
                     },
                 );
             }
@@ -622,11 +622,11 @@ fn collect_identifier_completions(
                     best,
                     RankedItem {
                         score,
-                        item: CompletionItem {
-                            label: sym.name,
-                            kind: symbol_kind_to_completion(sym.kind),
+                        item: CompletionItem::simple(
+                            sym.name,
+                            symbol_kind_to_completion(sym.kind),
                             detail,
-                        },
+                        ),
                     },
                 );
             }
@@ -647,11 +647,11 @@ fn collect_identifier_completions(
                     best,
                     RankedItem {
                         score: 360,
-                        item: CompletionItem {
-                            label: sym.name,
-                            kind: symbol_kind_to_completion(sym.kind),
+                        item: CompletionItem::simple(
+                            sym.name,
+                            symbol_kind_to_completion(sym.kind),
                             detail,
-                        },
+                        ),
                     },
                 );
             }
@@ -665,11 +665,11 @@ fn collect_identifier_completions(
                 best,
                 RankedItem {
                     score,
-                    item: CompletionItem {
-                        label: kw.to_owned(),
-                        kind: CompletionKind::Keyword,
-                        detail: Some("keyword".to_owned()),
-                    },
+                    item: CompletionItem::simple(
+                        kw.to_owned(),
+                        CompletionKind::Keyword,
+                        Some("keyword".to_owned()),
+                    ),
                 },
             );
         }
@@ -680,11 +680,11 @@ fn collect_identifier_completions(
                 best,
                 RankedItem {
                     score,
-                    item: CompletionItem {
-                        label: bi.to_owned(),
-                        kind: CompletionKind::Builtin,
-                        detail: Some("builtin".to_owned()),
-                    },
+                    item: CompletionItem::simple(
+                        bi.to_owned(),
+                        CompletionKind::Builtin,
+                        Some("builtin".to_owned()),
+                    ),
                 },
             );
         }
@@ -705,11 +705,11 @@ fn collect_identifier_completions(
                         best,
                         RankedItem {
                             score,
-                            item: CompletionItem {
-                                label: sym.name,
-                                kind: symbol_kind_to_completion(sym.kind),
+                            item: CompletionItem::simple(
+                                sym.name,
+                                symbol_kind_to_completion(sym.kind),
                                 detail,
-                            },
+                            ),
                         },
                     );
                 }
@@ -735,6 +735,7 @@ enum ImportContext {
 }
 
 fn parse_import_context(source: &str, cursor_byte: usize) -> Option<(usize, ImportContext)> {
+    let cursor_byte = snap_to_char_boundary(source, cursor_byte.min(source.len()));
     let line_start = source[..cursor_byte].rfind('\n').map_or(0, |i| i + 1);
     let line_before = &source[line_start..cursor_byte];
     let trimmed = line_before.trim_start();
@@ -747,7 +748,7 @@ fn parse_import_context(source: &str, cursor_byte: usize) -> Option<(usize, Impo
         let token = last_item.trim_start();
         let (parent, prefix, prefix_len) = split_module_prefix(token);
         return Some((
-            cursor_byte - prefix_len,
+            cursor_byte.saturating_sub(prefix_len),
             ImportContext::ImportModule { parent, prefix },
         ));
     }
@@ -761,9 +762,9 @@ fn parse_import_context(source: &str, cursor_byte: usize) -> Option<(usize, Impo
             let prefix = last_sym.trim_start().trim_start_matches('(').to_owned();
             let raw_mod = mod_part.trim();
             let relative_level = raw_mod.chars().take_while(|&c| c == '.').count();
-            let module_path = raw_mod[relative_level..].to_owned();
+            let module_path = raw_mod.trim_start_matches('.').to_owned();
             return Some((
-                cursor_byte - prefix.len(),
+                cursor_byte.saturating_sub(prefix.len()),
                 ImportContext::FromImportSymbol {
                     module_path,
                     relative_level,
@@ -813,11 +814,11 @@ fn collect_import_completions(
                             best,
                             RankedItem {
                                 score,
-                                item: CompletionItem {
-                                    label: sub,
-                                    kind: CompletionKind::Module,
-                                    detail: Some("workspace".to_owned()),
-                                },
+                                item: CompletionItem::simple(
+                                    sub,
+                                    CompletionKind::Module,
+                                    Some("workspace".to_owned()),
+                                ),
                             },
                         );
                     }
@@ -829,11 +830,11 @@ fn collect_import_completions(
                                 best,
                                 RankedItem {
                                     score,
-                                    item: CompletionItem {
-                                        label: sub,
-                                        kind: CompletionKind::Module,
-                                        detail: Some("module".to_owned()),
-                                    },
+                                    item: CompletionItem::simple(
+                                        sub,
+                                        CompletionKind::Module,
+                                        Some("module".to_owned()),
+                                    ),
                                 },
                             );
                         }
@@ -846,11 +847,11 @@ fn collect_import_completions(
                             best,
                             RankedItem {
                                 score,
-                                item: CompletionItem {
-                                    label: top,
-                                    kind: CompletionKind::Module,
-                                    detail: Some("workspace".to_owned()),
-                                },
+                                item: CompletionItem::simple(
+                                    top,
+                                    CompletionKind::Module,
+                                    Some("workspace".to_owned()),
+                                ),
                             },
                         );
                     }
@@ -862,11 +863,11 @@ fn collect_import_completions(
                                 best,
                                 RankedItem {
                                     score,
-                                    item: CompletionItem {
-                                        label: top,
-                                        kind: CompletionKind::Module,
-                                        detail: Some("package".to_owned()),
-                                    },
+                                    item: CompletionItem::simple(
+                                        top,
+                                        CompletionKind::Module,
+                                        Some("package".to_owned()),
+                                    ),
                                 },
                             );
                         }
@@ -893,11 +894,11 @@ fn collect_import_completions(
                             best,
                             RankedItem {
                                 score,
-                                item: CompletionItem {
-                                    label: sym.name,
-                                    kind: symbol_kind_to_completion(sym.kind),
-                                    detail: sym.sig_preview,
-                                },
+                                item: CompletionItem::simple(
+                                    sym.name,
+                                    symbol_kind_to_completion(sym.kind),
+                                    sym.sig_preview,
+                                ),
                             },
                         );
                     }
@@ -910,11 +911,11 @@ fn collect_import_completions(
                             best,
                             RankedItem {
                                 score,
-                                item: CompletionItem {
-                                    label: sub,
-                                    kind: CompletionKind::Module,
-                                    detail: Some("submodule".to_owned()),
-                                },
+                                item: CompletionItem::simple(
+                                    sub,
+                                    CompletionKind::Module,
+                                    Some("submodule".to_owned()),
+                                ),
                             },
                         );
                     }
@@ -926,11 +927,11 @@ fn collect_import_completions(
                             best,
                             RankedItem {
                                 score,
-                                item: CompletionItem {
-                                    label: entry.name,
-                                    kind: symbol_kind_to_completion(entry.kind),
-                                    detail: entry.detail,
-                                },
+                                item: CompletionItem::simple(
+                                    entry.name,
+                                    symbol_kind_to_completion(entry.kind),
+                                    entry.detail,
+                                ),
                             },
                         );
                     }
@@ -1000,7 +1001,8 @@ fn symbol_kind_to_completion(kind: SymbolKind) -> CompletionKind {
 }
 
 /// Parses `(prefix_start_byte, prefix, optional_dot_receiver)` immediately before `cursor_byte`.
-fn parse_completion_context(source: &str, cursor_byte: usize) -> (usize, String, Option<String>) {
+pub(crate) fn parse_completion_context(source: &str, cursor_byte: usize) -> (usize, String, Option<String>) {
+    let cursor_byte = snap_to_char_boundary(source, cursor_byte.min(source.len()));
     let before = &source[..cursor_byte];
     let prefix_start = before
         .char_indices()
@@ -1033,7 +1035,7 @@ fn is_ident_char(ch: char) -> bool {
     ch.is_alphanumeric() || ch == '_'
 }
 
-fn snap_to_char_boundary(s: &str, mut byte_idx: usize) -> usize {
+pub(crate) fn snap_to_char_boundary(s: &str, mut byte_idx: usize) -> usize {
     while byte_idx > 0 && !s.is_char_boundary(byte_idx) {
         byte_idx -= 1;
     }

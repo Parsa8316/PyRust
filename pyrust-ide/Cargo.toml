@@ -27,6 +27,7 @@ eframe = { version = "0.29", default-features = false, features = [
 ] }
 egui = "0.29"
 egui_dock = "0.14"
+raw-window-handle = "0.6"
 
 # هسته ادیتور و همزمانی
 ropey = "1.6"

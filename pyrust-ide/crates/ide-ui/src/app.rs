@@ -42,6 +42,10 @@ use crate::terminal_view::TerminalManager;
 use crate::theme::{
     apply_editor_font, apply_theme_to_egui, discover_system_coding_fonts, DiscoveredFont, IdeTheme,
 };
+#[cfg(target_os = "windows")]
+use crate::theme::{apply_windows_title_bar_theme, title_bar_theme_key, TitleBarThemeKey};
+#[cfg(target_os = "windows")]
+use raw_window_handle::HasWindowHandle;
 use crate::tree_dialog::{show_tree_dialog, TreeDialogAction, TreeDialogState};
 use crate::ui_kit::{danger_button, ghost_button_colored, subtle_button_sized};
 use crate::welcome_view::WelcomeAction;
@@ -49,16 +53,17 @@ use crossbeam_channel::{Receiver, Sender};
 use egui::{Color32, RichText};
 use egui_dock::{DockArea, DockState, Style};
 use ide_core::{
-    check_latest_release_async, config_dir, copy_entry, create_file, create_folder,
-    delete_custom_font, delete_custom_theme, delete_entry, delete_icon_pack,
-    download_persian_pack, export_theme_json, import_font_file, import_icon_pack_folder,
-    import_icon_pack_zip, is_same_or_descendant, list_custom_fonts, list_custom_themes,
-    list_icon_packs, load_session, load_settings, locales_dir, move_entry, packs_dir,
-    rename_entry, reveal_in_file_manager, save_session, save_settings, validate_and_import_theme,
-    AutoSaveMode, BackendCommand, BackendEvent, CustomFontInfo, CustomThemeFile,
+    build_copy4ai_payload, check_latest_release_async, config_dir, copy_entry, create_folder,
+    create_new_file, delete_custom_font, delete_custom_theme, delete_entry, delete_icon_pack,
+    download_persian_pack, export_theme_json, format_thousands, import_font_file,
+    import_icon_pack_folder, import_icon_pack_zip, is_same_or_descendant, list_custom_fonts,
+    list_custom_themes, list_icon_packs, load_session, load_settings, locales_dir, move_entry,
+    packs_dir, rename_entry, reveal_in_file_manager, save_session, save_settings,
+    validate_and_import_theme, AutoSaveMode, BackendCommand, BackendEvent, CompletionList,
+    Copy4AiError, Copy4AiOptions, Copy4AiResult, CustomFontInfo, CustomThemeFile,
     DefinitionLocation, Diagnostic, GitChangeKind, GitCommand, GitEvent, GitSnapshot,
     GutterDiffMark, IconPackMeta, IdeSession, IdeSettings, InterpreterEnv, LocaleTable,
-    PersianPackResult, QuickOpenMode, UiLanguage, UpdateCheckResult, WelcomeTabMode,
+    PersianPackResult, PyreflyStatus, QuickOpenMode, UiLanguage, UpdateCheckResult, WelcomeTabMode,
     WorkspaceSession, APP_VERSION, GITHUB_RELEASES_API_URL, PROJECT_GITHUB_URL,
 };
 use ide_debug::{
@@ -70,7 +75,11 @@ use ide_index::{
     default_cold_cache_dir, discover_installed_packages, load_or_build_package_shard,
     load_or_build_stdlib_shard, normalize_root_string, MappedShard, PackageKey,
 };
-use ide_python::{extract_cold_file_symbols, scan_workspace_imported_packages, AnalysisHost};
+use ide_python::{
+    discover_pyrefly, extract_cold_file_symbols, filter_and_rank_completions,
+    parse_publish_diagnostics, scan_workspace_imported_packages, AnalysisHost, PyreflyClient,
+    PyreflyDiscovery, PyreflyEvent,
+};
 use ide_runtime::{
     base_interpreters, check_outdated_packages_async, create_project_async, create_venv_async,
     detect_run_configs, detect_uv_executable, discover_interpreters_async, inspect_interpreter,
@@ -94,6 +103,9 @@ const MAX_TERMINAL_LINES: usize = 3_000;
 const MAX_RECENT_FILES: usize = 32;
 const MAX_VENV_TIER2_PACKAGES: usize = 150;
 const EDIT_DEBOUNCE_MS: u64 = 180;
+const PYREFLY_COMPLETION_TIMEOUT: Duration = Duration::from_millis(300);
+const PYREFLY_GOTO_TIMEOUT: Duration = Duration::from_millis(500);
+const MAX_PYREFLY_COMPLETIONS: usize = 50;
 
 pub struct PyRustApp {
     dock_state: DockState<IdeTab>,
@@ -132,6 +144,8 @@ pub struct PyRustApp {
     settings: IdeSettings,
     session: IdeSession,
     theme: IdeTheme,
+    #[cfg(target_os = "windows")]
+    last_applied_title_bar: Option<TitleBarThemeKey>,
     available_fonts: Vec<DiscoveredFont>,
     custom_themes: Vec<CustomThemeFile>,
     custom_fonts: Vec<CustomFontInfo>,
@@ -142,10 +156,14 @@ pub struct PyRustApp {
     applied_persian_fallback: bool,
     applied_ui_language: UiLanguage,
     applied_welcome_mode: WelcomeTabMode,
+    applied_enable_pyrefly: bool,
+    applied_pyrefly_path: Option<String>,
+    pyrefly_status: PyreflyStatus,
     pack_feedback: Option<(bool, String)>,
     persian_download_running: bool,
     persian_download_status: Option<String>,
     persian_rx: Option<Receiver<Result<PersianPackResult, String>>>,
+    copy4ai_rx: Option<Receiver<Result<Copy4AiResult, Copy4AiError>>>,
     notifications: NotificationManager,
     update_rx: Option<Receiver<UpdateCheckResult>>,
     checking_updates: bool,
@@ -191,6 +209,8 @@ pub struct PyRustApp {
     terminal_manager: TerminalManager,
     cmd_tx: Sender<BackendCommand>,
     event_rx: Receiver<BackendEvent>,
+    backend_thread: Option<thread::JoinHandle<()>>,
+    backend_disconnected: bool,
     runtime_tx: Sender<RuntimeEvent>,
     runtime_rx: Receiver<RuntimeEvent>,
     repaint: RepaintFn,
@@ -224,6 +244,8 @@ impl PyRustApp {
         icon_cache.sync_pack(active_pack, theme.is_light);
 
         apply_theme_to_egui(&cc.egui_ctx, &theme, settings.ui_font_size);
+        #[cfg(target_os = "windows")]
+        let last_applied_title_bar = apply_windows_title_bar_theme(cc.window_handle(), &theme);
         // Reserve Ctrl+= / Ctrl++ / Ctrl+- / Ctrl+0 for editor font zoom instead of scaling all chrome.
         cc.egui_ctx.options_mut(|o| o.zoom_with_keyboard = false);
         apply_editor_font(
@@ -237,6 +259,17 @@ impl PyRustApp {
         let applied_persian_fallback = settings.persian_font_enabled;
         let applied_ui_language = settings.ui_language;
         let applied_welcome_mode = settings.welcome_tab_mode;
+        let applied_enable_pyrefly = settings.enable_pyrefly;
+        let applied_pyrefly_path = settings.pyrefly_path.clone();
+        let initial_pyrefly_status = if !settings.enable_pyrefly {
+            PyreflyStatus::Disabled
+        } else if let Some(ref custom) = settings.pyrefly_path {
+            PyreflyStatus::Starting {
+                path: PathBuf::from(custom),
+            }
+        } else {
+            PyreflyStatus::NotFound
+        };
 
         let (cmd_tx, cmd_rx) = crossbeam_channel::unbounded::<BackendCommand>();
         let (event_tx, event_rx) = crossbeam_channel::unbounded::<BackendEvent>();
@@ -244,7 +277,7 @@ impl PyRustApp {
 
         let egui_ctx = cc.egui_ctx.clone();
         let repaint: RepaintFn = Arc::new(move || egui_ctx.request_repaint());
-        spawn_backend_worker(cmd_rx, event_tx, cc.egui_ctx.clone());
+        let backend_thread = spawn_backend_worker(cmd_rx, event_tx, cc.egui_ctx.clone());
 
         let last_ws = if settings.reopen_last_workspace {
             session
@@ -288,6 +321,10 @@ impl PyRustApp {
         );
 
         let _ = cmd_tx.send(BackendCommand::OpenWorkspace(initial_dir.clone()));
+        let _ = cmd_tx.send(BackendCommand::ConfigurePyrefly {
+            enabled: settings.enable_pyrefly,
+            custom_path: settings.pyrefly_path.clone(),
+        });
 
         let git_worker = GitWorker::spawn(Arc::clone(&repaint));
         git_worker.send(GitCommand::SetWorkspace(initial_dir.clone()));
@@ -342,6 +379,9 @@ impl PyRustApp {
             applied_persian_fallback,
             applied_ui_language,
             applied_welcome_mode,
+            applied_enable_pyrefly,
+            applied_pyrefly_path,
+            pyrefly_status: initial_pyrefly_status,
             available_fonts,
             custom_themes,
             custom_fonts,
@@ -352,12 +392,15 @@ impl PyRustApp {
             persian_download_running: false,
             persian_download_status: None,
             persian_rx: None,
+            copy4ai_rx: None,
             notifications: NotificationManager::new(),
             update_rx: None,
             checking_updates: false,
             update_check_manual: false,
             update_urls: HashMap::new(),
             theme,
+            #[cfg(target_os = "windows")]
+            last_applied_title_bar,
             settings,
             session,
             next_request_id: 1,
@@ -395,6 +438,8 @@ impl PyRustApp {
             terminal_manager,
             cmd_tx,
             event_rx,
+            backend_thread,
+            backend_disconnected: false,
             runtime_tx,
             runtime_rx,
             repaint,
@@ -432,6 +477,7 @@ impl PyRustApp {
         EditorViewConfig {
             editor_font_size: self.settings.editor_font_size,
             line_height_multiplier: self.settings.line_height_multiplier,
+            scroll_speed: self.settings.scroll_speed,
             tab_size: self.settings.tab_size,
             auto_close_pairs: self.settings.auto_close_pairs,
             show_indent_guides: self.settings.show_indent_guides,
@@ -552,6 +598,97 @@ impl PyRustApp {
         }
     }
 
+    #[cfg(target_os = "windows")]
+    fn sync_windows_title_bar(&mut self, frame: &eframe::Frame) {
+        let key = title_bar_theme_key(&self.theme);
+        if self.last_applied_title_bar == Some(key) {
+            return;
+        }
+        if let Some(applied) = apply_windows_title_bar_theme(frame.window_handle(), &self.theme) {
+            self.last_applied_title_bar = Some(applied);
+        }
+    }
+
+    fn poll_copy4ai(&mut self, ctx: &egui::Context) {
+        let result = match self.copy4ai_rx.as_ref() {
+            Some(rx) => match rx.try_recv() {
+                Ok(res) => Some(res),
+                Err(crossbeam_channel::TryRecvError::Disconnected) => {
+                    self.copy4ai_rx = None;
+                    None
+                }
+                Err(crossbeam_channel::TryRecvError::Empty) => None,
+            },
+            None => None,
+        };
+        let Some(res) = result else {
+            return;
+        };
+        self.copy4ai_rx = None;
+        let is_fa = self.locale.language() == UiLanguage::Persian;
+        match res {
+            Ok(payload) => {
+                ctx.copy_text(payload.output);
+                let tokens = format_thousands(payload.estimated_tokens);
+                let files_n = payload.file_count;
+                let msg = if is_fa {
+                    let mut m = format!("{files_n} فایل (~{tokens} توکن) برای هوش مصنوعی کپی شد");
+                    if payload.truncated_by_cap {
+                        m.push_str(" (به دلیل سقف حجم محدود شد)");
+                    }
+                    m
+                } else {
+                    let file_word = if files_n == 1 { "file" } else { "files" };
+                    let mut m = format!("Copied {files_n} {file_word} (~{tokens} tokens) for AI");
+                    if payload.truncated_by_cap {
+                        m.push_str(" (truncated at size cap)");
+                    }
+                    m
+                };
+                self.status_text = msg.clone();
+                self.notifications.push(
+                    NotificationKind::Success,
+                    self.locale.get("copy4ai.toast.title").to_owned(),
+                    msg,
+                    vec![],
+                );
+            }
+            Err(err) => {
+                let msg = if is_fa {
+                    err.summary_fa()
+                } else {
+                    err.summary_en()
+                };
+                self.status_text = msg.clone();
+                self.notifications.push(
+                    NotificationKind::Warning,
+                    self.locale.get("copy4ai.toast.warn_title").to_owned(),
+                    msg,
+                    vec![],
+                );
+            }
+        }
+    }
+
+    fn start_copy_for_ai(&mut self, targets: Vec<PathBuf>) {
+        if targets.is_empty() {
+            return;
+        }
+        let ws_root = self.workspace_root.clone();
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        self.copy4ai_rx = Some(rx);
+        self.status_text = self.locale.get("copy4ai.toast.working").to_owned();
+        let repaint = Arc::clone(&self.repaint);
+        thread::Builder::new()
+            .name("ide-copy4ai".to_owned())
+            .spawn(move || {
+                let res = build_copy4ai_payload(&ws_root, &targets, &Copy4AiOptions::default());
+                let _ = tx.send(res);
+                repaint();
+            })
+            .ok();
+    }
+
     fn apply_live_settings(&mut self, ctx: &egui::Context) {
         self.theme = resolve_theme_from_settings(&self.settings, &self.custom_themes);
         apply_theme_to_egui(ctx, &self.theme, self.settings.ui_font_size);
@@ -571,6 +708,17 @@ impl PyRustApp {
         }
         if self.applied_ui_language != self.settings.ui_language {
             self.reload_locale();
+        }
+        if self.applied_enable_pyrefly != self.settings.enable_pyrefly
+            || self.applied_pyrefly_path != self.settings.pyrefly_path
+        {
+            self.applied_enable_pyrefly = self.settings.enable_pyrefly;
+            self.applied_pyrefly_path = self.settings.pyrefly_path.clone();
+            let _ = save_settings(&self.settings);
+            let _ = self.cmd_tx.send(BackendCommand::ConfigurePyrefly {
+                enabled: self.settings.enable_pyrefly,
+                custom_path: self.settings.pyrefly_path.clone(),
+            });
         }
         self.terminal_manager
             .apply_preferred_shell(&self.settings.preferred_shell);
@@ -1808,7 +1956,8 @@ impl PyRustApp {
         };
         if should_clear {
             self.autocomplete = None;
-            self.latest_completion_req += 1;
+            self.latest_completion_req = self.next_request_id;
+            self.next_request_id += 1;
         }
     }
 
@@ -1816,7 +1965,8 @@ impl PyRustApp {
         let Some(ac) = self.autocomplete.take() else {
             return;
         };
-        self.latest_completion_req += 1;
+        self.latest_completion_req = self.next_request_id;
+        self.next_request_id += 1;
         if ac.doc_id != doc_id {
             return;
         }
@@ -1828,7 +1978,11 @@ impl PyRustApp {
             if text_doc.version != ac.version {
                 return;
             }
-            text_doc.replace_byte_range(ac.replace_start_byte, ac.replace_end_byte, &item.label);
+            text_doc.replace_byte_range(
+                ac.replace_start_byte,
+                ac.replace_end_byte,
+                item.insert_text.as_deref().unwrap_or(&item.label),
+            );
             Some((
                 text_doc.path.clone(),
                 text_doc.version,
@@ -1950,7 +2104,23 @@ impl PyRustApp {
     }
 
     fn poll_events(&mut self) {
-        while let Ok(event) = self.event_rx.try_recv() {
+        loop {
+            let event = match self.event_rx.try_recv() {
+                Ok(ev) => ev,
+                Err(crossbeam_channel::TryRecvError::Empty) => break,
+                Err(crossbeam_channel::TryRecvError::Disconnected) => {
+                    if !self.backend_disconnected {
+                        self.backend_disconnected = true;
+                        let msg = "Backend worker disconnected unexpectedly".to_owned();
+                        self.status_text = msg.clone();
+                        self.pyrefly_status = PyreflyStatus::Failed {
+                            path: None,
+                            reason: msg,
+                        };
+                    }
+                    break;
+                }
+            };
             match event {
                 BackendEvent::StatusMessage(msg) => {
                     self.status_text = msg;
@@ -1970,6 +2140,9 @@ impl PyRustApp {
                     } else {
                         self.cold_index_status = None;
                     }
+                }
+                BackendEvent::PyreflyStatusChanged(status) => {
+                    self.pyrefly_status = status;
                 }
                 BackendEvent::DiagnosticsUpdated {
                     doc_id,
@@ -2624,8 +2797,9 @@ impl PyRustApp {
 }
 
 impl eframe::App for PyRustApp {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         self.poll_events();
+        self.poll_copy4ai(ctx);
 
         // Global Settings shortcut (`Ctrl+,`)
         if self.new_project.is_none()
@@ -2967,7 +3141,7 @@ impl eframe::App for PyRustApp {
 
         // Render Project Explorer modal BEFORE DockArea with strict single-area z-order safety.
         if let Some(mut td_state) = self.tree_dialog.take() {
-            let td_action = show_tree_dialog(ctx, &mut td_state, &self.theme);
+            let td_action = show_tree_dialog(ctx, &mut td_state, &self.theme, &self.locale);
             match td_action {
                 TreeDialogAction::None => {
                     self.tree_dialog = Some(td_state);
@@ -2975,8 +3149,12 @@ impl eframe::App for PyRustApp {
                 TreeDialogAction::Cancel => {
                     ctx.request_repaint();
                 }
-                TreeDialogAction::ConfirmCreateFile { parent_dir, name } => {
-                    match create_file(&parent_dir, &name) {
+                TreeDialogAction::ConfirmCreateFile {
+                    parent_dir,
+                    name,
+                    kind,
+                } => {
+                    match create_new_file(&parent_dir, &name, kind) {
                         Ok(created) => {
                             let created = normalize_path(&created);
                             self.sync_after_create_or_copy(&created, true);
@@ -3121,6 +3299,7 @@ impl eframe::App for PyRustApp {
                     .as_ref()
                     .map(|(ok, msg)| (*ok, msg.as_str())),
                 checking_updates: self.checking_updates,
+                pyrefly_status: &self.pyrefly_status,
             };
             let sm_action = show_settings_modal(
                 ctx,
@@ -3154,8 +3333,13 @@ impl eframe::App for PyRustApp {
                     ctx.request_repaint();
                 }
                 SettingsModalAction::CancelRestore => {
+                    let pyrefly_changed = self.applied_enable_pyrefly != sm_state.original.enable_pyrefly
+                        || self.applied_pyrefly_path != sm_state.original.pyrefly_path;
                     self.settings = sm_state.original;
                     self.apply_live_settings(ctx);
+                    if pyrefly_changed {
+                        let _ = save_settings(&self.settings);
+                    }
                     self.pending_focus_doc = self.active_doc_id;
                     ctx.request_repaint();
                 }
@@ -3164,6 +3348,26 @@ impl eframe::App for PyRustApp {
                         sm_state.draft.default_projects_dir = Some(normalize_path(&folder));
                         self.settings = sm_state.draft.clone().sanitized();
                         self.apply_live_settings(ctx);
+                    }
+                    self.settings_modal = Some(sm_state);
+                }
+                SettingsModalAction::BrowsePyreflyPath => {
+                    let mut dialog = rfd::FileDialog::new().set_title("Select pyrefly executable");
+                    #[cfg(windows)]
+                    {
+                        dialog = dialog.add_filter("Executable", &["exe"]);
+                    }
+                    if let Some(file) = dialog.pick_file() {
+                        sm_state.draft.pyrefly_path =
+                            Some(normalize_path(&file).to_string_lossy().into_owned());
+                        self.settings = sm_state.draft.clone().sanitized();
+                        self.apply_live_settings(ctx);
+                    }
+                    self.settings_modal = Some(sm_state);
+                }
+                SettingsModalAction::OpenUrl(url) => {
+                    if let Err(err) = open_url_in_browser(&url) {
+                        self.status_text = format!("Cannot open browser: {err}");
                     }
                     self.settings_modal = Some(sm_state);
                 }
@@ -3914,6 +4118,14 @@ impl eframe::App for PyRustApp {
                             .color(Color32::from_rgb(138, 178, 232)),
                     );
                 }
+                if matches!(self.pyrefly_status, PyreflyStatus::Active { .. }) {
+                    ui.separator();
+                    ui.label(
+                        RichText::new("Pyrefly")
+                            .small()
+                            .color(Color32::from_rgb(106, 196, 120)),
+                    );
+                }
                 if let Some(ref snap) = self.git_snapshot {
                     ui.separator();
                     let branch = snap
@@ -4554,6 +4766,10 @@ impl eframe::App for PyRustApp {
         }
 
         self.was_window_focused = window_focused;
+        #[cfg(target_os = "windows")]
+        self.sync_windows_title_bar(frame);
+        #[cfg(not(target_os = "windows"))]
+        let _ = frame;
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
@@ -4569,6 +4785,9 @@ impl eframe::App for PyRustApp {
         self.search_worker.send(SearchCommand::Shutdown);
         self.git_worker.send(GitCommand::Shutdown);
         let _ = self.cmd_tx.send(BackendCommand::Shutdown);
+        if let Some(handle) = self.backend_thread.take() {
+            let _ = handle.join();
+        }
     }
 }
 
@@ -4579,9 +4798,6 @@ impl PyRustApp {
                 if let Some(doc_id) = self.open_file(path) {
                     self.pending_focus_doc = Some(doc_id);
                 }
-            }
-            ProjectTreeAction::RequestNewPythonFile(parent_dir) => {
-                self.tree_dialog = Some(TreeDialogState::new_python_file(parent_dir));
             }
             ProjectTreeAction::RequestNewFile(parent_dir) => {
                 self.tree_dialog = Some(TreeDialogState::new_file(parent_dir));
@@ -4722,6 +4938,9 @@ impl PyRustApp {
                     .unwrap_or_else(|_| path.display().to_string());
                 ctx.copy_text(rel.clone());
                 self.status_text = format!("Copied relative path: {rel}");
+            }
+            ProjectTreeAction::CopyForAi(targets) => {
+                self.start_copy_for_ai(targets);
             }
             ProjectTreeAction::RevealInExplorer(path) => {
                 if let Err(err) = reveal_in_file_manager(&path) {
@@ -5757,9 +5976,29 @@ enum ColdRequest {
     Package(String),
 }
 
+struct PendingLspCompletion {
+    doc_id: u64,
+    version: u64,
+    request_id: u64,
+    replace_start_byte: usize,
+    replace_end_byte: usize,
+    cursor_byte: usize,
+    prefix: String,
+    manual: bool,
+    deadline: Instant,
+}
+
+struct PendingLspGoto {
+    doc_id: u64,
+    request_id: u64,
+    cursor_byte: usize,
+    deadline: Instant,
+}
+
 enum WorkerEvent {
     Cmd(BackendCommand),
     Cold(ColdWorkerMsg),
+    Pyrefly(PyreflyEvent),
     FlushDue,
     Closed,
 }
@@ -5933,12 +6172,13 @@ fn spawn_backend_worker(
     cmd_rx: Receiver<BackendCommand>,
     event_tx: Sender<BackendEvent>,
     egui_ctx: egui::Context,
-) {
+) -> Option<thread::JoinHandle<()>> {
     thread::Builder::new()
         .name("ide-backend".into())
         .spawn(move || {
             let mut host = AnalysisHost::new();
             let mut pending_edits: HashMap<u64, PendingEdit> = HashMap::new();
+            let mut doc_versions: HashMap<u64, u64> = HashMap::new();
             let debounce = Duration::from_millis(EDIT_DEBOUNCE_MS);
 
             let (cold_tx, cold_rx) = crossbeam_channel::unbounded::<ColdWorkerMsg>();
@@ -5947,6 +6187,86 @@ fn spawn_backend_worker(
             let mut cold_req_tx: Option<Sender<ColdRequest>> = None;
             let mut cold_queued_pkgs: HashSet<String> = HashSet::new();
             let mut active_env: Option<InterpreterEnv> = None;
+
+            // Optional Pyrefly LSP client state (auto-fallback to built-in `AnalysisHost`).
+            let mut pyrefly_enabled = true;
+            let mut pyrefly_configured = false;
+            let mut pyrefly_custom_path: Option<String> = None;
+            let mut pyrefly_client: Option<PyreflyClient> = None;
+            let mut pyrefly_rx: Option<Receiver<PyreflyEvent>> = None;
+            let mut pyrefly_active_exe: Option<PathBuf> = None;
+            let mut pyrefly_owned_docs: HashSet<u64> = HashSet::new();
+            let mut pyrefly_pending_comp: HashMap<u64, PendingLspCompletion> = HashMap::new();
+            let mut pyrefly_pending_goto: HashMap<u64, PendingLspGoto> = HashMap::new();
+            let mut pyrefly_latest_comp_req: u64 = 0;
+            let mut pyrefly_latest_goto_req: u64 = 0;
+            let mut last_pyrefly_status: Option<PyreflyStatus> = None;
+
+            let emit_pyrefly_status = |status: PyreflyStatus, last: &mut Option<PyreflyStatus>| {
+                if last.as_ref() == Some(&status) {
+                    return;
+                }
+                *last = Some(status.clone());
+                let _ = event_tx.send(BackendEvent::PyreflyStatusChanged(status));
+                egui_ctx.request_repaint();
+            };
+
+            let fallback_pyrefly_inflight =
+                |host: &AnalysisHost,
+                 pending_comp: &mut HashMap<u64, PendingLspCompletion>,
+                 pending_goto: &mut HashMap<u64, PendingLspGoto>,
+                 latest_comp: u64,
+                 latest_goto: u64| {
+                    for (_, req) in pending_comp.drain() {
+                        if req.request_id == latest_comp {
+                            let list = host.completions(
+                                req.doc_id,
+                                req.version,
+                                req.request_id,
+                                req.cursor_byte,
+                                req.manual,
+                            );
+                            let _ = event_tx.send(BackendEvent::CompletionsReady(list));
+                        }
+                    }
+                    for (_, req) in pending_goto.drain() {
+                        if req.request_id == latest_goto {
+                            let location = host.goto_definition(req.doc_id, req.cursor_byte);
+                            let _ = event_tx.send(BackendEvent::GotoDefinitionResult {
+                                request_id: req.request_id,
+                                location,
+                            });
+                        }
+                    }
+                };
+
+            let stop_pyrefly = |host: &mut AnalysisHost,
+                                client: &mut Option<PyreflyClient>,
+                                rx: &mut Option<Receiver<PyreflyEvent>>,
+                                active_exe: &mut Option<PathBuf>,
+                                owned_docs: &mut HashSet<u64>,
+                                pending_comp: &mut HashMap<u64, PendingLspCompletion>,
+                                pending_goto: &mut HashMap<u64, PendingLspGoto>,
+                                latest_comp: u64,
+                                latest_goto: u64| {
+                if let Some(mut c) = client.take() {
+                    c.shutdown();
+                }
+                *rx = None;
+                *active_exe = None;
+                fallback_pyrefly_inflight(host, pending_comp, pending_goto, latest_comp, latest_goto);
+                if !owned_docs.is_empty() {
+                    owned_docs.clear();
+                    for (doc_id, version, diagnostics) in host.recompute_all_diagnostics() {
+                        let _ = event_tx.send(BackendEvent::DiagnosticsUpdated {
+                            doc_id,
+                            version,
+                            diagnostics,
+                        });
+                    }
+                    egui_ctx.request_repaint();
+                }
+            };
 
             let queue_new_imports = |host: &AnalysisHost,
                                      req_tx: &Option<Sender<ColdRequest>>,
@@ -5964,16 +6284,31 @@ fn spawn_backend_worker(
             };
 
             let flush_doc =
-                |doc_id: u64, pending: &mut HashMap<u64, PendingEdit>, host: &mut AnalysisHost| {
+                |doc_id: u64,
+                 pending: &mut HashMap<u64, PendingEdit>,
+                 host: &mut AnalysisHost,
+                 pyrefly_client: &mut Option<PyreflyClient>,
+                 pyrefly_owned_docs: &HashSet<u64>| {
                     if let Some(edit) = pending.remove(&doc_id) {
+                        let path_for_lsp = edit.path.clone();
+                        let text_for_lsp = Arc::clone(&edit.content);
                         let diagnostics =
                             host.update_document(doc_id, edit.path, edit.version, edit.content);
-                        let _ = event_tx.send(BackendEvent::DiagnosticsUpdated {
-                            doc_id,
-                            version: edit.version,
-                            diagnostics,
-                        });
-                        egui_ctx.request_repaint();
+                        if let Some(client) = pyrefly_client.as_mut() {
+                            if client.is_initialized() {
+                                if let Some(ref p) = path_for_lsp {
+                                    client.did_change(doc_id, p, text_for_lsp.as_ref());
+                                }
+                            }
+                        }
+                        if !pyrefly_owned_docs.contains(&doc_id) {
+                            let _ = event_tx.send(BackendEvent::DiagnosticsUpdated {
+                                doc_id,
+                                version: edit.version,
+                                diagnostics,
+                            });
+                            egui_ctx.request_repaint();
+                        }
                     }
                 };
 
@@ -6007,13 +6342,164 @@ fn spawn_backend_worker(
                 );
             };
 
+            let restart_pyrefly_if_needed =
+                |force: bool,
+                 host: &mut AnalysisHost,
+                 active_env: &Option<InterpreterEnv>,
+                 pyrefly_enabled: bool,
+                 pyrefly_custom_path: &Option<String>,
+                 pyrefly_client: &mut Option<PyreflyClient>,
+                 pyrefly_rx: &mut Option<Receiver<PyreflyEvent>>,
+                 pyrefly_active_exe: &mut Option<PathBuf>,
+                 pyrefly_owned_docs: &mut HashSet<u64>,
+                 pyrefly_pending_comp: &mut HashMap<u64, PendingLspCompletion>,
+                 pyrefly_pending_goto: &mut HashMap<u64, PendingLspGoto>,
+                 latest_comp: u64,
+                 latest_goto: u64,
+                 last_status: &mut Option<PyreflyStatus>| {
+                    if !pyrefly_enabled {
+                        stop_pyrefly(
+                            host,
+                            pyrefly_client,
+                            pyrefly_rx,
+                            pyrefly_active_exe,
+                            pyrefly_owned_docs,
+                            pyrefly_pending_comp,
+                            pyrefly_pending_goto,
+                            latest_comp,
+                            latest_goto,
+                        );
+                        emit_pyrefly_status(PyreflyStatus::Disabled, last_status);
+                        return;
+                    }
+
+                    let exe = match discover_pyrefly(
+                        pyrefly_custom_path.as_deref(),
+                        active_env.as_ref(),
+                        host.workspace_root(),
+                    ) {
+                        PyreflyDiscovery::Found(path) => path,
+                        PyreflyDiscovery::CustomPathMissing(missing_path) => {
+                            stop_pyrefly(
+                                host,
+                                pyrefly_client,
+                                pyrefly_rx,
+                                pyrefly_active_exe,
+                                pyrefly_owned_docs,
+                                pyrefly_pending_comp,
+                                pyrefly_pending_goto,
+                                latest_comp,
+                                latest_goto,
+                            );
+                            emit_pyrefly_status(
+                                PyreflyStatus::Failed {
+                                    path: Some(missing_path),
+                                    reason: "Custom path does not exist or contains no pyrefly executable".to_owned(),
+                                },
+                                last_status,
+                            );
+                            return;
+                        }
+                        PyreflyDiscovery::NotFound => {
+                            stop_pyrefly(
+                                host,
+                                pyrefly_client,
+                                pyrefly_rx,
+                                pyrefly_active_exe,
+                                pyrefly_owned_docs,
+                                pyrefly_pending_comp,
+                                pyrefly_pending_goto,
+                                latest_comp,
+                                latest_goto,
+                            );
+                            emit_pyrefly_status(PyreflyStatus::NotFound, last_status);
+                            return;
+                        }
+                    };
+
+                    if !force
+                        && pyrefly_client.as_ref().is_some_and(PyreflyClient::is_alive)
+                        && pyrefly_active_exe.as_ref() == Some(&exe)
+                    {
+                        return;
+                    }
+
+                    stop_pyrefly(
+                        host,
+                        pyrefly_client,
+                        pyrefly_rx,
+                        pyrefly_active_exe,
+                        pyrefly_owned_docs,
+                        pyrefly_pending_comp,
+                        pyrefly_pending_goto,
+                        latest_comp,
+                        latest_goto,
+                    );
+
+                    match PyreflyClient::start(exe.clone(), host.workspace_root()) {
+                        Ok((client, rx)) => {
+                            *pyrefly_active_exe = Some(exe.clone());
+                            *pyrefly_client = Some(client);
+                            *pyrefly_rx = Some(rx);
+                            emit_pyrefly_status(PyreflyStatus::Starting { path: exe }, last_status);
+                        }
+                        Err(reason) => {
+                            emit_pyrefly_status(
+                                PyreflyStatus::Failed {
+                                    path: Some(exe),
+                                    reason,
+                                },
+                                last_status,
+                            );
+                        }
+                    }
+                };
+
             loop {
-                // Sleep with zero CPU usage when no debounced edits are queued.
-                let next_event = if let Some(earliest) =
-                    pending_edits.values().map(|e| e.deadline).min()
-                {
-                    let wait = earliest.saturating_duration_since(Instant::now());
-                    crossbeam_channel::select! {
+                // Sleep with zero CPU usage when no debounced edits or in-flight LSP requests are queued.
+                let wait_opt = pending_edits
+                    .values()
+                    .map(|e| e.deadline)
+                    .chain(pyrefly_pending_comp.values().map(|e| e.deadline))
+                    .chain(pyrefly_pending_goto.values().map(|e| e.deadline))
+                    .min()
+                    .map(|earliest| earliest.saturating_duration_since(Instant::now()));
+
+                let next_event = match (pyrefly_rx.as_ref(), wait_opt) {
+                    (Some(lsp_rx), Some(wait)) => crossbeam_channel::select! {
+                        recv(cmd_rx) -> msg => match msg {
+                            Ok(cmd) => WorkerEvent::Cmd(cmd),
+                            Err(_) => WorkerEvent::Closed,
+                        },
+                        recv(cold_rx) -> msg => match msg {
+                            Ok(ev) => WorkerEvent::Cold(ev),
+                            Err(_) => WorkerEvent::FlushDue,
+                        },
+                        recv(lsp_rx) -> msg => match msg {
+                            Ok(ev) => WorkerEvent::Pyrefly(ev),
+                            Err(_) => WorkerEvent::Pyrefly(PyreflyEvent::Failed(
+                                "Pyrefly event channel closed".to_owned(),
+                            )),
+                        },
+                        default(wait) => WorkerEvent::FlushDue,
+                    },
+                    (Some(lsp_rx), None) => crossbeam_channel::select! {
+                        recv(cmd_rx) -> msg => match msg {
+                            Ok(cmd) => WorkerEvent::Cmd(cmd),
+                            Err(_) => WorkerEvent::Closed,
+                        },
+                        recv(cold_rx) -> msg => match msg {
+                            Ok(ev) => WorkerEvent::Cold(ev),
+                            Err(_) => continue,
+                        },
+                        recv(lsp_rx) -> msg => match msg {
+                            Ok(ev) => WorkerEvent::Pyrefly(ev),
+                            Err(_) => WorkerEvent::Pyrefly(PyreflyEvent::Failed(
+                                "Pyrefly event channel closed".to_owned(),
+                            )),
+                        },
+                    },
+                    (None, Some(wait)) => crossbeam_channel::select! {
                         recv(cmd_rx) -> msg => match msg {
                             Ok(cmd) => WorkerEvent::Cmd(cmd),
                             Err(_) => WorkerEvent::Closed,
@@ -6023,9 +6509,8 @@ fn spawn_backend_worker(
                             Err(_) => WorkerEvent::FlushDue,
                         },
                         default(wait) => WorkerEvent::FlushDue,
-                    }
-                } else {
-                    crossbeam_channel::select! {
+                    },
+                    (None, None) => crossbeam_channel::select! {
                         recv(cmd_rx) -> msg => match msg {
                             Ok(cmd) => WorkerEvent::Cmd(cmd),
                             Err(_) => WorkerEvent::Closed,
@@ -6034,11 +6519,27 @@ fn spawn_backend_worker(
                             Ok(ev) => WorkerEvent::Cold(ev),
                             Err(_) => continue,
                         },
-                    }
+                    },
                 };
 
+                let mut should_break = false;
+                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let cmd = match next_event {
-                    WorkerEvent::Closed => break,
+                    WorkerEvent::Closed => {
+                        stop_pyrefly(
+                            &mut host,
+                            &mut pyrefly_client,
+                            &mut pyrefly_rx,
+                            &mut pyrefly_active_exe,
+                            &mut pyrefly_owned_docs,
+                            &mut pyrefly_pending_comp,
+                            &mut pyrefly_pending_goto,
+                            pyrefly_latest_comp_req,
+                            pyrefly_latest_goto_req,
+                        );
+                        should_break = true;
+                        return;
+                    }
                     WorkerEvent::FlushDue => {
                         let now = Instant::now();
                         let due: Vec<u64> = pending_edits
@@ -6047,10 +6548,181 @@ fn spawn_backend_worker(
                             .map(|(&id, _)| id)
                             .collect();
                         for doc_id in due {
-                            flush_doc(doc_id, &mut pending_edits, &mut host);
+                            flush_doc(
+                                doc_id,
+                                &mut pending_edits,
+                                &mut host,
+                                &mut pyrefly_client,
+                                &pyrefly_owned_docs,
+                            );
+                        }
+                        let timed_out_comp: Vec<u64> = pyrefly_pending_comp
+                            .iter()
+                            .filter(|(_, r)| r.deadline <= now)
+                            .map(|(&id, _)| id)
+                            .collect();
+                        let mut emitted_fallback = false;
+                        for lsp_id in timed_out_comp {
+                            if let Some(req) = pyrefly_pending_comp.remove(&lsp_id) {
+                                if req.request_id == pyrefly_latest_comp_req {
+                                    let list = host.completions(
+                                        req.doc_id,
+                                        req.version,
+                                        req.request_id,
+                                        req.cursor_byte,
+                                        req.manual,
+                                    );
+                                    let _ = event_tx.send(BackendEvent::CompletionsReady(list));
+                                    emitted_fallback = true;
+                                }
+                            }
+                        }
+                        let timed_out_goto: Vec<u64> = pyrefly_pending_goto
+                            .iter()
+                            .filter(|(_, r)| r.deadline <= now)
+                            .map(|(&id, _)| id)
+                            .collect();
+                        for lsp_id in timed_out_goto {
+                            if let Some(req) = pyrefly_pending_goto.remove(&lsp_id) {
+                                if req.request_id == pyrefly_latest_goto_req {
+                                    let location =
+                                        host.goto_definition(req.doc_id, req.cursor_byte);
+                                    let _ = event_tx.send(BackendEvent::GotoDefinitionResult {
+                                        request_id: req.request_id,
+                                        location,
+                                    });
+                                    emitted_fallback = true;
+                                }
+                            }
+                        }
+                        if emitted_fallback {
+                            egui_ctx.request_repaint();
                         }
                         queue_new_imports(&host, &cold_req_tx, &mut cold_queued_pkgs);
-                        continue;
+                        return;
+                    }
+                    WorkerEvent::Pyrefly(ev) => {
+                        match ev {
+                            PyreflyEvent::Initialized => {
+                                if let Some(ref exe) = pyrefly_active_exe {
+                                    emit_pyrefly_status(
+                                        PyreflyStatus::Active { path: exe.clone() },
+                                        &mut last_pyrefly_status,
+                                    );
+                                }
+                                if let Some(client) = pyrefly_client.as_mut() {
+                                    let open_py = host.open_python_doc_ids_and_paths();
+                                    for (doc_id, path) in open_py {
+                                        if let Some(src) = host.open_doc_source(doc_id) {
+                                            client.did_open(doc_id, &path, src);
+                                        }
+                                    }
+                                }
+                            }
+                            PyreflyEvent::Diagnostics { path, raw_params } => {
+                                if let Some(doc_id) = host.open_doc_id_for_path(&path) {
+                                    let (_, mut diagnostics) = parse_publish_diagnostics(
+                                        &raw_params,
+                                        host.open_doc_source(doc_id),
+                                    );
+                                    for d in &mut diagnostics {
+                                        d.doc_id = Some(doc_id);
+                                        d.path = Some(path.clone());
+                                    }
+                                    let version = doc_versions.get(&doc_id).copied().unwrap_or(0);
+                                    pyrefly_owned_docs.insert(doc_id);
+                                    let _ = event_tx.send(BackendEvent::DiagnosticsUpdated {
+                                        doc_id,
+                                        version,
+                                        diagnostics,
+                                    });
+                                    egui_ctx.request_repaint();
+                                }
+                            }
+                            PyreflyEvent::Completion { lsp_id, result } => {
+                                let Some(req) = pyrefly_pending_comp.remove(&lsp_id) else {
+                                    return;
+                                };
+                                if req.request_id != pyrefly_latest_comp_req {
+                                    return;
+                                }
+                                let filtered = match result {
+                                    Ok(items) => filter_and_rank_completions(
+                                        items,
+                                        &req.prefix,
+                                        MAX_PYREFLY_COMPLETIONS,
+                                    ),
+                                    Err(_) => Vec::new(),
+                                };
+                                let list = if !filtered.is_empty() {
+                                    CompletionList {
+                                        doc_id: req.doc_id,
+                                        version: req.version,
+                                        request_id: req.request_id,
+                                        replace_start_byte: req.replace_start_byte,
+                                        replace_end_byte: req.replace_end_byte,
+                                        items: filtered,
+                                    }
+                                } else {
+                                    host.completions(
+                                        req.doc_id,
+                                        req.version,
+                                        req.request_id,
+                                        req.cursor_byte,
+                                        req.manual,
+                                    )
+                                };
+                                let _ = event_tx.send(BackendEvent::CompletionsReady(list));
+                                egui_ctx.request_repaint();
+                            }
+                            PyreflyEvent::Definition { lsp_id, result } => {
+                                let Some(req) = pyrefly_pending_goto.remove(&lsp_id) else {
+                                    return;
+                                };
+                                if req.request_id != pyrefly_latest_goto_req {
+                                    return;
+                                }
+                                let location = match result {
+                                    Ok(Some(mut loc)) => {
+                                        if let Some(ref target_path) = loc.path {
+                                            loc.doc_id = host.open_doc_id_for_path(target_path);
+                                            loc.is_external_library =
+                                                host.is_external_library_path(target_path);
+                                        }
+                                        Some(loc)
+                                    }
+                                    _ => host.goto_definition(req.doc_id, req.cursor_byte),
+                                };
+                                let _ = event_tx.send(BackendEvent::GotoDefinitionResult {
+                                    request_id: req.request_id,
+                                    location,
+                                });
+                                egui_ctx.request_repaint();
+                            }
+                            PyreflyEvent::Hover { .. } => {}
+                            PyreflyEvent::Failed(reason) => {
+                                let failed_path = pyrefly_active_exe.clone();
+                                stop_pyrefly(
+                                    &mut host,
+                                    &mut pyrefly_client,
+                                    &mut pyrefly_rx,
+                                    &mut pyrefly_active_exe,
+                                    &mut pyrefly_owned_docs,
+                                    &mut pyrefly_pending_comp,
+                                    &mut pyrefly_pending_goto,
+                                    pyrefly_latest_comp_req,
+                                    pyrefly_latest_goto_req,
+                                );
+                                emit_pyrefly_status(
+                                    PyreflyStatus::Failed {
+                                        path: failed_path,
+                                        reason,
+                                    },
+                                    &mut last_pyrefly_status,
+                                );
+                            }
+                        }
+                        return;
                     }
                     WorkerEvent::Cold(msg) => {
                         let cur_gen = cold_gen.load(Ordering::Acquire);
@@ -6066,11 +6738,14 @@ fn spawn_backend_worker(
                                     for (doc_id, version, diagnostics) in
                                         host.recompute_all_diagnostics()
                                     {
-                                        let _ = event_tx.send(BackendEvent::DiagnosticsUpdated {
-                                            doc_id,
-                                            version,
-                                            diagnostics,
-                                        });
+                                        if !pyrefly_owned_docs.contains(&doc_id) {
+                                            let _ =
+                                                event_tx.send(BackendEvent::DiagnosticsUpdated {
+                                                    doc_id,
+                                                    version,
+                                                    diagnostics,
+                                                });
+                                        }
                                     }
                                 }
                                 egui_ctx.request_repaint();
@@ -6096,11 +6771,13 @@ fn spawn_backend_worker(
                                 for (doc_id, version, diagnostics) in
                                     host.recompute_all_diagnostics()
                                 {
-                                    let _ = event_tx.send(BackendEvent::DiagnosticsUpdated {
-                                        doc_id,
-                                        version,
-                                        diagnostics,
-                                    });
+                                    if !pyrefly_owned_docs.contains(&doc_id) {
+                                        let _ = event_tx.send(BackendEvent::DiagnosticsUpdated {
+                                            doc_id,
+                                            version,
+                                            diagnostics,
+                                        });
+                                    }
                                 }
                                 let _ = event_tx.send(BackendEvent::ColdIndexingProgress {
                                     done: count,
@@ -6115,7 +6792,7 @@ fn spawn_backend_worker(
                             }
                             _ => {}
                         }
-                        continue;
+                        return;
                     }
                     WorkerEvent::Cmd(cmd) => cmd,
                 };
@@ -6155,6 +6832,24 @@ fn spawn_backend_worker(
                                 &mut cold_queued_pkgs,
                             );
                         }
+                        if pyrefly_configured {
+                            restart_pyrefly_if_needed(
+                                true,
+                                &mut host,
+                                &active_env,
+                                pyrefly_enabled,
+                                &pyrefly_custom_path,
+                                &mut pyrefly_client,
+                                &mut pyrefly_rx,
+                                &mut pyrefly_active_exe,
+                                &mut pyrefly_owned_docs,
+                                &mut pyrefly_pending_comp,
+                                &mut pyrefly_pending_goto,
+                                pyrefly_latest_comp_req,
+                                pyrefly_latest_goto_req,
+                                &mut last_pyrefly_status,
+                            );
+                        }
                         egui_ctx.request_repaint();
                     }
                     BackendCommand::SetInterpreter(env) => {
@@ -6167,7 +6862,50 @@ fn spawn_backend_worker(
                             &mut cold_req_tx,
                             &mut cold_queued_pkgs,
                         );
+                        if pyrefly_configured {
+                            restart_pyrefly_if_needed(
+                                false,
+                                &mut host,
+                                &active_env,
+                                pyrefly_enabled,
+                                &pyrefly_custom_path,
+                                &mut pyrefly_client,
+                                &mut pyrefly_rx,
+                                &mut pyrefly_active_exe,
+                                &mut pyrefly_owned_docs,
+                                &mut pyrefly_pending_comp,
+                                &mut pyrefly_pending_goto,
+                                pyrefly_latest_comp_req,
+                                pyrefly_latest_goto_req,
+                                &mut last_pyrefly_status,
+                            );
+                        }
                         egui_ctx.request_repaint();
+                    }
+                    BackendCommand::ConfigurePyrefly {
+                        enabled,
+                        custom_path,
+                    } => {
+                        let force = pyrefly_enabled != enabled || pyrefly_custom_path != custom_path;
+                        pyrefly_enabled = enabled;
+                        pyrefly_custom_path = custom_path;
+                        pyrefly_configured = true;
+                        restart_pyrefly_if_needed(
+                            force,
+                            &mut host,
+                            &active_env,
+                            pyrefly_enabled,
+                            &pyrefly_custom_path,
+                            &mut pyrefly_client,
+                            &mut pyrefly_rx,
+                            &mut pyrefly_active_exe,
+                            &mut pyrefly_owned_docs,
+                            &mut pyrefly_pending_comp,
+                            &mut pyrefly_pending_goto,
+                            pyrefly_latest_comp_req,
+                            pyrefly_latest_goto_req,
+                            &mut last_pyrefly_status,
+                        );
                     }
                     BackendCommand::OpenDocument {
                         doc_id,
@@ -6176,12 +6914,24 @@ fn spawn_backend_worker(
                         content,
                     } => {
                         pending_edits.remove(&doc_id);
+                        doc_versions.insert(doc_id, version);
+                        let path_for_lsp = path.clone();
+                        let text_for_lsp = Arc::clone(&content);
                         let diagnostics = host.update_document(doc_id, path, version, content);
-                        let _ = event_tx.send(BackendEvent::DiagnosticsUpdated {
-                            doc_id,
-                            version,
-                            diagnostics,
-                        });
+                        if let Some(client) = pyrefly_client.as_mut() {
+                            if client.is_initialized() {
+                                if let Some(ref p) = path_for_lsp {
+                                    client.did_open(doc_id, p, text_for_lsp.as_ref());
+                                }
+                            }
+                        }
+                        if !pyrefly_owned_docs.contains(&doc_id) {
+                            let _ = event_tx.send(BackendEvent::DiagnosticsUpdated {
+                                doc_id,
+                                version,
+                                diagnostics,
+                            });
+                        }
                         queue_new_imports(&host, &cold_req_tx, &mut cold_queued_pkgs);
                         egui_ctx.request_repaint();
                     }
@@ -6191,6 +6941,7 @@ fn spawn_backend_worker(
                         version,
                         content,
                     } => {
+                        doc_versions.insert(doc_id, version);
                         pending_edits.insert(
                             doc_id,
                             PendingEdit {
@@ -6208,13 +6959,25 @@ fn spawn_backend_worker(
                         content,
                     } => {
                         pending_edits.remove(&doc_id);
+                        doc_versions.insert(doc_id, version);
+                        let text_for_lsp = Arc::clone(&content);
                         let diagnostics =
                             host.save_document(doc_id, path.clone(), version, content);
-                        let _ = event_tx.send(BackendEvent::DiagnosticsUpdated {
-                            doc_id,
-                            version,
-                            diagnostics,
-                        });
+                        if let Some(client) = pyrefly_client.as_mut() {
+                            if client.is_initialized() {
+                                // Always push the latest content before `didSave` so edits made
+                                // within the debounce window are never lost before saving.
+                                client.did_change(doc_id, &path, text_for_lsp.as_ref());
+                                client.did_save(doc_id, &path, text_for_lsp.as_ref());
+                            }
+                        }
+                        if !pyrefly_owned_docs.contains(&doc_id) {
+                            let _ = event_tx.send(BackendEvent::DiagnosticsUpdated {
+                                doc_id,
+                                version,
+                                diagnostics,
+                            });
+                        }
                         let _ = event_tx.send(BackendEvent::StatusMessage(format!(
                             "Synced on disk: {}",
                             path.display()
@@ -6224,6 +6987,11 @@ fn spawn_backend_worker(
                     }
                     BackendCommand::DocumentClosed { doc_id } => {
                         pending_edits.remove(&doc_id);
+                        doc_versions.remove(&doc_id);
+                        pyrefly_owned_docs.remove(&doc_id);
+                        if let Some(client) = pyrefly_client.as_mut() {
+                            client.did_close(doc_id);
+                        }
                         host.close_document(doc_id);
                     }
                     BackendCommand::RequestCompletions {
@@ -6233,12 +7001,46 @@ fn spawn_backend_worker(
                         cursor_byte,
                         manual,
                     } => {
-                        flush_doc(doc_id, &mut pending_edits, &mut host);
+                        pyrefly_latest_comp_req = request_id;
+                        flush_doc(
+                            doc_id,
+                            &mut pending_edits,
+                            &mut host,
+                            &mut pyrefly_client,
+                            &pyrefly_owned_docs,
+                        );
                         queue_new_imports(&host, &cold_req_tx, &mut cold_queued_pkgs);
-                        let list =
-                            host.completions(doc_id, version, request_id, cursor_byte, manual);
-                        let _ = event_tx.send(BackendEvent::CompletionsReady(list));
-                        egui_ctx.request_repaint();
+                        let dispatched = pyrefly_client.as_ref().and_then(|client| {
+                            if !client.is_initialized() || !client.has_synced_doc(doc_id) {
+                                return None;
+                            }
+                            let (line, utf16_col, replace_start, replace_end) =
+                                host.lsp_cursor_context(doc_id, cursor_byte)?;
+                            let lsp_id = client.request_completion(doc_id, line, utf16_col, manual)?;
+                            Some((lsp_id, replace_start, replace_end))
+                        });
+                        if let Some((lsp_id, replace_start_byte, replace_end_byte)) = dispatched {
+                            let prefix = host.completion_prefix(doc_id, cursor_byte);
+                            pyrefly_pending_comp.insert(
+                                lsp_id,
+                                PendingLspCompletion {
+                                    doc_id,
+                                    version,
+                                    request_id,
+                                    replace_start_byte,
+                                    replace_end_byte,
+                                    cursor_byte,
+                                    prefix,
+                                    manual,
+                                    deadline: Instant::now() + PYREFLY_COMPLETION_TIMEOUT,
+                                },
+                            );
+                        } else {
+                            let list =
+                                host.completions(doc_id, version, request_id, cursor_byte, manual);
+                            let _ = event_tx.send(BackendEvent::CompletionsReady(list));
+                            egui_ctx.request_repaint();
+                        }
                     }
                     BackendCommand::RequestGotoDefinition {
                         doc_id,
@@ -6246,13 +7048,40 @@ fn spawn_backend_worker(
                         request_id,
                         cursor_byte,
                     } => {
-                        flush_doc(doc_id, &mut pending_edits, &mut host);
-                        let location = host.goto_definition(doc_id, cursor_byte);
-                        let _ = event_tx.send(BackendEvent::GotoDefinitionResult {
-                            request_id,
-                            location,
+                        pyrefly_latest_goto_req = request_id;
+                        flush_doc(
+                            doc_id,
+                            &mut pending_edits,
+                            &mut host,
+                            &mut pyrefly_client,
+                            &pyrefly_owned_docs,
+                        );
+                        let dispatched = pyrefly_client.as_ref().and_then(|client| {
+                            if !client.is_initialized() || !client.has_synced_doc(doc_id) {
+                                return None;
+                            }
+                            let (line, utf16_col, _, _) =
+                                host.lsp_cursor_context(doc_id, cursor_byte)?;
+                            client.request_definition(doc_id, line, utf16_col)
                         });
-                        egui_ctx.request_repaint();
+                        if let Some(lsp_id) = dispatched {
+                            pyrefly_pending_goto.insert(
+                                lsp_id,
+                                PendingLspGoto {
+                                    doc_id,
+                                    request_id,
+                                    cursor_byte,
+                                    deadline: Instant::now() + PYREFLY_GOTO_TIMEOUT,
+                                },
+                            );
+                        } else {
+                            let location = host.goto_definition(doc_id, cursor_byte);
+                            let _ = event_tx.send(BackendEvent::GotoDefinitionResult {
+                                request_id,
+                                location,
+                            });
+                            egui_ctx.request_repaint();
+                        }
                     }
                     BackendCommand::QuickOpenQuery {
                         request_id,
@@ -6267,7 +7096,13 @@ fn spawn_backend_worker(
                         ) {
                             let due_ids: Vec<u64> = pending_edits.keys().copied().collect();
                             for doc_id in due_ids {
-                                flush_doc(doc_id, &mut pending_edits, &mut host);
+                                flush_doc(
+                                    doc_id,
+                                    &mut pending_edits,
+                                    &mut host,
+                                    &mut pyrefly_client,
+                                    &pyrefly_owned_docs,
+                                );
                             }
                         }
                         let items = match mode {
@@ -6287,13 +7122,47 @@ fn spawn_backend_worker(
                     }
                     BackendCommand::Shutdown => {
                         cold_cancel.store(true, Ordering::Release);
-                        drop(cold_req_tx);
-                        break;
+                        cold_req_tx = None;
+                        stop_pyrefly(
+                            &mut host,
+                            &mut pyrefly_client,
+                            &mut pyrefly_rx,
+                            &mut pyrefly_active_exe,
+                            &mut pyrefly_owned_docs,
+                            &mut pyrefly_pending_comp,
+                            &mut pyrefly_pending_goto,
+                            pyrefly_latest_comp_req,
+                            pyrefly_latest_goto_req,
+                        );
+                        should_break = true;
+                        return;
                     }
+                }
+                }));
+                if let Err(panic_payload) = outcome {
+                    let msg = format_panic_payload(panic_payload);
+                    eprintln!("ide-backend recovered from panic: {msg}");
+                    let _ = event_tx.send(BackendEvent::StatusMessage(format!(
+                        "Analyzer recovered from internal error: {msg}"
+                    )));
+                    egui_ctx.request_repaint();
+                }
+                if should_break {
+                    break;
                 }
             }
         })
-        .expect("failed to spawn backend worker thread");
+        .ok()
+}
+
+fn format_panic_payload(payload: Box<dyn std::any::Any + Send>) -> String {
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        (*s).to_owned()
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "unknown panic".to_owned()
+    }
 }
 
 fn push_bounded_line<T>(buf: &mut VecDeque<T>, item: T, max_len: usize) {
@@ -6326,5 +7195,243 @@ mod tests {
             buf.back().unwrap().text,
             format!("out {}", MAX_TERMINAL_LINES + 119)
         );
+    }
+
+    #[test]
+    fn backend_worker_falls_back_to_builtin_completions_when_pyrefly_missing_and_reloads_live() {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "pyrust_backend_pyrefly_{}_{nonce}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file_path = dir.join("demo.py");
+        let src = "def helper_alpha():\n    return 1\n\nhe\n";
+        std::fs::write(&file_path, src).unwrap();
+
+        let (cmd_tx, cmd_rx) = crossbeam_channel::unbounded::<BackendCommand>();
+        let (event_tx, event_rx) = crossbeam_channel::unbounded::<BackendEvent>();
+        let ctx = egui::Context::default();
+        let handle = spawn_backend_worker(cmd_rx, event_tx, ctx).expect("spawn worker");
+
+        // Configure invalid custom path with enable_pyrefly = true.
+        let missing = dir.join("nonexistent_pyrefly.exe");
+        cmd_tx
+            .send(BackendCommand::ConfigurePyrefly {
+                enabled: true,
+                custom_path: Some(missing.to_string_lossy().into_owned()),
+            })
+            .unwrap();
+        cmd_tx
+            .send(BackendCommand::OpenDocument {
+                doc_id: 1,
+                path: Some(file_path.clone()),
+                version: 1,
+                content: Arc::from(src),
+            })
+            .unwrap();
+        let cursor = src.rfind("he").unwrap() + 2;
+        cmd_tx
+            .send(BackendCommand::RequestCompletions {
+                doc_id: 1,
+                version: 1,
+                request_id: 42,
+                cursor_byte: cursor,
+                manual: true,
+            })
+            .unwrap();
+
+        let mut saw_failed_custom = false;
+        let mut saw_builtin_completion = false;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline && (!saw_failed_custom || !saw_builtin_completion) {
+            if let Ok(ev) = event_rx.recv_timeout(Duration::from_millis(200)) {
+                match ev {
+                    BackendEvent::PyreflyStatusChanged(PyreflyStatus::Failed { path, .. })
+                        if path.as_deref() == Some(missing.as_path()) =>
+                    {
+                        saw_failed_custom = true;
+                    }
+                    BackendEvent::CompletionsReady(list) if list.request_id == 42 => {
+                        assert!(
+                            list.items.iter().any(|i| i.label == "helper_alpha"),
+                            "expected built-in helper_alpha completion, got: {:?}",
+                            list.items
+                        );
+                        saw_builtin_completion = true;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        assert!(saw_failed_custom, "expected Failed status for missing custom path");
+        assert!(saw_builtin_completion, "expected built-in completions fallback");
+
+        // Live toggle off -> status updates to Disabled without restarting the worker.
+        cmd_tx
+            .send(BackendCommand::ConfigurePyrefly {
+                enabled: false,
+                custom_path: None,
+            })
+            .unwrap();
+        let mut saw_disabled = false;
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline && !saw_disabled {
+            if let Ok(BackendEvent::PyreflyStatusChanged(PyreflyStatus::Disabled)) =
+                event_rx.recv_timeout(Duration::from_millis(100))
+            {
+                saw_disabled = true;
+            }
+        }
+        assert!(saw_disabled, "expected live transition to Disabled");
+
+        // Built-in completions continue working while disabled on standalone file.
+        cmd_tx
+            .send(BackendCommand::RequestCompletions {
+                doc_id: 1,
+                version: 1,
+                request_id: 43,
+                cursor_byte: cursor,
+                manual: false,
+            })
+            .unwrap();
+        let mut saw_second_comp = false;
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline && !saw_second_comp {
+            if let Ok(BackendEvent::CompletionsReady(list)) =
+                event_rx.recv_timeout(Duration::from_millis(100))
+            {
+                if list.request_id == 43 {
+                    assert!(list.items.iter().any(|i| i.label == "helper_alpha"));
+                    saw_second_comp = true;
+                }
+            }
+        }
+        assert!(saw_second_comp, "expected built-in completions when disabled");
+
+        cmd_tx.send(BackendCommand::Shutdown).unwrap();
+        handle.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn backend_worker_persian_file_clears_diagnostics_and_completes() {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "pyrust_backend_persian_{}_{nonce}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file_path = dir.join("persian_demo.py");
+        let broken_src = "# سلام کتابخانه\r\nی\r\ndef greet_persian():\r\n    msg = \"سلام 🚀\\ی\"\r\n    return msg\r\n";
+        let fixed_clean = "# سلام کتابخانه\r\ndef greet_persian():\r\n    msg = \"سلام 🚀\\ی\"\r\n    return msg\r\n";
+        let comp_src = "# سلام کتابخانه\r\ndef greet_persian():\r\n    msg = \"سلام 🚀\\ی\"\r\n    return msg\r\n\r\ngre\r\n";
+        std::fs::write(&file_path, broken_src).unwrap();
+
+        let (cmd_tx, cmd_rx) = crossbeam_channel::unbounded::<BackendCommand>();
+        let (event_tx, event_rx) = crossbeam_channel::unbounded::<BackendEvent>();
+        let ctx = egui::Context::default();
+        let handle = spawn_backend_worker(cmd_rx, event_tx, ctx).expect("spawn worker");
+
+        cmd_tx
+            .send(BackendCommand::ConfigurePyrefly {
+                enabled: false,
+                custom_path: None,
+            })
+            .unwrap();
+        cmd_tx
+            .send(BackendCommand::OpenDocument {
+                doc_id: 7,
+                path: Some(file_path.clone()),
+                version: 1,
+                content: Arc::from(broken_src),
+            })
+            .unwrap();
+
+        let mut saw_initial_diag = false;
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline && !saw_initial_diag {
+            if let Ok(BackendEvent::DiagnosticsUpdated {
+                doc_id: 7,
+                version: 1,
+                diagnostics,
+            }) = event_rx.recv_timeout(Duration::from_millis(100))
+            {
+                assert!(!diagnostics.is_empty(), "expected error for undefined `ی`");
+                saw_initial_diag = true;
+            }
+        }
+        assert!(saw_initial_diag, "expected initial diagnostics without panic");
+
+        // Fix the error and confirm diagnostics clear completely to empty (`[]`).
+        cmd_tx
+            .send(BackendCommand::DocumentChanged {
+                doc_id: 7,
+                path: Some(file_path.clone()),
+                version: 2,
+                content: Arc::from(fixed_clean),
+            })
+            .unwrap();
+        let mut saw_cleared = false;
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline && !saw_cleared {
+            if let Ok(BackendEvent::DiagnosticsUpdated {
+                doc_id: 7,
+                version: 2,
+                diagnostics,
+            }) = event_rx.recv_timeout(Duration::from_millis(100))
+            {
+                assert!(
+                    diagnostics.is_empty(),
+                    "expected diagnostics cleared after fix, got: {diagnostics:?}"
+                );
+                saw_cleared = true;
+            }
+        }
+        assert!(saw_cleared, "expected cleared diagnostics after fix");
+
+        // Confirm completions still work on the Persian file after clearing diagnostics.
+        cmd_tx
+            .send(BackendCommand::DocumentChanged {
+                doc_id: 7,
+                path: Some(file_path.clone()),
+                version: 3,
+                content: Arc::from(comp_src),
+            })
+            .unwrap();
+        let cursor = comp_src.rfind("gre").unwrap() + 3;
+        cmd_tx
+            .send(BackendCommand::RequestCompletions {
+                doc_id: 7,
+                version: 3,
+                request_id: 99,
+                cursor_byte: cursor,
+                manual: true,
+            })
+            .unwrap();
+
+        let mut saw_comp = false;
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline && !saw_comp {
+            if let Ok(BackendEvent::CompletionsReady(list)) =
+                event_rx.recv_timeout(Duration::from_millis(100))
+            {
+                if list.request_id == 99 {
+                    assert!(list.items.iter().any(|i| i.label == "greet_persian"));
+                    saw_comp = true;
+                }
+            }
+        }
+        assert!(saw_comp, "expected completions on Persian file");
+
+        cmd_tx.send(BackendCommand::Shutdown).unwrap();
+        handle.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

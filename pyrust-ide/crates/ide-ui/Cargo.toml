@@ -24,5 +24,8 @@ ide-runtime.workspace = true
 ide-search.workspace = true
 ide-terminal.workspace = true
 
+[target.'cfg(target_os = "windows")'.dependencies]
+raw-window-handle.workspace = true
+
 [target.'cfg(windows)'.build-dependencies]
 winresource = "0.1"

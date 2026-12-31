@@ -64,6 +64,35 @@ pub struct NotebookDocument {
     structural_dirty: bool,
 }
 
+/// Returns a minimal valid Jupyter Notebook JSON (`nbformat` 4.5) matching `NotebookDocument`.
+pub fn minimal_notebook_json() -> String {
+    let root = json!({
+        "cells": [
+            {
+                "cell_type": "code",
+                "execution_count": null,
+                "id": "cell-1",
+                "metadata": {},
+                "outputs": [],
+                "source": []
+            }
+        ],
+        "metadata": {
+            "kernelspec": {
+                "display_name": "Python 3",
+                "language": "python",
+                "name": "python3"
+            },
+            "language_info": {
+                "name": "python"
+            }
+        },
+        "nbformat": 4,
+        "nbformat_minor": 5
+    });
+    serde_json::to_string_pretty(&root).unwrap_or_else(|_| "{}".to_owned())
+}
+
 impl NotebookDocument {
     pub fn from_file(path: PathBuf) -> io::Result<Self> {
         let content = fs::read_to_string(&path)?;
@@ -439,4 +468,42 @@ fn outputs_to_json(outputs: &[CellOutput]) -> Vec<Value> {
             CellOutput::ImagePlaceholder(_) => None,
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn minimal_notebook_json_loads_and_saves_preserving_metadata() {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "pyrust_notebook_min_{}_{nonce}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("empty.ipynb");
+        fs::write(&path, minimal_notebook_json()).unwrap();
+
+        let mut nb = NotebookDocument::from_file(path.clone()).expect("load minimal notebook");
+        assert_eq!(nb.cells.len(), 1);
+        assert_eq!(nb.cells[0].kind, CellKind::Code);
+        assert_eq!(nb.cells[0].execution_count, None);
+        assert!(nb.cells[0].outputs.is_empty());
+        assert_eq!(nb.cells[0].doc.to_string_content(), "");
+        assert!(!nb.is_dirty());
+
+        nb.save().expect("save minimal notebook");
+        let saved: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(saved["nbformat"], 4);
+        assert_eq!(saved["nbformat_minor"], 5);
+        assert_eq!(saved["metadata"]["kernelspec"]["name"], "python3");
+        assert_eq!(saved["cells"][0]["id"], "cell-1");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

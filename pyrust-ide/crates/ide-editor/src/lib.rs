@@ -5,7 +5,7 @@ mod syntax;
 
 pub use document::{CursorState, Document};
 pub use folding::{extract_python_folds, FoldKind, FoldRange, FoldState};
-pub use notebook::{CellKind, CellOutput, NotebookCell, NotebookDocument};
+pub use notebook::{minimal_notebook_json, CellKind, CellOutput, NotebookCell, NotebookDocument};
 pub use syntax::HighlightKind;
 
 use std::fs::File;

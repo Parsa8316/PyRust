@@ -852,3 +852,98 @@ pub fn apply_editor_font(
     }
     ctx.set_fonts(fonts);
 }
+
+pub type TitleBarThemeKey = (bool, Color32, Color32);
+
+pub(crate) fn title_bar_theme_key(theme: &IdeTheme) -> TitleBarThemeKey {
+    (!theme.is_light, theme.chrome_bg, theme.text_primary)
+}
+
+/// Converts an RGB `Color32` to Win32 `COLORREF` format (`0x00BBGGRR`, NOT `0x00RRGGBB`).
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+pub(crate) const fn color32_to_colorref(color: Color32) -> u32 {
+    (color.r() as u32) | ((color.g() as u32) << 8) | ((color.b() as u32) << 16)
+}
+
+#[cfg(target_os = "windows")]
+pub fn apply_windows_title_bar_theme(
+    handle_result: Result<raw_window_handle::WindowHandle<'_>, raw_window_handle::HandleError>,
+    theme: &IdeTheme,
+) -> Option<TitleBarThemeKey> {
+    use raw_window_handle::RawWindowHandle;
+    use std::ffi::c_void;
+    use std::mem::size_of;
+
+    const DWMWA_USE_IMMERSIVE_DARK_MODE: u32 = 20;
+    const DWMWA_CAPTION_COLOR: u32 = 35;
+    const DWMWA_TEXT_COLOR: u32 = 36;
+
+    #[link(name = "dwmapi")]
+    extern "system" {
+        fn DwmSetWindowAttribute(
+            hwnd: isize,
+            dw_attribute: u32,
+            pv_attribute: *const c_void,
+            cb_attribute: u32,
+        ) -> i32;
+    }
+
+    let handle = handle_result.ok()?;
+    let RawWindowHandle::Win32(win32) = handle.as_raw() else {
+        return None;
+    };
+    let hwnd = win32.hwnd.get();
+    let key = title_bar_theme_key(theme);
+    let dark_mode_flag: i32 = i32::from(key.0);
+    let caption_colorref: u32 = color32_to_colorref(key.1);
+    let text_colorref: u32 = color32_to_colorref(key.2);
+
+    unsafe {
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_USE_IMMERSIVE_DARK_MODE,
+            (&dark_mode_flag as *const i32).cast::<c_void>(),
+            size_of::<i32>() as u32,
+        );
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_CAPTION_COLOR,
+            (&caption_colorref as *const u32).cast::<c_void>(),
+            size_of::<u32>() as u32,
+        );
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_TEXT_COLOR,
+            (&text_colorref as *const u32).cast::<c_void>(),
+            size_of::<u32>() as u32,
+        );
+    }
+
+    Some(key)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{color32_to_colorref, title_bar_theme_key, IdeTheme};
+    use egui::Color32;
+    use ide_core::ThemeId;
+
+    #[test]
+    fn color32_converts_to_win32_bgr_colorref() {
+        assert_eq!(color32_to_colorref(Color32::from_rgb(0x11, 0x22, 0x33)), 0x0033_2211);
+        assert_eq!(color32_to_colorref(Color32::from_rgb(0xFF, 0x00, 0x00)), 0x0000_00FF);
+        assert_eq!(color32_to_colorref(Color32::from_rgb(0x00, 0x00, 0xFF)), 0x00FF_0000);
+        assert_eq!(color32_to_colorref(Color32::from_rgb(0x2B, 0x2D, 0x30)), 0x0030_2D2B);
+
+        let dark = IdeTheme::from_id(ThemeId::JetBrainsDark);
+        assert_eq!(
+            title_bar_theme_key(&dark),
+            (true, dark.chrome_bg, dark.text_primary)
+        );
+        let light = IdeTheme::from_id(ThemeId::JetBrainsLight);
+        assert_eq!(
+            title_bar_theme_key(&light),
+            (false, light.chrome_bg, light.text_primary)
+        );
+    }
+}

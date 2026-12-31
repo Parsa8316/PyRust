@@ -147,16 +147,17 @@ impl NoqaLine {
 
 fn parse_noqa_lines(source: &str) -> Vec<NoqaLine> {
     let mut result = Vec::new();
-    let mut in_triple: Option<(u8, bool)> = None;
+    let mut in_triple: Option<(char, bool)> = None;
     for raw_line in source.split('\n') {
         let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
         let mut entry = NoqaLine::default();
         if let Some(comment) = find_line_comment(line, &mut in_triple) {
             let lower = comment.to_ascii_lowercase();
             if let Some(idx) = lower.find("noqa") {
-                let before_ok = idx == 0
-                    || !lower.as_bytes()[idx - 1].is_ascii_alphanumeric()
-                        && lower.as_bytes()[idx - 1] != b'_';
+                let before_ok = lower
+                    .get(..idx)
+                    .and_then(|s| s.chars().next_back())
+                    .is_none_or(|ch| !ch.is_ascii_alphanumeric() && ch != '_');
                 if before_ok {
                     let after = lower[idx + 4..].trim_start();
                     if let Some(rest) = after.strip_prefix(':') {
@@ -189,51 +190,57 @@ fn is_suppressed(noqa: &[NoqaLine], line: u32, code: &str) -> bool {
         .is_some_and(|n| n.suppresses(code))
 }
 
-fn find_line_comment<'a>(line: &'a str, in_triple: &mut Option<(u8, bool)>) -> Option<&'a str> {
-    let bytes = line.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
+fn find_line_comment<'a>(line: &'a str, in_triple: &mut Option<(char, bool)>) -> Option<&'a str> {
+    let mut chars = line.char_indices().peekable();
+    while let Some((idx, ch)) = chars.next() {
         if let Some((quote, is_raw)) = *in_triple {
-            if !is_raw && bytes[i] == b'\\' {
-                i += 2;
+            if !is_raw && ch == '\\' {
+                let _ = chars.next();
                 continue;
             }
-            if i + 2 < bytes.len()
-                && bytes[i] == quote
-                && bytes[i + 1] == quote
-                && bytes[i + 2] == quote
+            if ch == quote
+                && line
+                    .get(idx..)
+                    .is_some_and(|rest| {
+                        let mut q = rest.chars();
+                        q.next() == Some(quote)
+                            && q.next() == Some(quote)
+                            && q.next() == Some(quote)
+                    })
             {
                 *in_triple = None;
-                i += 3;
+                let _ = chars.next();
+                let _ = chars.next();
                 continue;
             }
-            i += 1;
             continue;
         }
-        match bytes[i] {
-            b'#' => return Some(&line[i + 1..]),
-            b'\'' | b'"' => {
-                let quote = bytes[i];
-                let is_raw = has_raw_string_prefix(bytes, i);
-                if i + 2 < bytes.len() && bytes[i + 1] == quote && bytes[i + 2] == quote {
+        match ch {
+            '#' => return line.get(idx + 1..),
+            '\'' | '"' => {
+                let quote = ch;
+                let is_raw = has_raw_string_prefix(line.as_bytes(), idx);
+                let is_triple = line.get(idx..).is_some_and(|rest| {
+                    let mut q = rest.chars();
+                    q.next() == Some(quote) && q.next() == Some(quote) && q.next() == Some(quote)
+                });
+                if is_triple {
                     *in_triple = Some((quote, is_raw));
-                    i += 3;
+                    let _ = chars.next();
+                    let _ = chars.next();
                 } else {
-                    i += 1;
-                    while i < bytes.len() {
-                        if !is_raw && bytes[i] == b'\\' {
-                            i += 2;
+                    while let Some((_, sc)) = chars.next() {
+                        if !is_raw && sc == '\\' {
+                            let _ = chars.next();
                             continue;
                         }
-                        if bytes[i] == quote {
-                            i += 1;
+                        if sc == quote {
                             break;
                         }
-                        i += 1;
                     }
                 }
             }
-            _ => i += 1,
+            _ => {}
         }
     }
     None
@@ -389,10 +396,10 @@ fn collect_layer_b_indentation(
     let mut block_style: Option<IndentStyle> = None;
     let mut expect_indent: Option<u32> = None;
     let mut paren_depth: usize = 0;
-    let mut in_triple: Option<(u8, bool)> = None;
+    let mut in_triple: Option<(char, bool)> = None;
     let mut prev_continued = false;
     let mut logical_is_header = false;
-    let mut last_code_byte: Option<u8> = None;
+    let mut last_code_char: Option<char> = None;
     let mut last_code_line: u32 = 0;
     let mut last_code_end_col: u32 = 0;
     let mut last_code_end_byte: usize = 0;
@@ -426,14 +433,14 @@ fn collect_layer_b_indentation(
                     _ => break,
                 }
             }
-            let rest = &line[ws_bytes..];
+            let rest = line.get(ws_bytes..).unwrap_or("");
             if rest.is_empty() || rest.starts_with('#') {
                 prev_continued = false;
                 continue;
             }
 
             let rest_chars = rest.chars().count() as u32;
-            let ws_chars = line[..ws_bytes].chars().count() as u32;
+            let ws_chars = line.get(..ws_bytes).map_or(0, |s| s.chars().count()) as u32;
             let highlight_end_col = ws_chars + rest_chars.min(24).max(1);
             let highlight_end_byte = (line_start_byte + line.len()).min(source.len());
 
@@ -565,113 +572,126 @@ fn collect_layer_b_indentation(
             }
 
             logical_is_header = starts_with_compound_header(rest);
-            last_code_byte = None;
+            last_code_char = None;
         }
 
-        // Scan code tokens on this physical line (tracking delimiters, strings, comments, `\`).
-        let bytes = line.as_bytes();
-        let mut i = 0usize;
+        // Scan code tokens on this physical line using Unicode char boundaries (safe for UTF-8).
+        let mut chars = line.char_indices().peekable();
+        let mut char_col: u32 = 0;
         let mut ends_with_backslash = false;
 
-        while i < bytes.len() {
+        while let Some((idx, ch)) = chars.next() {
+            char_col += 1;
+            let char_end = idx + ch.len_utf8();
+
             if let Some((quote, is_raw)) = in_triple {
-                if !is_raw && bytes[i] == b'\\' {
-                    i += 2;
+                if !is_raw && ch == '\\' {
+                    if chars.next().is_some() {
+                        char_col += 1;
+                    }
                     continue;
                 }
-                if i + 2 < bytes.len()
-                    && bytes[i] == quote
-                    && bytes[i + 1] == quote
-                    && bytes[i + 2] == quote
+                if ch == quote
+                    && line.get(idx..).is_some_and(|rest| {
+                        let mut q = rest.chars();
+                        q.next() == Some(quote)
+                            && q.next() == Some(quote)
+                            && q.next() == Some(quote)
+                    })
                 {
                     in_triple = None;
-                    last_code_byte = Some(quote);
+                    let _ = chars.next();
+                    let _ = chars.next();
+                    char_col += 2;
+                    last_code_char = Some(quote);
                     last_code_line = line_no;
-                    last_code_end_col = line[..i + 3].chars().count() as u32;
-                    last_code_end_byte = line_start_byte + i + 3;
-                    i += 3;
+                    last_code_end_col = char_col;
+                    last_code_end_byte = line_start_byte + idx + 3;
                     continue;
                 }
-                i += 1;
                 continue;
             }
 
-            let b = bytes[i];
-            match b {
-                b'#' => break,
-                b' ' | b'\t' => {
-                    i += 1;
-                }
-                b'\\' => {
-                    let after = line[i + 1..].trim_start();
+            match ch {
+                '#' => break,
+                ' ' | '\t' => {}
+                '\\' => {
+                    let after = line.get(char_end..).unwrap_or("").trim_start();
                     if after.is_empty() {
                         ends_with_backslash = true;
                         break;
                     }
-                    i += 1;
                 }
-                b'\'' | b'"' => {
-                    let quote = b;
-                    let is_raw = has_raw_string_prefix(bytes, i);
-                    if i + 2 < bytes.len() && bytes[i + 1] == quote && bytes[i + 2] == quote {
+                '\'' | '"' => {
+                    let quote = ch;
+                    let is_raw = has_raw_string_prefix(line.as_bytes(), idx);
+                    let is_triple = line.get(idx..).is_some_and(|rest| {
+                        let mut q = rest.chars();
+                        q.next() == Some(quote)
+                            && q.next() == Some(quote)
+                            && q.next() == Some(quote)
+                    });
+                    if is_triple {
                         in_triple = Some((quote, is_raw));
-                        i += 3;
+                        let _ = chars.next();
+                        let _ = chars.next();
+                        char_col += 2;
                     } else {
-                        i += 1;
-                        while i < bytes.len() {
-                            if !is_raw && bytes[i] == b'\\' {
-                                i += 2;
+                        let mut end_byte = char_end;
+                        while let Some((sidx, sc)) = chars.next() {
+                            char_col += 1;
+                            end_byte = sidx + sc.len_utf8();
+                            if !is_raw && sc == '\\' {
+                                if let Some((eidx, ec)) = chars.next() {
+                                    char_col += 1;
+                                    end_byte = eidx + ec.len_utf8();
+                                }
                                 continue;
                             }
-                            if bytes[i] == quote {
-                                i += 1;
+                            if sc == quote {
                                 break;
                             }
-                            i += 1;
                         }
-                        last_code_byte = Some(quote);
+                        last_code_char = Some(quote);
                         last_code_line = line_no;
-                        last_code_end_col = line[..i.min(bytes.len())].chars().count() as u32;
-                        last_code_end_byte = line_start_byte + i.min(bytes.len());
+                        last_code_end_col = char_col;
+                        last_code_end_byte = line_start_byte + end_byte;
                     }
                     ends_with_backslash = false;
                 }
-                b'(' | b'[' | b'{' => {
+                '(' | '[' | '{' => {
                     paren_depth += 1;
-                    last_code_byte = Some(b);
+                    last_code_char = Some(ch);
                     last_code_line = line_no;
-                    last_code_end_col = line[..i + 1].chars().count() as u32;
-                    last_code_end_byte = line_start_byte + i + 1;
+                    last_code_end_col = char_col;
+                    last_code_end_byte = line_start_byte + char_end;
                     ends_with_backslash = false;
-                    i += 1;
                 }
-                b')' | b']' | b'}' => {
+                ')' | ']' | '}' => {
                     paren_depth = paren_depth.saturating_sub(1);
-                    last_code_byte = Some(b);
+                    last_code_char = Some(ch);
                     last_code_line = line_no;
-                    last_code_end_col = line[..i + 1].chars().count() as u32;
-                    last_code_end_byte = line_start_byte + i + 1;
+                    last_code_end_col = char_col;
+                    last_code_end_byte = line_start_byte + char_end;
                     ends_with_backslash = false;
-                    i += 1;
                 }
                 _ => {
-                    last_code_byte = Some(b);
+                    last_code_char = Some(ch);
                     last_code_line = line_no;
-                    last_code_end_col = line[..i + 1].chars().count() as u32;
-                    last_code_end_byte = line_start_byte + i + 1;
+                    last_code_end_col = char_col;
+                    last_code_end_byte = line_start_byte + char_end;
                     ends_with_backslash = false;
-                    i += 1;
                 }
             }
         }
 
         prev_continued = ends_with_backslash && in_triple.is_none();
         if in_triple.is_none() && paren_depth == 0 && !prev_continued {
-            if logical_is_header && last_code_byte == Some(b':') {
+            if logical_is_header && last_code_char == Some(':') {
                 expect_indent = Some(last_code_line);
             }
             logical_is_header = false;
-            last_code_byte = None;
+            last_code_char = None;
         }
     }
 
@@ -2520,3 +2540,41 @@ const PYTHON_BUILTIN_MODULES: &[&str] = &[
     "_sqlite3", "_ssl", "_statistics", "_symtable", "_typing", "_uuid", "_warnings",
     "_winapi",
 ];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn layer_b_and_diagnostics_handle_persian_utf8_and_escapes_without_panicking() {
+        let src = concat!(
+            "# کامنت فارسی با ی و ک\r\n",
+            "ی\r\n",
+            "def f():\r\n",
+            "    s = \"متن \\ی 🚀\"  # noqa: F821\n",
+            "    \"\"\"توضیحات\n",
+            "ی در ابتدای خط\n",
+            "    \\ک\"\"\"\r\n",
+            "  ک\r\n",
+        );
+        let doc = ParsedDocument::parse(src.to_owned()).expect("parse");
+        let empty_mods = HashSet::new();
+        let resolve = |_: &str| false;
+        let ctx = DiagnosticsContext {
+            doc_id: Some(1),
+            path: None,
+            workspace_modules: &empty_mods,
+            cold_stdlib_ready: false,
+            resolve_cold_module: &resolve,
+        };
+        let diags = collect_diagnostics(&doc, &ctx);
+        assert!(
+            diags.iter().any(|d| d.code.as_deref() == Some("E104") && d.line == 7),
+            "expected E104 for misaligned leading Persian line, got: {diags:?}"
+        );
+        assert!(
+            diags.iter().any(|d| d.code.as_deref() == Some("F821") && d.line == 1),
+            "expected F821 for stray `ی` on line 2, got: {diags:?}"
+        );
+    }
+}

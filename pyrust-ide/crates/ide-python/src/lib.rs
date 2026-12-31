@@ -3,7 +3,16 @@ mod diagnostics;
 mod extract;
 mod goto_definition;
 mod parser;
+mod pyrefly_lsp;
 mod quick_open;
+
+pub use pyrefly_lsp::{
+    byte_offset_to_lsp_position, discover_pyrefly, discover_pyrefly_executable,
+    encode_lsp_message, file_uri_to_path, filter_and_rank_completions, is_python_lsp_path,
+    lsp_position_to_char_and_byte, normalize_pyrefly_user_path, parse_completion_response,
+    parse_definition_response, parse_hover_response, parse_publish_diagnostics, path_to_file_uri,
+    LspMessageDecoder, PyreflyClient, PyreflyDiscovery, PyreflyEvent,
+};
 
 use extract::{extract_cold_file, extract_file, FileExtraction};
 use ide_core::{CompletionList, DefinitionLocation, Diagnostic, InterpreterEnv, QuickOpenItem};
@@ -367,6 +376,52 @@ impl AnalysisHost {
 
     pub fn goto_definition(&self, doc_id: u64, cursor_byte: usize) -> Option<DefinitionLocation> {
         goto_definition::resolve_goto_definition(self, doc_id, cursor_byte)
+    }
+
+    /// Returns `(line_0based, utf16_col, replace_start_byte, replace_end_byte)` for LSP requests.
+    pub fn lsp_cursor_context(
+        &self,
+        doc_id: u64,
+        cursor_byte: usize,
+    ) -> Option<(u32, u32, usize, usize)> {
+        let state = self.open_docs.get(&doc_id)?;
+        let source = state.parsed.source();
+        let clamped = completions::snap_to_char_boundary(source, cursor_byte.min(source.len()));
+        let (line, utf16_col) = byte_offset_to_lsp_position(source, clamped);
+        let (replace_start, _, _) = completions::parse_completion_context(source, clamped);
+        Some((line, utf16_col, replace_start, clamped))
+    }
+
+    /// Extracts the identifier prefix slice immediately preceding `cursor_byte` for filtering LSP items.
+    pub fn completion_prefix(&self, doc_id: u64, cursor_byte: usize) -> String {
+        let Some(state) = self.open_docs.get(&doc_id) else {
+            return String::new();
+        };
+        let source = state.parsed.source();
+        let clamped = completions::snap_to_char_boundary(source, cursor_byte.min(source.len()));
+        completions::parse_completion_context(source, clamped).1
+    }
+
+    /// Returns the current text buffer of an open document (used for LSP sync and UTF-16 mapping).
+    pub fn open_doc_source(&self, doc_id: u64) -> Option<&str> {
+        self.open_docs.get(&doc_id).map(|d| d.parsed.source())
+    }
+
+    /// Lists `(doc_id, path)` for all currently open Python documents that exist on disk.
+    pub fn open_python_doc_ids_and_paths(&self) -> Vec<(u64, PathBuf)> {
+        self.open_docs
+            .iter()
+            .filter_map(|(&id, state)| {
+                let path = state.path.as_ref()?;
+                is_python_lsp_path(path).then(|| (id, path.clone()))
+            })
+            .collect()
+    }
+
+    /// Finds an open document matching `path` (normalized for Windows drive/verbatim quirks).
+    pub fn open_doc_id_for_path(&self, path: &Path) -> Option<u64> {
+        let norm = normalize_path(path);
+        self.path_to_open_doc.get(&norm).copied()
     }
 
     pub fn search_files(&self, query: &str, recent_paths: &[PathBuf]) -> Vec<QuickOpenItem> {
@@ -1929,5 +1984,62 @@ def helper(x: int) -> int:
         let _ = fs::remove_dir_all(&cache);
         let _ = fs::remove_dir_all(&stdlib);
         let _ = fs::remove_dir_all(&site);
+    }
+
+    #[test]
+    fn persian_utf8_diagnostics_completions_goto_and_clearing() {
+        let mut host = AnalysisHost::new();
+        // Includes leading Persian char `ی`, `ک`, Persian comments/strings, escaped `\ی`, emoji, and CRLF.
+        let broken = concat!(
+            "# سلام کتابخانه  # noqa\r\n",
+            "ی\r\n",
+            "def محاسبه_سود(مقدار):\r\n",
+            "    متن = \"ی ک 🚀\\ی\"\r\n",
+            "    return متن\r\n",
+            "\r\n",
+            "def show():\r\n",
+            "    print(\"سلام\")\r\n",
+            "    ی = محاسبه_سود(1)\r\n",
+            "    return ی\r\n",
+        );
+        let diags = host.update_document(77, None, 1, Arc::from(broken));
+        assert!(
+            diags.iter().any(|d| d.line == 1 && d.code.as_deref() == Some("F821")),
+            "expected F821 for stray `ی` on line 2 without panicking, got: {diags:?}"
+        );
+
+        // Fix the error and confirm diagnostics clear completely to empty (`[]`).
+        let fixed_clean = concat!(
+            "# سلام کتابخانه\r\n",
+            "def target_fn(val):\r\n",
+            "    \"\"\"توضیحات فارسی 🚀\"\"\"\r\n",
+            "    label = \"ی ک \\ی\"\r\n",
+            "    return f\"{label}: {val}\"\r\n",
+            "\r\n",
+            "def caller():\r\n",
+            "    x = \"سلام\"  # فارسی\r\n",
+            "    return target_fn(x)\r\n",
+        );
+        let cleared = host.update_document(77, None, 2, Arc::from(fixed_clean));
+        assert!(
+            cleared.is_empty(),
+            "expected diagnostics to clear to empty after fixing Persian file, got: {cleared:?}"
+        );
+
+        // Autocomplete & Go to Definition on a buffer with Persian text, emoji, and CRLF.
+        let with_prefix = format!("{fixed_clean}    ta\r\n");
+        host.update_document(77, None, 3, Arc::from(with_prefix.as_str()));
+        let comp_cursor = with_prefix.rfind("ta").unwrap() + 2;
+        let list = host.completions(77, 3, 1, comp_cursor, true);
+        assert!(
+            list.items.iter().any(|i| i.label == "target_fn"),
+            "expected target_fn completion, got: {:?}",
+            list.items
+        );
+
+        let goto_cursor = with_prefix.rfind("target_fn").unwrap() + 3;
+        let loc = host.goto_definition(77, goto_cursor).expect("goto target_fn");
+        assert_eq!(loc.doc_id, Some(77));
+        assert_eq!(loc.line, 1);
     }
 }

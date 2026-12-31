@@ -8,6 +8,9 @@ use std::path::{Path, PathBuf};
 pub const MAX_RECENT_WORKSPACES: usize = 10;
 pub const MAX_WORKSPACE_SESSIONS: usize = 25;
 pub const MAX_SESSION_OPEN_FILES: usize = 20;
+pub const DEFAULT_SCROLL_SPEED: f32 = 1.0;
+pub const MIN_SCROLL_SPEED: f32 = 0.25;
+pub const MAX_SCROLL_SPEED: f32 = 5.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum ThemeId {
@@ -102,6 +105,10 @@ pub enum AutoSaveMode {
 
 fn default_ui_font_size() -> f32 {
     14.0
+}
+
+fn default_scroll_speed() -> f32 {
+    DEFAULT_SCROLL_SPEED
 }
 
 fn default_true() -> bool {
@@ -210,6 +217,8 @@ pub struct IdeSettings {
 
     // Editor
     pub tab_size: usize,
+    #[serde(default = "default_scroll_speed")]
+    pub scroll_speed: f32,
     pub auto_close_pairs: bool,
     pub show_indent_guides: bool,
     pub show_occurrence_highlights: bool,
@@ -224,6 +233,10 @@ pub struct IdeSettings {
     pub preferred_shell: String,
     pub use_uv_when_available: bool,
     pub debug_just_my_code: bool,
+    #[serde(default = "default_true")]
+    pub enable_pyrefly: bool,
+    #[serde(default)]
+    pub pyrefly_path: Option<String>,
     pub reopen_last_workspace: bool,
     pub restore_open_tabs: bool,
     pub default_projects_dir: Option<PathBuf>,
@@ -255,6 +268,7 @@ impl Default for IdeSettings {
             file_label_display: FileLabelDisplayMode::IconAndType,
             welcome_tab_mode: WelcomeTabMode::ShowWithoutHeader,
             tab_size: 4,
+            scroll_speed: default_scroll_speed(),
             auto_close_pairs: true,
             show_indent_guides: true,
             show_occurrence_highlights: true,
@@ -267,6 +281,8 @@ impl Default for IdeSettings {
             preferred_shell: "Auto".to_owned(),
             use_uv_when_available: true,
             debug_just_my_code: true,
+            enable_pyrefly: true,
+            pyrefly_path: None,
             reopen_last_workspace: true,
             restore_open_tabs: true,
             default_projects_dir: None,
@@ -284,6 +300,11 @@ impl IdeSettings {
         self.editor_font_size = self.editor_font_size.clamp(10.0, 28.0);
         self.terminal_font_size = self.terminal_font_size.clamp(10.0, 24.0);
         self.line_height_multiplier = self.line_height_multiplier.clamp(1.2, 1.9);
+        self.scroll_speed = if self.scroll_speed.is_finite() {
+            self.scroll_speed.clamp(MIN_SCROLL_SPEED, MAX_SCROLL_SPEED)
+        } else {
+            DEFAULT_SCROLL_SPEED
+        };
         self.tab_size = if self.tab_size == 2 { 2 } else { 4 };
         if let AutoSaveMode::AfterDelay { delay_ms } = &mut self.auto_save {
             *delay_ms = (*delay_ms).clamp(500, 30_000);
@@ -304,6 +325,14 @@ impl IdeSettings {
         }
         if self.preferred_shell.trim().is_empty() {
             self.preferred_shell = "Auto".to_owned();
+        }
+        if let Some(ref mut path) = self.pyrefly_path {
+            let trimmed = path.trim().to_owned();
+            if trimmed.is_empty() {
+                self.pyrefly_path = None;
+            } else {
+                *path = trimmed;
+            }
         }
         self
     }
@@ -653,6 +682,109 @@ mod tests {
         assert!(!notif_loaded.notifications_enabled);
         assert!(!notif_loaded.notify_updates);
         assert!(!notif_loaded.notify_star_prompt);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn scroll_speed_defaults_deserializes_and_clamps() {
+        let dir = temp_config_dir("scroll_speed");
+        let path = dir.join("settings.json");
+
+        assert_eq!(IdeSettings::default().scroll_speed, DEFAULT_SCROLL_SPEED);
+        assert_eq!(DEFAULT_SCROLL_SPEED, 1.0);
+
+        // Existing config files missing `scroll_speed` default smoothly to 1.0.
+        fs::write(&path, r#"{"theme": "JetBrainsDark", "tab_size": 2}"#).unwrap();
+        let legacy = load_settings_from_path(&path);
+        assert_eq!(legacy.scroll_speed, 1.0);
+        assert_eq!(legacy.tab_size, 2);
+
+        // Roundtrip valid value.
+        save_settings_to_path(
+            &path,
+            &IdeSettings {
+                scroll_speed: 2.25,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(load_settings_from_path(&path).scroll_speed, 2.25);
+
+        // Clamp lower and upper bounds.
+        save_settings_to_path(
+            &path,
+            &IdeSettings {
+                scroll_speed: 0.05,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(load_settings_from_path(&path).scroll_speed, MIN_SCROLL_SPEED);
+
+        save_settings_to_path(
+            &path,
+            &IdeSettings {
+                scroll_speed: 12.0,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(load_settings_from_path(&path).scroll_speed, MAX_SCROLL_SPEED);
+
+        // Non-finite values sanitize back to default.
+        let sanitized_nan = IdeSettings {
+            scroll_speed: f32::NAN,
+            ..Default::default()
+        }
+        .sanitized();
+        assert_eq!(sanitized_nan.scroll_speed, DEFAULT_SCROLL_SPEED);
+        let sanitized_inf = IdeSettings {
+            scroll_speed: f32::INFINITY,
+            ..Default::default()
+        }
+        .sanitized();
+        assert_eq!(sanitized_inf.scroll_speed, DEFAULT_SCROLL_SPEED);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pyrefly_settings_default_deserialize_and_sanitize() {
+        let dir = temp_config_dir("pyrefly");
+        let path = dir.join("settings.json");
+
+        let defaults = IdeSettings::default();
+        assert!(defaults.enable_pyrefly);
+        assert_eq!(defaults.pyrefly_path, None);
+
+        // Legacy config missing Pyrefly keys defaults cleanly.
+        fs::write(&path, r#"{"theme": "JetBrainsDark"}"#).unwrap();
+        let legacy = load_settings_from_path(&path);
+        assert!(legacy.enable_pyrefly);
+        assert_eq!(legacy.pyrefly_path, None);
+
+        // Roundtrip custom path with whitespace trimming.
+        save_settings_to_path(
+            &path,
+            &IdeSettings {
+                enable_pyrefly: false,
+                pyrefly_path: Some("  C:\\tools\\pyrefly.exe  ".to_owned()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let loaded = load_settings_from_path(&path);
+        assert!(!loaded.enable_pyrefly);
+        assert_eq!(loaded.pyrefly_path.as_deref(), Some(r"C:\tools\pyrefly.exe"));
+
+        // Blank custom path sanitizes to None.
+        let sanitized = IdeSettings {
+            pyrefly_path: Some("   ".to_owned()),
+            ..Default::default()
+        }
+        .sanitized();
+        assert_eq!(sanitized.pyrefly_path, None);
 
         let _ = fs::remove_dir_all(&dir);
     }

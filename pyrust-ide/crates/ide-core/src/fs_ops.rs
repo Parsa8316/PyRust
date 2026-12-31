@@ -1,7 +1,100 @@
 use std::fs::{self, OpenOptions};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum NewFileKind {
+    #[default]
+    Python,
+    Notebook,
+    Text,
+    Custom,
+}
+
+impl NewFileKind {
+    pub const ALL: &'static [Self] = &[Self::Python, Self::Notebook, Self::Text, Self::Custom];
+
+    pub fn extension(self) -> Option<&'static str> {
+        match self {
+            Self::Python => Some(".py"),
+            Self::Notebook => Some(".ipynb"),
+            Self::Text => Some(".txt"),
+            Self::Custom => None,
+        }
+    }
+
+    pub fn locale_key(self) -> &'static str {
+        match self {
+            Self::Python => "dialog.new_file.type.python",
+            Self::Notebook => "dialog.new_file.type.notebook",
+            Self::Text => "dialog.new_file.type.text",
+            Self::Custom => "dialog.new_file.type.custom",
+        }
+    }
+
+    pub fn hint_locale_key(self) -> &'static str {
+        match self {
+            Self::Python => "dialog.new_file.hint.python",
+            Self::Notebook => "dialog.new_file.hint.notebook",
+            Self::Text => "dialog.new_file.hint.text",
+            Self::Custom => "dialog.new_file.hint.custom",
+        }
+    }
+}
+
+fn ends_with_extension_ci(name: &str, ext_with_dot: &str) -> bool {
+    let name_bytes = name.as_bytes();
+    let ext_bytes = ext_with_dot.as_bytes();
+    name_bytes.len() >= ext_bytes.len()
+        && name_bytes[name_bytes.len() - ext_bytes.len()..].eq_ignore_ascii_case(ext_bytes)
+}
+
+/// Resolves the final filename for a New File dialog choice.
+///
+/// For `Python`, `Notebook`, and `Text`, appends `.py`, `.ipynb`, or `.txt` unless the user
+/// already typed that exact extension (case-insensitive, preventing duplicates like `a.py.py`).
+/// For `Custom`, returns the trimmed name as entered without forcing any extension.
+pub fn resolve_new_file_name(raw_name: &str, kind: NewFileKind) -> String {
+    let trimmed = raw_name.trim();
+    if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
+        return trimmed.to_owned();
+    }
+    match kind.extension() {
+        Some(ext) if !ends_with_extension_ci(trimmed, ext) => format!("{trimmed}{ext}"),
+        _ => trimmed.to_owned(),
+    }
+}
+
+/// Returns a minimal valid Jupyter Notebook JSON document (`nbformat` 4.5) with one empty code cell.
+pub fn minimal_notebook_json() -> String {
+    serde_json::to_string_pretty(&serde_json::json!({
+        "cells": [
+            {
+                "cell_type": "code",
+                "execution_count": null,
+                "id": "cell-1",
+                "metadata": {},
+                "outputs": [],
+                "source": []
+            }
+        ],
+        "metadata": {
+            "kernelspec": {
+                "display_name": "Python 3",
+                "language": "python",
+                "name": "python3"
+            },
+            "language_info": {
+                "name": "python"
+            }
+        },
+        "nbformat": 4,
+        "nbformat_minor": 5
+    }))
+    .unwrap_or_else(|_| "{}".to_owned())
+}
 
 const WINDOWS_RESERVED_NAMES: &[&str] = &[
     "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
@@ -42,6 +135,15 @@ pub fn validate_entry_name(name: &str) -> Result<(), String> {
 
 /// Creates a new empty file inside `parent_dir`, failing if an entry already exists there.
 pub fn create_file(parent_dir: &Path, name: &str) -> Result<PathBuf, String> {
+    create_file_with_contents(parent_dir, name, &[])
+}
+
+/// Creates a new file with `contents` inside `parent_dir`, failing if an entry already exists.
+pub fn create_file_with_contents(
+    parent_dir: &Path,
+    name: &str,
+    contents: &[u8],
+) -> Result<PathBuf, String> {
     validate_entry_name(name)?;
     if !parent_dir.is_dir() {
         return Err(format!(
@@ -50,7 +152,7 @@ pub fn create_file(parent_dir: &Path, name: &str) -> Result<PathBuf, String> {
         ));
     }
     let target = parent_dir.join(name);
-    OpenOptions::new()
+    let mut file = OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(&target)
@@ -61,7 +163,29 @@ pub fn create_file(parent_dir: &Path, name: &str) -> Result<PathBuf, String> {
                 format!("Failed to create '{name}': {e}")
             }
         })?;
+    if !contents.is_empty() {
+        if let Err(e) = file.write_all(contents) {
+            drop(file);
+            let _ = fs::remove_file(&target);
+            return Err(format!("Failed to write '{name}': {e}"));
+        }
+    }
     Ok(target)
+}
+
+/// Creates a new file inside `parent_dir` using `kind` extension and template rules.
+pub fn create_new_file(
+    parent_dir: &Path,
+    raw_name: &str,
+    kind: NewFileKind,
+) -> Result<PathBuf, String> {
+    let final_name = resolve_new_file_name(raw_name, kind);
+    let contents = if kind == NewFileKind::Notebook {
+        minimal_notebook_json()
+    } else {
+        String::new()
+    };
+    create_file_with_contents(parent_dir, &final_name, contents.as_bytes())
 }
 
 /// Creates a new directory inside `parent_dir`, failing if an entry already exists there.
@@ -615,5 +739,88 @@ mod tests {
             format_windows_explorer_select_arg(Path::new(r"\\?\C:\پروژه تست\فایل.py")),
             r#"/select,"C:\پروژه تست\فایل.py""#
         );
+    }
+
+    #[test]
+    fn resolves_new_file_extensions_without_duplicates() {
+        assert_eq!(NewFileKind::default(), NewFileKind::Python);
+
+        // Python
+        assert_eq!(resolve_new_file_name("script", NewFileKind::Python), "script.py");
+        assert_eq!(resolve_new_file_name("script.py", NewFileKind::Python), "script.py");
+        assert_eq!(resolve_new_file_name("script.PY", NewFileKind::Python), "script.PY");
+        assert_eq!(resolve_new_file_name("v1.0_mod", NewFileKind::Python), "v1.0_mod.py");
+        assert_eq!(resolve_new_file_name("  app  ", NewFileKind::Python), "app.py");
+
+        // Notebook
+        assert_eq!(
+            resolve_new_file_name("analysis", NewFileKind::Notebook),
+            "analysis.ipynb"
+        );
+        assert_eq!(
+            resolve_new_file_name("analysis.ipynb", NewFileKind::Notebook),
+            "analysis.ipynb"
+        );
+        assert_eq!(
+            resolve_new_file_name("analysis.IPYNB", NewFileKind::Notebook),
+            "analysis.IPYNB"
+        );
+
+        // Text
+        assert_eq!(resolve_new_file_name("notes", NewFileKind::Text), "notes.txt");
+        assert_eq!(resolve_new_file_name("notes.txt", NewFileKind::Text), "notes.txt");
+        assert_eq!(resolve_new_file_name("notes.TXT", NewFileKind::Text), "notes.TXT");
+        assert_eq!(resolve_new_file_name("notes.draft", NewFileKind::Text), "notes.draft.txt");
+
+        // Custom
+        assert_eq!(resolve_new_file_name("config.json", NewFileKind::Custom), "config.json");
+        assert_eq!(resolve_new_file_name("README.md", NewFileKind::Custom), "README.md");
+        assert_eq!(resolve_new_file_name(".env", NewFileKind::Custom), ".env");
+        assert_eq!(resolve_new_file_name("Makefile", NewFileKind::Custom), "Makefile");
+
+        // Empty and dot guards remain invalid
+        assert_eq!(resolve_new_file_name("   ", NewFileKind::Python), "");
+        assert_eq!(resolve_new_file_name(".", NewFileKind::Python), ".");
+        assert_eq!(resolve_new_file_name("..", NewFileKind::Notebook), "..");
+    }
+
+    #[test]
+    fn create_new_file_writes_minimal_notebook_and_enforces_validation() {
+        let tmp = TempDir::new("new_file_kinds");
+
+        let py = create_new_file(&tmp.path, "hello", NewFileKind::Python).expect("create .py");
+        assert_eq!(py.file_name().and_then(|n| n.to_str()), Some("hello.py"));
+        assert_eq!(fs::read_to_string(&py).unwrap(), "");
+        assert!(create_new_file(&tmp.path, "hello.py", NewFileKind::Python).is_err());
+
+        let txt = create_new_file(&tmp.path, "notes.txt", NewFileKind::Text).expect("create .txt");
+        assert_eq!(txt.file_name().and_then(|n| n.to_str()), Some("notes.txt"));
+        assert_eq!(fs::read_to_string(&txt).unwrap(), "");
+
+        let custom = create_new_file(&tmp.path, ".env", NewFileKind::Custom).expect("create .env");
+        assert_eq!(custom.file_name().and_then(|n| n.to_str()), Some(".env"));
+        assert_eq!(fs::read_to_string(&custom).unwrap(), "");
+
+        let nb = create_new_file(&tmp.path, "demo", NewFileKind::Notebook).expect("create .ipynb");
+        assert_eq!(nb.file_name().and_then(|n| n.to_str()), Some("demo.ipynb"));
+        let raw = fs::read_to_string(&nb).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&raw).expect("valid JSON");
+        assert_eq!(parsed["nbformat"], 4);
+        assert_eq!(parsed["nbformat_minor"], 5);
+        assert!(parsed["metadata"]["kernelspec"].is_object());
+        assert!(parsed["metadata"]["language_info"].is_object());
+        let cells = parsed["cells"].as_array().expect("cells array");
+        assert_eq!(cells.len(), 1);
+        assert_eq!(cells[0]["cell_type"], "code");
+        assert!(cells[0]["execution_count"].is_null());
+        assert_eq!(cells[0]["outputs"], serde_json::json!([]));
+        assert_eq!(cells[0]["source"], serde_json::json!([]));
+
+        // Reject duplicates, empty, invalid chars, and dot names.
+        assert!(create_new_file(&tmp.path, "demo.ipynb", NewFileKind::Notebook).is_err());
+        assert!(create_new_file(&tmp.path, "   ", NewFileKind::Python).is_err());
+        assert!(create_new_file(&tmp.path, "bad/name", NewFileKind::Python).is_err());
+        assert!(create_new_file(&tmp.path, "bad*name", NewFileKind::Custom).is_err());
+        assert!(create_new_file(&tmp.path, "..", NewFileKind::Text).is_err());
     }
 }

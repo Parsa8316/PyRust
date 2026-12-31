@@ -5,7 +5,10 @@ use egui::{
     Color32, CursorIcon, Event, EventFilter, FontId, Galley, Id, Key, Order, PointerButton, Pos2,
     Rect, Rounding, Sense, Stroke, TextFormat,
 };
-use ide_core::{CompletionItem, CompletionKind, Diagnostic, DiagnosticSeverity, GutterDiffMark};
+use ide_core::{
+    CompletionItem, CompletionKind, Diagnostic, DiagnosticSeverity, GutterDiffMark, LocaleTable,
+    DEFAULT_SCROLL_SPEED, MAX_SCROLL_SPEED, MIN_SCROLL_SPEED,
+};
 use ide_editor::{Document, HighlightKind};
 use std::collections::BTreeSet;
 use std::ops::Range;
@@ -35,6 +38,7 @@ const INFO_COLOR: Color32 = Color32::from_rgb(0x90, 0x99, 0xA8);
 pub struct EditorViewConfig {
     pub editor_font_size: f32,
     pub line_height_multiplier: f32,
+    pub scroll_speed: f32,
     pub tab_size: usize,
     pub auto_close_pairs: bool,
     pub show_indent_guides: bool,
@@ -49,6 +53,7 @@ impl Default for EditorViewConfig {
         Self {
             editor_font_size: DEFAULT_EDITOR_FONT_SIZE,
             line_height_multiplier: 1.48,
+            scroll_speed: DEFAULT_SCROLL_SPEED,
             tab_size: 4,
             auto_close_pairs: true,
             show_indent_guides: true,
@@ -158,6 +163,7 @@ struct CaretBlinkState {
     last_activity: f64,
     last_cursor_head: usize,
     last_cursor_anchor: Option<usize>,
+    last_cursor_count: usize,
     last_version: u64,
     was_focused: bool,
     was_window_focused: bool,
@@ -188,6 +194,7 @@ fn update_caret_blink(
     let cursor_changed = prev.is_none_or(|p| {
         p.last_cursor_head != doc.cursor.head
             || p.last_cursor_anchor != doc.cursor.anchor
+            || p.last_cursor_count != doc.cursor_count()
             || p.last_version != doc.version
     });
     let focus_gained = prev.is_none_or(|p| !p.was_focused || !p.was_window_focused);
@@ -204,6 +211,7 @@ fn update_caret_blink(
                 last_activity,
                 last_cursor_head: doc.cursor.head,
                 last_cursor_anchor: doc.cursor.anchor,
+                last_cursor_count: doc.cursor_count(),
                 last_version: doc.version,
                 was_focused: has_focus,
                 was_window_focused: window_focused,
@@ -232,6 +240,14 @@ fn update_caret_blink(
 
 fn editor_row_height(font_size: f32, line_height_multiplier: f32) -> f32 {
     (font_size * line_height_multiplier.clamp(1.2, 1.9) * 2.0_f32).round() / 2.0_f32
+}
+
+fn effective_scroll_speed(scroll_speed: f32) -> f32 {
+    if scroll_speed.is_finite() {
+        scroll_speed.clamp(MIN_SCROLL_SPEED, MAX_SCROLL_SPEED)
+    } else {
+        DEFAULT_SCROLL_SPEED
+    }
 }
 
 fn apply_wheel_zoom(
@@ -287,6 +303,39 @@ fn snap_to_pixel_center(coord: f32, ppp: f32) -> f32 {
     (coord * ppp).floor() / ppp + 0.5_f32 / ppp
 }
 
+#[derive(Debug, Clone, Copy)]
+struct EditorScrollCache {
+    scroll_id: Id,
+    bar_rects: [Option<Rect>; 2],
+    was_dragging_bar: bool,
+}
+
+fn scrollbar_band_rect(editor_rect: Rect, axis: usize, scroll_style: &egui::style::ScrollStyle) -> Rect {
+    let band = (scroll_style.bar_width
+        + scroll_style.bar_outer_margin
+        + scroll_style.bar_inner_margin
+        + 2.0_f32)
+        .max(16.0_f32);
+    if axis == 0 {
+        Rect::from_min_max(
+            Pos2::new(editor_rect.left(), (editor_rect.bottom() - band).max(editor_rect.top())),
+            editor_rect.max,
+        )
+    } else {
+        Rect::from_min_max(
+            Pos2::new((editor_rect.right() - band).max(editor_rect.left()), editor_rect.top()),
+            editor_rect.max,
+        )
+    }
+}
+
+fn union_rect_opt(a: Option<Rect>, b: Rect) -> Rect {
+    match a {
+        Some(prev) => prev.union(b),
+        None => b,
+    }
+}
+
 /// Full virtualized code editor for text and Python tabs.
 #[allow(clippy::too_many_arguments)]
 pub fn show_code_editor(
@@ -304,6 +353,7 @@ pub fn show_code_editor(
     find_bar: &mut Option<FindBarState>,
     config: &EditorViewConfig,
     theme: &IdeTheme,
+    locale: &LocaleTable,
 ) -> EditorOutcome {
     let editor_id = Id::new(("pyrust_code_editor", doc_id));
     if !modal_open && (force_scroll_to_cursor || request_focus_only) {
@@ -342,10 +392,12 @@ pub fn show_code_editor(
     let total_lines = doc.len_lines().max(1);
 
     let mut editor_rect = ui.available_rect_before_wrap();
+    let mut find_bar_focused = false;
     if !modal_open {
         let find_outcome = show_find_bar(ui.ctx(), find_bar, doc, editor_id, editor_rect, theme);
         outcome.modified |= find_outcome.modified;
         outcome.cursor_moved |= find_outcome.cursor_moved;
+        find_bar_focused = find_outcome.has_focus;
     }
     let scroll_to_cursor =
         !modal_open && (outcome.modified || force_scroll_to_cursor || outcome.cursor_moved);
@@ -366,6 +418,8 @@ pub fn show_code_editor(
     let mut gutter_width_used = if use_folding { 76.0_f32 } else { 62.0_f32 };
     let mut new_editor_font_size = None;
     let mut toggle_breakpoint_line = None;
+    let mut fold_layout_changed = false;
+    let scroll_cache_key = editor_id.with("scroll_cache");
 
     egui::Frame::none()
         .fill(theme.editor_bg)
@@ -375,7 +429,70 @@ pub fn show_code_editor(
             if !modal_open {
                 new_editor_font_size = apply_wheel_zoom(ui, editor_rect, config.editor_font_size);
             }
-            egui::ScrollArea::both()
+            let scroll_style = ui.style().spacing.scroll;
+            let had_editor_focus = !modal_open && ui.memory(|m| m.has_focus(editor_id));
+            let any_popup_open_before = ui.memory(|m| m.any_popup_open());
+            let prev_cache = ui
+                .ctx()
+                .data(|d| d.get_temp::<EditorScrollCache>(scroll_cache_key));
+            let (prev_bar_0_id, prev_bar_1_id) = match prev_cache {
+                Some(cache) => (Some(cache.scroll_id.with(0_usize)), Some(cache.scroll_id.with(1_usize))),
+                None => (None, None),
+            };
+            let prev_bar_dragging = !modal_open
+                && (prev_bar_0_id.is_some_and(|id| ui.ctx().is_being_dragged(id))
+                    || prev_bar_1_id.is_some_and(|id| ui.ctx().is_being_dragged(id)));
+            let prev_bar_focused = !modal_open
+                && ui.memory(|m| {
+                    let focused = m.focused();
+                    (prev_bar_0_id.is_some() && focused == prev_bar_0_id)
+                        || (prev_bar_1_id.is_some() && focused == prev_bar_1_id)
+                });
+            let prev_bar_rects: [Option<Rect>; 2] = match prev_cache {
+                Some(cache) => cache.bar_rects,
+                None => [None, None],
+            };
+            // Read pointer state in its own lock scope (never call `read_response` inside `ui.input`).
+            let (any_primary_down_or_press, middle_down_or_press, press_pos, hover_pos_now) =
+                ui.input(|i| {
+                    (
+                        i.pointer.primary_pressed() || i.pointer.primary_down(),
+                        i.pointer.button_pressed(PointerButton::Middle) || i.pointer.middle_down(),
+                        i.pointer.press_origin().or_else(|| i.pointer.interact_pos()),
+                        i.pointer.hover_pos().or_else(|| i.pointer.latest_pos()),
+                    )
+                });
+            let press_in_bar = !modal_open
+                && any_primary_down_or_press
+                && press_pos.is_some_and(|p| {
+                    prev_bar_rects
+                        .iter()
+                        .flatten()
+                        .any(|rect| rect.contains(p))
+                });
+            let prev_bar_press = press_in_bar || prev_bar_dragging;
+            let middle_in_editor = !modal_open
+                && middle_down_or_press
+                && press_pos
+                    .or(hover_pos_now)
+                    .is_some_and(|p| editor_rect.contains(p));
+            let preserve_focus_during_bar =
+                had_editor_focus && !modal_open && !any_popup_open_before && (prev_bar_press || prev_bar_focused);
+
+            let scroll_speed = effective_scroll_speed(config.scroll_speed);
+            let scale_scroll = !modal_open
+                && (scroll_speed - 1.0_f32).abs() > f32::EPSILON
+                && ui.rect_contains_pointer(editor_rect);
+            let orig_scroll_delta = if scale_scroll {
+                ui.ctx().input_mut(|i| {
+                    let orig = i.smooth_scroll_delta;
+                    i.smooth_scroll_delta = orig * scroll_speed;
+                    orig
+                })
+            } else {
+                egui::Vec2::ZERO
+            };
+            let scroll_output = egui::ScrollArea::both()
                 .id_salt(("editor_scroll", doc_id))
                 .auto_shrink([false, false])
                 .enable_scrolling(!modal_open)
@@ -385,6 +502,8 @@ pub fn show_code_editor(
                         editor_id,
                         popup_open,
                         modal_open,
+                        prev_bar_press,
+                        preserve_focus_during_bar,
                         doc,
                         diagnostics,
                         gutter_marks,
@@ -400,6 +519,7 @@ pub fn show_code_editor(
                         outcome.modified || outcome.cursor_moved,
                         config,
                         theme,
+                        Some(locale),
                         theme.editor_bg,
                         true,
                     );
@@ -414,7 +534,150 @@ pub fn show_code_editor(
                     if render_res.toggle_breakpoint_line.is_some() {
                         toggle_breakpoint_line = render_res.toggle_breakpoint_line;
                     }
+                    if render_res.modified {
+                        outcome.modified = true;
+                    }
+                    if render_res.cursor_moved {
+                        outcome.cursor_moved = true;
+                    }
+                    if render_res.fold_layout_changed {
+                        fold_layout_changed = true;
+                    }
                 });
+            if scale_scroll {
+                ui.ctx().input_mut(|i| {
+                    for d in 0..2 {
+                        if i.smooth_scroll_delta[d] != 0.0_f32 {
+                            i.smooth_scroll_delta[d] = orig_scroll_delta[d];
+                        }
+                    }
+                });
+            }
+
+            let scroll_id = scroll_output.id;
+            let bar_0_id = scroll_id.with(0_usize);
+            let bar_1_id = scroll_id.with(1_usize);
+            let show_scroll_now = egui::Vec2b::new(
+                scroll_output.content_size.x > scroll_output.inner_rect.width() + 0.5_f32,
+                scroll_output.content_size.y > scroll_output.inner_rect.height() + 0.5_f32,
+            );
+            let bar_0_resp = show_scroll_now[0]
+                .then(|| ui.ctx().read_response(bar_0_id))
+                .flatten();
+            let bar_1_resp = show_scroll_now[1]
+                .then(|| ui.ctx().read_response(bar_1_id))
+                .flatten();
+            let bar_rects_now: [Option<Rect>; 2] = [
+                show_scroll_now[0].then(|| {
+                    union_rect_opt(
+                        bar_0_resp.as_ref().map(|r| r.rect),
+                        scrollbar_band_rect(editor_rect, 0, &scroll_style),
+                    )
+                }),
+                show_scroll_now[1].then(|| {
+                    union_rect_opt(
+                        bar_1_resp.as_ref().map(|r| r.rect),
+                        scrollbar_band_rect(editor_rect, 1, &scroll_style),
+                    )
+                }),
+            ];
+            let dragging_bar_now =
+                ui.ctx().is_being_dragged(bar_0_id) || ui.ctx().is_being_dragged(bar_1_id);
+            let was_dragging_bar = prev_cache.is_some_and(|c| c.was_dragging_bar);
+            ui.ctx().data_mut(|d| {
+                d.insert_temp(
+                    scroll_cache_key,
+                    EditorScrollCache {
+                        scroll_id,
+                        bar_rects: bar_rects_now,
+                        was_dragging_bar: dragging_bar_now,
+                    },
+                );
+            });
+
+            // Clamp viewport scroll offset immediately after Collapse All / fold so no empty void remains.
+            if fold_layout_changed {
+                let new_visible = if use_folding {
+                    doc.folds.visible_line_count(doc.len_lines().max(1))
+                } else {
+                    doc.len_lines().max(1)
+                };
+                let max_scroll_y =
+                    (new_visible as f32 * row_height - scroll_output.inner_rect.height())
+                        .max(0.0_f32);
+                let caret_visual = if use_folding {
+                    doc.folds.doc_to_visual_line(doc.cursor_line_col().0)
+                } else {
+                    doc.cursor_line_col().0
+                };
+                let caret_y = caret_visual as f32 * row_height;
+                if let Some(mut state) = egui::scroll_area::State::load(ui.ctx(), scroll_id) {
+                    let mut changed = false;
+                    if state.offset.y > max_scroll_y {
+                        state.offset.y = max_scroll_y;
+                        changed = true;
+                    }
+                    let view_h = scroll_output.inner_rect.height();
+                    if view_h > 0.0_f32 {
+                        if caret_y < state.offset.y {
+                            state.offset.y = caret_y.clamp(0.0_f32, max_scroll_y);
+                            changed = true;
+                        } else if caret_y + row_height > state.offset.y + view_h {
+                            state.offset.y =
+                                (caret_y + row_height - view_h).clamp(0.0_f32, max_scroll_y);
+                            changed = true;
+                        }
+                    }
+                    if changed {
+                        state.store(ui.ctx(), scroll_id);
+                        ui.ctx().request_repaint();
+                    }
+                }
+            }
+
+            // Treat both scrollbar tracks/thumbs (and middle-mouse scrolling in the pane) as part
+            // of the editor's focus zone: never let scrollbar clicks/drags/releases steal focus.
+            let any_popup_open = ui.memory(|m| m.any_popup_open());
+            let press_in_bar_now = any_primary_down_or_press
+                && press_pos.is_some_and(|p| {
+                    bar_rects_now
+                        .iter()
+                        .flatten()
+                        .any(|rect| rect.contains(p))
+                });
+            let bar_resp_interacted = [bar_0_resp.as_ref(), bar_1_resp.as_ref()]
+                .into_iter()
+                .flatten()
+                .any(|r| {
+                    r.clicked()
+                        || r.drag_started()
+                        || r.dragged()
+                        || r.drag_stopped()
+                        || r.is_pointer_button_down_on()
+                });
+            let focused_now = ui.memory(|m| m.focused());
+            let bar_focused_now = focused_now == Some(bar_0_id) || focused_now == Some(bar_1_id);
+            let scrollbar_zone_active = prev_bar_press
+                || press_in_bar_now
+                || dragging_bar_now
+                || was_dragging_bar
+                || bar_resp_interacted
+                || bar_focused_now
+                || middle_in_editor;
+            if !modal_open && !any_popup_open && !find_bar_focused && scrollbar_zone_active {
+                let no_other_focus = focused_now.is_none() || bar_focused_now;
+                let clicked_bar_explicitly =
+                    press_in_bar_now || bar_resp_interacted || dragging_bar_now || bar_focused_now;
+                if (had_editor_focus && no_other_focus)
+                    || (clicked_bar_explicitly && no_other_focus)
+                {
+                    ui.memory_mut(|m| {
+                        if !m.has_focus(editor_id) {
+                            m.request_focus(editor_id);
+                        }
+                    });
+                }
+            }
         });
 
     if !modal_open {
@@ -505,6 +768,8 @@ pub fn show_inline_code_editor(
                         editor_id,
                         false,
                         modal_open,
+                        false,
+                        false,
                         doc,
                         &[],
                         &[],
@@ -520,6 +785,7 @@ pub fn show_inline_code_editor(
                         input_res.modified || input_res.cursor_moved,
                         config,
                         theme,
+                        None,
                         theme.cell_bg,
                         false,
                     );
@@ -570,12 +836,34 @@ fn handle_editor_input(
                 tab: true,
                 horizontal_arrows: true,
                 vertical_arrows: true,
-                escape: popup_open,
+                escape: popup_open || doc.has_multiple_cursors(),
             },
         );
     });
 
     let events = ui.input(|i| i.events.clone());
+    // Consume Alt+ArrowUp/Down and Ctrl+Alt+ArrowUp/Down so menus/OS never steal focus.
+    ui.input_mut(|i| {
+        for mods in [
+            egui::Modifiers::ALT,
+            egui::Modifiers::ALT | egui::Modifiers::SHIFT,
+            egui::Modifiers::COMMAND | egui::Modifiers::ALT,
+            egui::Modifiers::CTRL | egui::Modifiers::ALT,
+        ] {
+            i.consume_key(mods, Key::ArrowUp);
+            i.consume_key(mods, Key::ArrowDown);
+        }
+        i.events.retain(|ev| {
+            !matches!(
+                ev,
+                Event::Key {
+                    key: Key::ArrowUp | Key::ArrowDown,
+                    modifiers,
+                    ..
+                } if modifiers.alt
+            )
+        });
+    });
     // Detect `Ctrl+Space` and folding bracket shortcuts upfront so paired `Event::Text` is ignored.
     let ctrl_space_pressed = events.iter().any(|ev| {
         matches!(
@@ -616,7 +904,7 @@ fn handle_editor_input(
                 let clean: String = text.chars().filter(|c| !c.is_control()).collect();
                 if !clean.is_empty() {
                     let old_version = doc.version;
-                    let old_cursor = doc.cursor;
+                    let old_cursors = doc.cursor_states();
                     for ch in clean.chars() {
                         if config.auto_close_pairs {
                             match ch {
@@ -632,7 +920,7 @@ fn handle_editor_input(
                         }
                     }
                     out.modified |= doc.version != old_version;
-                    out.cursor_moved |= doc.cursor != old_cursor;
+                    out.cursor_moved |= doc.cursor_states() != old_cursors;
 
                     if doc.is_python() && !doc.read_only {
                         let line_idx = doc.cursor_line_col().0;
@@ -677,14 +965,14 @@ fn handle_editor_input(
                 }
             }
             Event::Copy => {
-                if let Some(sel) = doc.selected_text() {
+                if let Some(sel) = doc.selected_texts_joined() {
                     ui.ctx().copy_text(sel);
                 } else {
                     ui.ctx().copy_text(doc.current_line_text());
                 }
             }
             Event::Cut => {
-                if let Some(sel) = doc.selected_text() {
+                if let Some(sel) = doc.selected_texts_joined() {
                     ui.ctx().copy_text(sel);
                     doc.backspace();
                     out.modified = true;
@@ -769,6 +1057,11 @@ fn handle_editor_input(
                 Key::Escape if popup_open => {
                     out.autocomplete_action = Some(AutocompleteAction::Dismiss);
                 }
+                Key::Escape if doc.has_multiple_cursors() => {
+                    if doc.collapse_to_primary_cursor() {
+                        out.cursor_moved = true;
+                    }
+                }
                 Key::ArrowUp if popup_open && !modifiers.shift && !modifiers.command => {
                     out.autocomplete_action = Some(AutocompleteAction::MoveUp);
                 }
@@ -826,13 +1119,29 @@ fn handle_editor_input(
                         out.dismiss_completion = true;
                     }
                 }
-                Key::ArrowUp if modifiers.alt && modifiers.shift => {
+                Key::ArrowUp if (modifiers.command || modifiers.ctrl) && modifiers.alt && !modifiers.shift => {
+                    if doc.add_cursor_vertical(-1) {
+                        out.cursor_moved = true;
+                        if popup_open {
+                            out.dismiss_completion = true;
+                        }
+                    }
+                }
+                Key::ArrowDown if (modifiers.command || modifiers.ctrl) && modifiers.alt && !modifiers.shift => {
+                    if doc.add_cursor_vertical(1) {
+                        out.cursor_moved = true;
+                        if popup_open {
+                            out.dismiss_completion = true;
+                        }
+                    }
+                }
+                Key::ArrowUp if modifiers.alt && !modifiers.ctrl && !modifiers.command => {
                     if doc.move_line_block(-1) {
                         out.modified = true;
                         out.cursor_moved = true;
                     }
                 }
-                Key::ArrowDown if modifiers.alt && modifiers.shift => {
+                Key::ArrowDown if modifiers.alt && !modifiers.ctrl && !modifiers.command => {
                     if doc.move_line_block(1) {
                         out.modified = true;
                         out.cursor_moved = true;
@@ -986,6 +1295,7 @@ fn handle_editor_input(
 struct FindBarOutcome {
     modified: bool,
     cursor_moved: bool,
+    has_focus: bool,
 }
 
 fn show_find_bar(
@@ -1135,6 +1445,9 @@ fn show_find_bar(
     if close {
         *find_bar = None;
         ctx.memory_mut(|memory| memory.request_focus(editor_id));
+        outcome.has_focus = false;
+    } else {
+        outcome.has_focus = bar_has_focus;
     }
     outcome
 }
@@ -1185,6 +1498,9 @@ struct RenderResult {
     goto_definition_at: Option<usize>,
     dismiss_completion: bool,
     toggle_breakpoint_line: Option<usize>,
+    modified: bool,
+    cursor_moved: bool,
+    fold_layout_changed: bool,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1193,6 +1509,8 @@ fn render_lines_block(
     editor_id: Id,
     popup_open: bool,
     input_blocked: bool,
+    scrollbar_press: bool,
+    preserve_focus_during_bar: bool,
     doc: &mut Document,
     diagnostics: &[Diagnostic],
     gutter_marks: &[GutterDiffMark],
@@ -1208,6 +1526,7 @@ fn render_lines_block(
     input_activity: bool,
     config: &EditorViewConfig,
     theme: &IdeTheme,
+    locale: Option<&LocaleTable>,
     bg_color: Color32,
     extend_to_viewport: bool,
 ) -> RenderResult {
@@ -1426,6 +1745,9 @@ fn render_lines_block(
         goto_definition_at: None,
         dismiss_completion: false,
         toggle_breakpoint_line: None,
+        modified: false,
+        cursor_moved: false,
+        fold_layout_changed: false,
     };
 
     let gutter_hit_rect = Rect::from_min_max(
@@ -1519,6 +1841,7 @@ fn render_lines_block(
 
     if let Some(fold_line) = pill_primary_press.or(fold_primary_press) {
         doc.toggle_fold(fold_line);
+        result.fold_layout_changed = true;
         ui.memory_mut(|m| {
             if !m.has_focus(editor_id) {
                 m.request_focus(editor_id);
@@ -1532,8 +1855,8 @@ fn render_lines_block(
                 result.toggle_breakpoint_line = Some(layout.line_idx + 1);
             }
         }
-    } else if gutter_any_press {
-        // Ignore clicks on line numbers / git bars so they don't start text selection or toggle BPs.
+    } else if scrollbar_press || gutter_any_press {
+        // Ignore clicks on scrollbars, line numbers, or git bars so they don't move the caret.
     } else if !input_blocked && response.triple_clicked() {
         ui.memory_mut(|m| {
             if !m.has_focus(editor_id) {
@@ -1577,6 +1900,7 @@ fn render_lines_block(
         }
     } else if !input_blocked
         && response.dragged_by(PointerButton::Primary)
+        && !scrollbar_press
         && !press_origin.is_some_and(|p| extend_to_viewport && gutter_hit_rect.contains(p))
         && !drag_started_on_pill
     {
@@ -1618,7 +1942,8 @@ fn render_lines_block(
         }
     }
 
-    let effective_has_focus = !input_blocked && ui.memory(|m| m.has_focus(editor_id));
+    let effective_has_focus = !input_blocked
+        && (ui.memory(|m| m.has_focus(editor_id)) || preserve_focus_during_bar);
     let window_focused = ui.input(|i| i.focused);
     let caret_color = update_caret_blink(
         ui.ctx(),
@@ -1655,16 +1980,157 @@ fn render_lines_block(
         ui.scroll_to_rect(target, align);
     }
 
-    let selection = doc
-        .selection_range()
-        .map(|r| (doc.char_to_line_col(r.start), doc.char_to_line_col(r.end)));
+    if extend_to_viewport && !input_blocked {
+        if let Some(locale) = locale {
+            let ctx_line_id = Id::new(("editor_ctx_line", editor_id));
+            if response.secondary_clicked() {
+                let clicked_line = interact_pos
+                    .map(|p| pos_to_line_col(p, doc).0)
+                    .unwrap_or_else(|| doc.cursor_line_col().0);
+                ui.ctx()
+                    .data_mut(|d| d.insert_temp(ctx_line_id, clicked_line));
+                ui.memory_mut(|m| {
+                    if !m.has_focus(editor_id) {
+                        m.request_focus(editor_id);
+                    }
+                });
+            }
+            response.context_menu(|ui| {
+                let ctx_line = ui
+                    .ctx()
+                    .data(|d| d.get_temp::<usize>(ctx_line_id))
+                    .unwrap_or_else(|| doc.cursor_line_col().0);
+                if ui
+                    .add_enabled(!doc.read_only, egui::Button::new(locale.get("editor.menu.cut")))
+                    .clicked()
+                {
+                    if let Some(sel) = doc.selected_texts_joined() {
+                        ui.ctx().copy_text(sel);
+                        doc.backspace();
+                        result.modified = true;
+                        result.cursor_moved = true;
+                    } else {
+                        ui.ctx().copy_text(doc.current_line_text());
+                        if doc.delete_current_line() {
+                            result.modified = true;
+                            result.cursor_moved = true;
+                        }
+                    }
+                    ui.memory_mut(|m| m.request_focus(editor_id));
+                    ui.close_menu();
+                }
+                if ui.button(locale.get("editor.menu.copy")).clicked() {
+                    if let Some(sel) = doc.selected_texts_joined() {
+                        ui.ctx().copy_text(sel);
+                    } else {
+                        ui.ctx().copy_text(doc.current_line_text());
+                    }
+                    ui.memory_mut(|m| m.request_focus(editor_id));
+                    ui.close_menu();
+                }
+                if ui
+                    .add_enabled(
+                        !doc.read_only,
+                        egui::Button::new(locale.get("editor.menu.paste")),
+                    )
+                    .clicked()
+                {
+                    ui.memory_mut(|m| m.request_focus(editor_id));
+                    ui.ctx()
+                        .send_viewport_cmd(egui::ViewportCommand::RequestPaste);
+                    ui.close_menu();
+                }
+                if ui.button(locale.get("editor.menu.select_all")).clicked() {
+                    doc.select_all();
+                    result.cursor_moved = true;
+                    ui.memory_mut(|m| m.request_focus(editor_id));
+                    ui.close_menu();
+                }
 
-    let identifier = if config.show_occurrence_highlights && selection.is_none() {
+                if use_folding {
+                    ui.separator();
+                    let fold_target = doc.folds.fold_target_at_line(ctx_line);
+                    let toggle_label = match fold_target {
+                        Some((_, true)) => locale.get("editor.menu.unfold_line"),
+                        Some((_, false)) => locale.get("editor.menu.fold_line"),
+                        None => locale.get("editor.menu.toggle_fold"),
+                    };
+                    if ui
+                        .add_enabled(fold_target.is_some(), egui::Button::new(toggle_label))
+                        .clicked()
+                    {
+                        if doc.toggle_fold_at_line(ctx_line) {
+                            result.fold_layout_changed = true;
+                            result.cursor_moved = true;
+                        }
+                        ui.memory_mut(|m| m.request_focus(editor_id));
+                        ui.close_menu();
+                    }
+                    if ui
+                        .add_enabled(
+                            doc.folds.has_folds(),
+                            egui::Button::new(locale.get("editor.menu.collapse_all")),
+                        )
+                        .clicked()
+                    {
+                        if doc.fold_all() {
+                            result.fold_layout_changed = true;
+                            result.cursor_moved = true;
+                            if popup_open {
+                                result.dismiss_completion = true;
+                            }
+                        }
+                        ui.memory_mut(|m| m.request_focus(editor_id));
+                        ui.close_menu();
+                    }
+                    if ui
+                        .add_enabled(
+                            doc.folds.has_collapsed_folds(),
+                            egui::Button::new(locale.get("editor.menu.expand_all")),
+                        )
+                        .clicked()
+                    {
+                        if doc.unfold_all() {
+                            result.fold_layout_changed = true;
+                            result.cursor_moved = true;
+                        }
+                        ui.memory_mut(|m| m.request_focus(editor_id));
+                        ui.close_menu();
+                    }
+                }
+            });
+        }
+    }
+
+    let all_cursors = doc.cursor_states();
+    let cursor_positions: Vec<(usize, usize)> = all_cursors
+        .iter()
+        .map(|c| doc.char_to_line_col(c.head))
+        .collect();
+    let selections: Vec<((usize, usize), (usize, usize))> = all_cursors
+        .iter()
+        .filter_map(|c| {
+            let anchor = c.anchor?;
+            if anchor == c.head {
+                None
+            } else {
+                let s = anchor.min(c.head);
+                let e = anchor.max(c.head);
+                Some((doc.char_to_line_col(s), doc.char_to_line_col(e)))
+            }
+        })
+        .collect();
+
+    let has_any_selection = !selections.is_empty();
+    let has_multi_cursor = doc.has_multiple_cursors();
+
+    let identifier = if config.show_occurrence_highlights && !has_any_selection && !has_multi_cursor
+    {
         doc.identifier_at_cursor().map(|(name, _)| name)
     } else {
         None
     };
-    let bracket_pair = if selection.is_none() {
+    let bracket_pair = if !has_any_selection && !has_multi_cursor {
         doc.matching_bracket_at_cursor()
     } else {
         None
@@ -1740,13 +2206,18 @@ fn render_lines_block(
 
     // Paint full-width active line highlight across BOTH the gutter and the code area.
     if effective_has_focus {
-        if let Some(rel_idx) = layouts.iter().position(|l| l.line_idx == cursor_line) {
-            let active_y = rect.top() + rel_idx as f32 * row_height;
-            let active_rect = Rect::from_min_max(
-                Pos2::new(rect.left(), active_y),
-                Pos2::new(line_bg_right, active_y + row_height),
-            );
-            painter.rect_filled(active_rect, Rounding::ZERO, theme.active_line_bg);
+        let mut highlighted_lines = BTreeSet::new();
+        for &(cl, _) in &cursor_positions {
+            if highlighted_lines.insert(cl) {
+                if let Some(rel_idx) = layouts.iter().position(|l| l.line_idx == cl) {
+                    let active_y = rect.top() + rel_idx as f32 * row_height;
+                    let active_rect = Rect::from_min_max(
+                        Pos2::new(rect.left(), active_y),
+                        Pos2::new(line_bg_right, active_y + row_height),
+                    );
+                    painter.rect_filled(active_rect, Rounding::ZERO, theme.active_line_bg);
+                }
+            }
         }
     }
 
@@ -1800,8 +2271,8 @@ fn render_lines_block(
             }
         }
 
-        // Exact Galley-aligned selection background.
-        if let Some(((s_line, s_col), (e_line, e_col))) = selection {
+        // Exact Galley-aligned selection background across all active cursors.
+        for &((s_line, s_col), (e_line, e_col)) in &selections {
             if line_idx >= s_line && line_idx <= e_line {
                 let from_col = if line_idx == s_line { s_col } else { 0 };
                 let to_col = if line_idx == e_line {
@@ -1900,7 +2371,7 @@ fn render_lines_block(
         }
 
         // Vertically centered gutter line number (Zone 2).
-        let num_color = if effective_has_focus && line_idx == cursor_line {
+        let num_color = if effective_has_focus && cursor_positions.iter().any(|&(cl, _)| cl == line_idx) {
             theme.active_line_num
         } else {
             theme.inactive_line_num
@@ -2172,7 +2643,7 @@ fn render_lines_block(
             }
         }
 
-        // Exact Galley-aligned caret and autocomplete popup anchor.
+        // Exact Galley-aligned carets (primary + secondary) and autocomplete popup anchor.
         if line_idx == cursor_line {
             let cx = layout.x_for_col(cursor_col, text_x);
             let anchor_x = match ac_token_start {
@@ -2182,14 +2653,19 @@ fn render_lines_block(
                 _ => cx,
             };
             result.caret_anchor_pos = Some(Pos2::new(anchor_x, y + row_height + 2.0_f32));
+        }
 
-            if let Some(color) = caret_color {
-                let cx_snapped = snap_to_pixel(cx, ppp);
-                let caret_rect = Rect::from_center_size(
-                    Pos2::new(cx_snapped, line_center_y),
-                    egui::vec2(2.0_f32, caret_height),
-                );
-                painter.rect_filled(caret_rect, Rounding::same(1.0_f32), color);
+        if let Some(color) = caret_color {
+            for &(cl, cc) in &cursor_positions {
+                if cl == line_idx {
+                    let cx = layout.x_for_col(cc, text_x);
+                    let cx_snapped = snap_to_pixel(cx, ppp);
+                    let caret_rect = Rect::from_center_size(
+                        Pos2::new(cx_snapped, line_center_y),
+                        egui::vec2(2.0_f32, caret_height),
+                    );
+                    painter.rect_filled(caret_rect, Rounding::same(1.0_f32), color);
+                }
             }
         }
     }
@@ -2728,5 +3204,301 @@ mod tests {
             compute_active_indent_guide(&doc, 0, doc.len_lines(), 4),
             Some((1, 1, 4))
         );
+    }
+
+    #[test]
+    fn show_code_editor_does_not_deadlock_on_scrollable_clicks_or_empty_doc() {
+        use super::{show_code_editor, EditorViewConfig};
+        use crate::theme::IdeTheme;
+        use egui::{Event, PointerButton, Pos2, RawInput, Rect};
+        use ide_core::{LocaleTable, ThemeId};
+
+        let ctx = egui::Context::default();
+        let theme = IdeTheme::from_id(ThemeId::JetBrainsDark);
+        let config = EditorViewConfig::default();
+        let locale = LocaleTable::default();
+        let mut find_bar = None;
+
+        // 1. Scrollable document: previously deadlocked inside `ui.input` calling `read_response`
+        // as soon as `primary_pressed`/`primary_down` fired while `prev_show_scroll` was true.
+        let long_src = (0..120)
+            .map(|i| format!("line_{i} = {i}\n"))
+            .collect::<String>();
+        let mut doc = Document::from_text("long.py", &long_src);
+        let screen = Rect::from_min_size(Pos2::ZERO, egui::vec2(640.0, 320.0));
+
+        let mut run_frame = |ctx: &egui::Context, doc: &mut Document, doc_id: u64, events: Vec<Event>, focus_req: bool| {
+            let mut input = RawInput {
+                screen_rect: Some(screen),
+                events,
+                focused: true,
+                ..Default::default()
+            };
+            input.time = Some(1.0);
+            let mut outcome = None;
+            let _ = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    outcome = Some(show_code_editor(
+                        ui,
+                        doc_id,
+                        doc,
+                        &[],
+                        &[],
+                        None,
+                        None,
+                        None,
+                        false,
+                        focus_req,
+                        false,
+                        &mut find_bar,
+                        &config,
+                        &theme,
+                        &locale,
+                    ));
+                });
+            });
+            outcome.unwrap()
+        };
+
+        // Frame 1: populate `show_scroll` and focus the editor.
+        let out1 = run_frame(&ctx, &mut doc, 1, vec![], true);
+        assert!(out1.has_focus);
+
+        // Frame 2: press primary button inside code area (exact deadlock trigger before fix).
+        let press_code = vec![
+            Event::PointerMoved(Pos2::new(140.0, 80.0)),
+            Event::PointerButton {
+                pos: Pos2::new(140.0, 80.0),
+                button: PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ];
+        let _ = run_frame(&ctx, &mut doc, 1, press_code, false);
+
+        // Frame 3: drag vertical scrollbar while editor was focused; focus must remain intact.
+        let bar_pos = Pos2::new(634.0, 60.0);
+        let drag_bar = vec![
+            Event::PointerButton {
+                pos: Pos2::new(140.0, 80.0),
+                button: PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            },
+            Event::PointerMoved(bar_pos),
+            Event::PointerButton {
+                pos: bar_pos,
+                button: PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+            Event::PointerMoved(Pos2::new(634.0, 140.0)),
+        ];
+        let out3 = run_frame(&ctx, &mut doc, 1, drag_bar, false);
+        assert!(out3.has_focus);
+
+        // 2. Empty document across repeated frames + multi-cursor rendering safety.
+        let mut empty_doc = Document::from_text("empty.py", "");
+        for frame_idx in 0..3 {
+            let out = run_frame(&ctx, &mut empty_doc, 2, vec![], frame_idx == 0);
+            assert!(out.has_focus);
+        }
+
+        // 3. Multi-cursor rendering across repeated frames.
+        doc.set_cursor_line_col(0, 2, false);
+        assert!(doc.add_cursor_vertical(1));
+        for _ in 0..3 {
+            let _ = run_frame(&ctx, &mut doc, 1, vec![], false);
+        }
+    }
+
+    #[test]
+    fn scrollbar_interactions_preserve_focus_while_outside_click_transfers_focus() {
+        use super::{show_code_editor, EditorViewConfig};
+        use crate::theme::IdeTheme;
+        use egui::{Event, PointerButton, Pos2, RawInput, Rect};
+        use ide_core::{LocaleTable, ThemeId};
+
+        for floating in [true, false] {
+            let ctx = egui::Context::default();
+            ctx.style_mut(|s| {
+                s.spacing.scroll = if floating {
+                    egui::style::ScrollStyle::floating()
+                } else {
+                    egui::style::ScrollStyle::solid()
+                };
+            });
+            let theme = IdeTheme::from_id(ThemeId::JetBrainsDark);
+            let config = EditorViewConfig::default();
+            let locale = LocaleTable::default();
+            let mut find_bar = None;
+            let mut sidebar_text = String::new();
+
+            let long_wide_src = (0..120)
+                .map(|i| format!("var_{i} = '{}' \n", "x".repeat(180)))
+                .collect::<String>();
+            let mut doc = Document::from_text("wide.py", &long_wide_src);
+            doc.set_cursor_line_col(0, 0, false);
+
+            let screen = Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 400.0));
+            let mut step = |doc: &mut Document, events: Vec<Event>, focus_req: bool| {
+                let mut input = RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    focused: true,
+                    ..Default::default()
+                };
+                input.time = Some(1.0);
+                let mut ed_has_focus = false;
+                let mut sidebar_has_focus = false;
+                let _ = ctx.run(input, |ctx| {
+                    egui::SidePanel::left("test_sidebar")
+                        .exact_width(160.0)
+                        .show(ctx, |ui| {
+                            let r = ui.text_edit_singleline(&mut sidebar_text);
+                            sidebar_has_focus = r.has_focus();
+                        });
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let out = show_code_editor(
+                            ui,
+                            99,
+                            doc,
+                            &[],
+                            &[],
+                            None,
+                            None,
+                            None,
+                            false,
+                            focus_req,
+                            false,
+                            &mut find_bar,
+                            &config,
+                            &theme,
+                            &locale,
+                        );
+                        ed_has_focus = out.has_focus;
+                    });
+                });
+                (ed_has_focus, sidebar_has_focus)
+            };
+
+            // Focus editor initially.
+            let (ed, sb) = step(&mut doc, vec![], true);
+            assert!(ed && !sb, "floating={floating}: initial focus failed");
+
+            // Click vertical scrollbar track, drag outside editor into sidebar coords, then release.
+            let v_pos = Pos2::new(792.0, 220.0);
+            let (ed, _) = step(
+                &mut doc,
+                vec![
+                    Event::PointerMoved(v_pos),
+                    Event::PointerButton {
+                        pos: v_pos,
+                        button: PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                false,
+            );
+            assert!(ed, "floating={floating}: vertical scrollbar press lost focus");
+            let (ed, _) = step(&mut doc, vec![Event::PointerMoved(Pos2::new(80.0, 300.0))], false);
+            assert!(ed, "floating={floating}: vertical scrollbar drag lost focus");
+            let (ed, _) = step(
+                &mut doc,
+                vec![Event::PointerButton {
+                    pos: Pos2::new(80.0, 300.0),
+                    button: PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+                false,
+            );
+            assert!(ed, "floating={floating}: vertical scrollbar release lost focus");
+
+            // Typing immediately after scrollbar release must insert into the document.
+            let before_len = doc.len_chars();
+            let (ed, _) = step(&mut doc, vec![Event::Text("Z".to_owned())], false);
+            assert!(ed, "floating={floating}: lost focus while typing after v-scroll");
+            assert_eq!(doc.len_chars(), before_len + 1);
+
+            // Click & drag horizontal scrollbar band.
+            let h_pos = Pos2::new(400.0, 392.0);
+            let (ed, _) = step(
+                &mut doc,
+                vec![
+                    Event::PointerMoved(h_pos),
+                    Event::PointerButton {
+                        pos: h_pos,
+                        button: PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                    Event::PointerMoved(Pos2::new(500.0, 392.0)),
+                ],
+                false,
+            );
+            assert!(ed, "floating={floating}: horizontal scrollbar drag lost focus");
+            let (ed, _) = step(
+                &mut doc,
+                vec![Event::PointerButton {
+                    pos: Pos2::new(500.0, 392.0),
+                    button: PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+                false,
+            );
+            assert!(ed, "floating={floating}: horizontal scrollbar release lost focus");
+
+            // Middle-mouse press inside editor pane keeps focus.
+            let mid_pos = Pos2::new(400.0, 180.0);
+            let (ed, _) = step(
+                &mut doc,
+                vec![
+                    Event::PointerMoved(mid_pos),
+                    Event::PointerButton {
+                        pos: mid_pos,
+                        button: PointerButton::Middle,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                    Event::PointerButton {
+                        pos: mid_pos,
+                        button: PointerButton::Middle,
+                        pressed: false,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                false,
+            );
+            assert!(ed, "floating={floating}: middle-mouse scroll lost focus");
+
+            // Clicking outside the editor (sidebar TextEdit) transfers focus normally.
+            let sb_pos = Pos2::new(60.0, 18.0);
+            let (ed, sb) = step(
+                &mut doc,
+                vec![
+                    Event::PointerMoved(sb_pos),
+                    Event::PointerButton {
+                        pos: sb_pos,
+                        button: PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                    Event::PointerButton {
+                        pos: sb_pos,
+                        button: PointerButton::Primary,
+                        pressed: false,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                false,
+            );
+            assert!(
+                !ed && sb,
+                "floating={floating}: clicking sidebar must transfer focus away from editor"
+            );
+        }
     }
 }
